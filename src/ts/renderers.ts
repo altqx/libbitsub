@@ -2549,26 +2549,30 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       onWarning: (warning) => this.emitWarning(warning)
     })
 
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       const scheduleTask =
         typeof requestIdleCallback !== 'undefined'
           ? (cb: () => void) => requestIdleCallback(() => cb(), { timeout: 1000 })
           : (cb: () => void) => setTimeout(cb, 0)
 
       scheduleTask(() => {
-        if (useMksSource) {
-          this.vobsubParser!.loadFromMks(subData)
-        } else if (idxData) {
-          this.vobsubParser!.loadFromData(idxData, subData)
-        } else {
-          this.vobsubParser!.loadFromSubOnly(subData)
+        try {
+          if (useMksSource) {
+            this.vobsubParser!.loadFromMks(subData)
+          } else if (idxData) {
+            this.vobsubParser!.loadFromData(idxData, subData)
+          } else {
+            this.vobsubParser!.loadFromSubOnly(subData)
+          }
+          this.state.timestamps = this.vobsubParser!.getTimestamps()
+          this.state.metadata = this.vobsubParser!.getMetadata()
+          this.isLoaded = true
+          this.setParserMetadata(this.state.metadata)
+          this.emitIndexed('vobsub', this.state.metadata, false)
+          resolve()
+        } catch (error) {
+          reject(error)
         }
-        this.state.timestamps = this.vobsubParser!.getTimestamps()
-        this.state.metadata = this.vobsubParser!.getMetadata()
-        this.isLoaded = true
-        this.setParserMetadata(this.state.metadata)
-        this.emitIndexed('vobsub', this.state.metadata, false)
-        resolve()
       })
     })
   }
