@@ -290,8 +290,13 @@ pub fn read_8bit_string(
         }
     }
 
+    // The row is full before the end-of-string marker was read: step over it.
+    // The marker is two zero bytes; some encoders write only one.
     if offset < src.len() {
         offset += 1;
+        if src.get(offset) == Some(&0) {
+            offset += 1;
+        }
     }
     (x_pos, offset)
 }
@@ -446,5 +451,47 @@ mod tests {
         assert_eq!(dest[0], 3);
         assert_eq!(dest[1], 4);
         assert!(consumed >= 3);
+    }
+
+    #[test]
+    fn eight_bit_full_width_row_consumes_its_end_marker() {
+        let mut dest = [0u8; 4];
+        // four pixels fill the row, then end-of-string (0x00 0x00), then end-of-line
+        let src = [0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0xF0];
+        let (x, consumed) = read_8bit_string(&mut dest, &src, false, 0);
+        assert_eq!(x, 4);
+        assert_eq!(dest, [5, 6, 7, 8]);
+        assert_eq!(consumed, 6);
+
+        // an encoder that writes a single zero byte as the marker
+        let src = [0x05, 0x06, 0x07, 0x08, 0x00, 0xF0];
+        let (_, consumed) = read_8bit_string(&mut dest, &src, false, 0);
+        assert_eq!(consumed, 5);
+    }
+
+    #[test]
+    fn eight_bit_field_decodes_every_full_width_row() {
+        // Two rows of one field (lines 0 and 2), each filling the 4-pixel
+        // region width before its end-of-string marker.
+        let field = [
+            0x12, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0xF0, // line 0
+            0x12, 0x00, 0x84, 0x09, 0x00, 0x00, 0xF0, // line 2: run of four 9s
+        ];
+        let mut region = [0u8; 4 * 4];
+        decode_object_field(
+            &mut region,
+            4,
+            4,
+            ObjectField {
+                depth: 8,
+                x: 0,
+                y: 0,
+                data: &field,
+                field_index: 0,
+                non_modifying: false,
+            },
+        );
+        assert_eq!(region[0..4], [1, 2, 3, 4]);
+        assert_eq!(region[8..12], [9, 9, 9, 9]);
     }
 }
