@@ -71,17 +71,55 @@ impl<'a> BigEndianReader<'a> {
     }
 }
 
-/// Convert YCbCr to RGBA (packed as u32 in little-endian: ABGR layout for canvas).
-/// This matches the JavaScript implementation exactly.
-#[inline]
-pub fn ycbcr_to_rgba(y: u8, cb: u8, cr: u8, a: u8) -> u32 {
-    let y = y as f32;
-    let cb = (cb as f32) - 128.0;
-    let cr = (cr as f32) - 128.0;
+/// The matrix a subtitle stream's YCbCr values are written with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMatrix {
+    /// ITU-R BT.601, for standard definition.
+    Bt601,
+    /// ITU-R BT.709, for high definition.
+    Bt709,
+}
 
-    let r = clamp((y + 1.40200 * cr).round() as i32, 0, 255) as u8;
-    let g = clamp((y - 0.34414 * cb - 0.71414 * cr).round() as i32, 0, 255) as u8;
-    let b = clamp((y + 1.77200 * cb).round() as i32, 0, 255) as u8;
+impl ColorMatrix {
+    /// The matrix for a screen of `height` lines: BT.601 up to 576 lines,
+    /// BT.709 above, and when the height is not known (0). This is the
+    /// choice FFmpeg's PGS decoder makes.
+    #[inline]
+    pub fn for_height(height: u16) -> Self {
+        if height == 0 || height > 576 {
+            Self::Bt709
+        } else {
+            Self::Bt601
+        }
+    }
+}
+
+/// Convert video-range YCbCr to RGBA (packed as u32 in little-endian: ABGR layout for canvas).
+///
+/// Subtitle palettes carry video levels: luma from 16 (black) to 235
+/// (white) and chroma from 16 to 240, centred on 128. They are scaled to
+/// the full 0-255 range here, as FFmpeg and hardware players do.
+#[inline]
+pub fn ycbcr_to_rgba(y: u8, cb: u8, cr: u8, a: u8, matrix: ColorMatrix) -> u32 {
+    let y = ((y as f32) - 16.0) * (255.0 / 219.0);
+    let cb = ((cb as f32) - 128.0) * (255.0 / 224.0);
+    let cr = ((cr as f32) - 128.0) * (255.0 / 224.0);
+
+    let (r, g, b) = match matrix {
+        ColorMatrix::Bt601 => (
+            y + 1.40200 * cr,
+            y - 0.34414 * cb - 0.71414 * cr,
+            y + 1.77200 * cb,
+        ),
+        ColorMatrix::Bt709 => (
+            y + 1.57480 * cr,
+            y - 0.18732 * cb - 0.46812 * cr,
+            y + 1.85560 * cb,
+        ),
+    };
+    let r = clamp(r.round() as i32, 0, 255) as u8;
+    let g = clamp(g.round() as i32, 0, 255) as u8;
+    let b = clamp(b.round() as i32, 0, 255) as u8;
 
     // Pack as RGBA (for ImageData which expects [R, G, B, A] bytes)
     // In little-endian memory: byte order is R, G, B, A
@@ -144,11 +182,59 @@ mod tests {
     #[test]
     fn test_ycbcr_to_rgba() {
         // White (Y=255, Cb=128, Cr=128) -> RGB(255, 255, 255)
-        let white = ycbcr_to_rgba(255, 128, 128, 255);
+        let white = ycbcr_to_rgba(255, 128, 128, 255, ColorMatrix::Bt709);
         let bytes = white.to_le_bytes();
         assert_eq!(bytes[0], 255); // R
         assert_eq!(bytes[1], 255); // G
         assert_eq!(bytes[2], 255); // B
         assert_eq!(bytes[3], 255); // A
+    }
+
+    #[test]
+    fn video_range_levels_become_full_range() {
+        for matrix in [ColorMatrix::Bt601, ColorMatrix::Bt709] {
+            // Video white (235) and black (16), and a grey between them.
+            assert_eq!(
+                ycbcr_to_rgba(235, 128, 128, 255, matrix).to_le_bytes(),
+                [255, 255, 255, 255]
+            );
+            assert_eq!(
+                ycbcr_to_rgba(16, 128, 128, 200, matrix).to_le_bytes(),
+                [0, 0, 0, 200]
+            );
+            assert_eq!(
+                ycbcr_to_rgba(126, 128, 128, 255, matrix).to_le_bytes(),
+                [128, 128, 128, 255]
+            );
+        }
+    }
+
+    #[test]
+    fn primaries_follow_the_matrix() {
+        // Pure red, green and blue as each matrix writes them.
+        let bt709 = [(63, 102, 240), (173, 42, 26), (32, 240, 118)];
+        let bt601 = [(81, 90, 240), (145, 54, 34), (41, 240, 110)];
+        let expected = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+
+        for (matrix, colors) in [(ColorMatrix::Bt709, bt709), (ColorMatrix::Bt601, bt601)] {
+            for ((y, cb, cr), expected) in colors.into_iter().zip(expected) {
+                let rgba = ycbcr_to_rgba(y, cb, cr, 255, matrix).to_le_bytes();
+                for channel in 0..3 {
+                    assert!(
+                        rgba[channel].abs_diff(expected[channel]) <= 2,
+                        "{matrix:?} {y},{cb},{cr} gave {rgba:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_follows_the_screen_height() {
+        assert_eq!(ColorMatrix::for_height(480), ColorMatrix::Bt601);
+        assert_eq!(ColorMatrix::for_height(576), ColorMatrix::Bt601);
+        assert_eq!(ColorMatrix::for_height(720), ColorMatrix::Bt709);
+        assert_eq!(ColorMatrix::for_height(1080), ColorMatrix::Bt709);
+        assert_eq!(ColorMatrix::for_height(0), ColorMatrix::Bt709);
     }
 }

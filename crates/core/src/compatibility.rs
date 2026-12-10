@@ -625,9 +625,9 @@ fn golden_pgs_solid_near_white_block() {
     let rgba = comp.get_rgba();
 
     assert_eq!(rgba.len(), 4 * 2 * 4);
-    // Studio-range white (Y=235, Cb=Cr=128) maps to RGB(235,235,235).
+    // Studio-range white (Y=235, Cb=Cr=128) maps to full-range white.
     for pixel in rgba.chunks_exact(4) {
-        assert_eq!(pixel, [235, 235, 235, 255]);
+        assert_eq!(pixel, [255, 255, 255, 255]);
     }
 
     let fp = rgba_fingerprint(rgba);
@@ -658,7 +658,7 @@ fn golden_pgs_transparent_object_is_fully_clear() {
         .get_rgba()
         .to_vec();
     // Transparent palette entry keeps converted YCbCr RGB with A=0.
-    assert_all_pixels_eq(&rgba, [16, 16, 16, 0]);
+    assert_all_pixels_eq(&rgba, [0, 0, 0, 0]);
 }
 
 #[test]

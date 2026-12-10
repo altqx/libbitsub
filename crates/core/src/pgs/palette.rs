@@ -1,6 +1,6 @@
 //! Palette Definition Segment parsing.
 
-use crate::utils::{BigEndianReader, ycbcr_to_rgba};
+use crate::utils::{BigEndianReader, ColorMatrix, ycbcr_to_rgba};
 
 /// Palette Definition Segment contains color palette entries.
 #[derive(Debug, Clone)]
@@ -16,7 +16,11 @@ pub struct PaletteDefinitionSegment {
 
 impl PaletteDefinitionSegment {
     /// Parse a palette definition segment from binary data.
-    pub fn parse(reader: &mut BigEndianReader, length: usize) -> Option<Self> {
+    ///
+    /// `matrix` is the one the stream's colors are written with, which
+    /// follows from the screen size in its presentation composition
+    /// segment (see [`ColorMatrix::for_height`]).
+    pub fn parse(reader: &mut BigEndianReader, length: usize, matrix: ColorMatrix) -> Option<Self> {
         let id = reader.read_u8()?;
         let version = reader.read_u8()?;
 
@@ -37,7 +41,7 @@ impl PaletteDefinitionSegment {
             // PGS palette order is: Y, Cr, Cb, A
             // ycbcr_to_rgba expects: y, cb, cr, a
             if entry_id < 256 {
-                rgba[entry_id] = ycbcr_to_rgba(y, cb, cr, a);
+                rgba[entry_id] = ycbcr_to_rgba(y, cb, cr, a, matrix);
             }
         }
 

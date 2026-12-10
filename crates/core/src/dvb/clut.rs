@@ -1,6 +1,6 @@
 //! DVB CLUT defaults, CDS parsing, and YCbCr→RGBA conversion.
 
-use crate::utils::{rgb_to_rgba, ycbcr_to_rgba};
+use crate::utils::{ColorMatrix, rgb_to_rgba, ycbcr_to_rgba};
 
 #[derive(Debug, Clone)]
 pub struct Clut {
@@ -167,7 +167,8 @@ pub fn ycbcr_t_to_rgba(y: u8, cb: u8, cr: u8, t: u8) -> u32 {
         return rgb_to_rgba(0, 0, 0, 0);
     }
     let a = 255u8.saturating_sub(t);
-    ycbcr_to_rgba(y, cb, cr, a)
+    // DVB CLUT entries are ITU-R BT.601; FFmpeg converts them the same way.
+    ycbcr_to_rgba(y, cb, cr, a, ColorMatrix::Bt601)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use super::{
     ObjectDefinitionSegment, PaletteDefinitionSegment, PresentationCompositionSegment, SegmentType,
     WindowDefinition, WindowDefinitionSegment,
 };
-use crate::utils::BigEndianReader;
+use crate::utils::{BigEndianReader, ColorMatrix};
 
 #[derive(Debug, Clone)]
 pub enum DisplaySetParseAttempt {
@@ -115,8 +115,16 @@ impl DisplaySet {
 
             match SegmentType::try_from(segment_type) {
                 Ok(SegmentType::PaletteDefinition) => {
+                    // The composition segment comes first in a display set
+                    // and carries the screen size the colors depend on.
+                    let matrix = ColorMatrix::for_height(
+                        display_set
+                            .composition
+                            .as_ref()
+                            .map_or(0, |composition| composition.height),
+                    );
                     if let Some(palette) =
-                        PaletteDefinitionSegment::parse(&mut segment_reader, segment_size)
+                        PaletteDefinitionSegment::parse(&mut segment_reader, segment_size, matrix)
                     {
                         display_set.palettes.push(palette);
                     }
