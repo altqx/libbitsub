@@ -1175,6 +1175,104 @@ timestamp: 00:00:05:500, filepos: 00001000
 
         assert_eq!(fast, expected);
     }
+
+    #[test]
+    fn chg_colcon_close_colors_with_distant_base_palette_does_not_skip_deband() {
+        use super::super::VobSubColconSegment;
+        use super::super::deband::apply_deband_reference;
+        use crate::utils::rgb_to_rgba;
+
+        // Base palette indices 0..=3 are maximally distant (>= 128 apart -> would be no-op alone).
+        // Palette indices 4..=6 are close shades (diff 8 < 64) used ONLY inside CHG_COLCON!
+        let mut palette = VobSubPalette::default();
+        palette.rgba[0] = rgb_to_rgba(0, 0, 0, 255);
+        palette.rgba[1] = rgb_to_rgba(255, 255, 255, 255);
+        palette.rgba[2] = rgb_to_rgba(0, 0, 255, 255);
+        palette.rgba[3] = rgb_to_rgba(255, 0, 0, 255);
+        palette.rgba[4] = rgb_to_rgba(112, 112, 112, 255);
+        palette.rgba[5] = rgb_to_rgba(120, 120, 120, 255);
+        palette.rgba[6] = rgb_to_rgba(128, 128, 128, 255);
+
+        let width = 32u16;
+        let height = 16u16;
+        // 8 lines per field: alternating runs of 8 pixels across colors 1, 2, 3, 1
+        let mut even_field = Vec::new();
+        let mut odd_field = Vec::new();
+        for _ in 0..8 {
+            let line = [(8 << 2) | 1, (8 << 2) | 2, (8 << 2) | 3, (8 << 2) | 1];
+            even_field.extend_from_slice(&line);
+            odd_field.extend_from_slice(&line);
+        }
+        let even_len = even_field.len();
+        let mut data = even_field;
+        data.extend_from_slice(&odd_field);
+
+        let colcon = vec![VobSubColconBand {
+            start_line: 8,
+            end_line: 15,
+            segments: vec![VobSubColconSegment {
+                start_col: 0,
+                color_indices: [0, 4, 5, 6],
+                alpha_values: [0, 15, 15, 15],
+            }],
+        }];
+
+        let packet = SubtitlePacket {
+            timestamp_ms: 0,
+            duration_ms: 1000,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            color_indices: [0, 1, 2, 3],
+            alpha_values: [0, 15, 15, 15],
+            packet_data: SubtitlePacketData::OwnedWithColcon {
+                data,
+                colcon: Box::new(colcon),
+            },
+            even_field_range: 0..even_len,
+            odd_field_range: even_len..even_len * 2,
+        };
+
+        let metadata = super::super::VobSubMetadata::default();
+        let mut parser = VobSubParser::new();
+
+        parser.set_deband_enabled(false);
+        let raw = parser.render_packet(&packet, &[], &palette, &metadata);
+
+        parser.set_deband_enabled(true);
+        let debanded = parser.render_packet(&packet, &[], &palette, &metadata);
+        let reference = apply_deband_reference(
+            &raw.rgba,
+            width as usize,
+            height as usize,
+            &DebandConfig::default(),
+        );
+
+        assert_ne!(
+            debanded.rgba, raw.rgba,
+            "Tier 1 must NOT falsely skip deband when a CHG_COLCON band has close colors"
+        );
+        assert_eq!(
+            debanded.rgba, reference,
+            "Debanded CHG_COLCON frame must be 100% bit-exact with reference"
+        );
+
+        // Also verify threshold == 0.0 through render_packet matches reference bit-for-bit.
+        parser.set_deband_threshold(0.0);
+        let debanded_zero = parser.render_packet(&packet, &[], &palette, &metadata);
+        let ref_zero = apply_deband_reference(
+            &raw.rgba,
+            width as usize,
+            height as usize,
+            &DebandConfig {
+                enabled: true,
+                threshold: 0.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(debanded_zero.rgba, ref_zero);
+    }
 }
 
 /// A VobSub subtitle frame.

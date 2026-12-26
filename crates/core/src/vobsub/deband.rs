@@ -284,7 +284,7 @@ fn read_u32_le(rgba: &[u8], idx: usize) -> u32 {
 }
 
 /// Reference implementation kept for non-positive/NaN threshold fallback and parity tests.
-fn apply_deband_reference(
+pub(crate) fn apply_deband_reference(
     rgba: &[u8],
     width: usize,
     height: usize,
@@ -480,7 +480,7 @@ mod tests {
         }
 
         for threshold in [0.0f32, 0.5, 1.0, 12.5, 32.0, 64.0, 64.5, 128.0, 255.0] {
-            for range in [1u32, 7, 15, 64] {
+            for range in [0u32, 1, 7, 15, 64] {
                 let cfg = DebandConfig {
                     enabled: true,
                     threshold,
