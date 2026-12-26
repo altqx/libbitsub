@@ -433,6 +433,7 @@ self.onmessage = async function(event) {
                 const parser = new wasmModule.VobSubParser();
                 parser.loadFromIdx(request.idxContent);
                 const timestamps = parser.getTimestamps();
+                const filePositions = parser.getCueFilePositions();
                 vobSubParsers.set(request.sessionId, parser);
                 postResponse(
                     {
@@ -441,9 +442,53 @@ self.onmessage = async function(event) {
                         partial: true,
                         hasSubData: !!parser.hasSubData,
                         metadata: buildVobSubMetadata(parser),
-                        timestamps
+                        timestamps,
+                        filePositions
                     },
-                    [timestamps.buffer],
+                    [timestamps.buffer, filePositions.buffer],
+                    _id
+                );
+                break;
+            }
+            case 'setVobSubTotalSize': {
+                const parser = vobSubParsers.get(request.sessionId);
+                if (!parser) {
+                    postResponse({ type: 'error', message: 'VobSub session not found for setVobSubTotalSize' }, [], _id);
+                    break;
+                }
+                parser.setSubTotalSize(request.totalBytes);
+                postResponse({ type: 'vobSubTotalSizeSet' }, [], _id);
+                break;
+            }
+            case 'addVobSubSubRange': {
+                const parser = vobSubParsers.get(request.sessionId);
+                if (!parser) {
+                    postResponse({ type: 'error', message: 'VobSub session not found for addVobSubSubRange' }, [], _id);
+                    break;
+                }
+                parser.addSubRange(request.startOffset, new Uint8Array(request.data));
+                const refinedIndices = [];
+                const refinedEndTimes = [];
+                if (typeof request.cueStartIndex === 'number' && typeof request.cueEndIndex === 'number') {
+                    const startIdx = Math.max(0, request.cueStartIndex | 0);
+                    const endIdx = Math.min(parser.count - 1, request.cueEndIndex | 0);
+                    for (let i = startIdx; i <= endIdx; i++) {
+                        if (parser.hasSubRangeForCue(i)) {
+                            refinedIndices.push(i);
+                            refinedEndTimes.push(parser.getCueEndTime(i));
+                        }
+                    }
+                }
+                const indicesArr = new Uint32Array(refinedIndices);
+                const endsArr = new Float64Array(refinedEndTimes);
+                postResponse(
+                    {
+                        type: 'vobSubRangeAdded',
+                        sparseBytesLoaded: parser.sparseBytesLoaded,
+                        refinedIndices: indicesArr,
+                        refinedEndTimes: endsArr
+                    },
+                    [indicesArr.buffer, endsArr.buffer],
                     _id
                 );
                 break;

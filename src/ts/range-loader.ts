@@ -28,7 +28,27 @@ export interface RangeProbeResult {
   supportsRange: boolean
   size: number | null
   acceptRanges: string | null
+  /** ETag reported by the probe response, if present. */
+  etag?: string | null
+  /** True only when the server actually responded with 206 Partial Content to `bytes=0-0`. */
+  confirmedPartial?: boolean
 }
+
+/** Options for fetching a single HTTP byte range on demand. */
+export interface ByteRangeFetchOptions {
+  signal?: AbortSignal
+  headers?: HeadersInit
+  /** Expected ETag from the initial probe; mismatch triggers fallback. */
+  expectedEtag?: string | null
+  /** Transient retry count for network errors or 5xx/429 responses (default 2). */
+  retries?: number
+  /** Base retry delay in milliseconds (default 50). */
+  retryDelayMs?: number
+}
+
+/** Outcome of fetching a single HTTP byte range on demand. */
+export type ByteRangeFetchResult =
+  { kind: 'ok'; start: number; data: Uint8Array; etag: string | null } | { kind: 'fallback'; reason: string }
 
 const DEFAULT_RANGE_CHUNK_THRESHOLD = 2 * 1024 * 1024
 const DEFAULT_RANGE_CHUNK_SIZE = 512 * 1024
@@ -136,7 +156,9 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
       return {
         supportsRange: true,
         size,
-        acceptRanges: response.headers.get('accept-ranges')
+        acceptRanges: response.headers.get('accept-ranges'),
+        etag: response.headers.get('etag'),
+        confirmedPartial: true
       }
     }
 
@@ -151,7 +173,9 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
       return {
         supportsRange: Boolean(accept && accept.toLowerCase() !== 'none'),
         size,
-        acceptRanges: accept
+        acceptRanges: accept,
+        etag: response.headers.get('etag'),
+        confirmedPartial: false
       }
     }
   } catch {
@@ -165,17 +189,148 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
       signal: options.signal
     })
     if (!head.ok) {
-      return { supportsRange: false, size: null, acceptRanges: null }
+      return { supportsRange: false, size: null, acceptRanges: null, etag: null, confirmedPartial: false }
     }
     const accept = head.headers.get('accept-ranges')
     return {
       supportsRange: Boolean(accept && accept.toLowerCase() !== 'none'),
       size: parseContentLength(head.headers.get('content-length')),
-      acceptRanges: accept
+      acceptRanges: accept,
+      etag: head.headers.get('etag'),
+      confirmedPartial: false
     }
   } catch {
-    return { supportsRange: false, size: null, acceptRanges: null }
+    return { supportsRange: false, size: null, acceptRanges: null, etag: null, confirmedPartial: false }
   }
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true
+  return error instanceof Error && error.name === 'AbortError'
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function isRetryableRangeStatus(status: number): boolean {
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504
+}
+
+/**
+ * Fetch an inclusive HTTP byte range `[start, end]` with transient retry,
+ * AbortSignal support, ETag consistency check, and clean fallback signaling
+ * when a server stops honoring Range requests.
+ */
+export async function fetchByteRange(
+  url: string,
+  start: number,
+  end: number,
+  options: ByteRangeFetchOptions = {}
+): Promise<ByteRangeFetchResult> {
+  const safeStart = Math.max(0, Math.floor(start))
+  const safeEnd = Math.max(safeStart, Math.floor(end))
+  const expectedLen = safeEnd - safeStart + 1
+  const maxRetries = Math.max(0, Math.floor(options.retries ?? 2))
+  const baseDelay = Math.max(0, Math.floor(options.retryDelayMs ?? 50))
+  const headers = mergeHeaders(options.headers, { Range: `bytes=${safeStart}-${safeEnd}` })
+
+  let lastReason = 'Range request failed'
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error ? options.signal.reason : new DOMException('Aborted', 'AbortError')
+    }
+
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: options.signal
+      })
+
+      if (response.status === 200) {
+        try {
+          await response.body?.cancel()
+        } catch {
+          /* ignore */
+        }
+        return { kind: 'fallback', reason: 'Server ignored Range header (200 OK)' }
+      }
+
+      if (response.status === 416) {
+        try {
+          await response.body?.cancel()
+        } catch {
+          /* ignore */
+        }
+        return { kind: 'fallback', reason: 'Range Not Satisfiable (416)' }
+      }
+
+      if (response.status !== 206) {
+        try {
+          await response.body?.cancel()
+        } catch {
+          /* ignore */
+        }
+        lastReason = `Unexpected range status ${response.status}`
+        if (isRetryableRangeStatus(response.status) && attempt < maxRetries) {
+          await sleepAbortable(baseDelay * (attempt + 1), options.signal)
+          continue
+        }
+        return { kind: 'fallback', reason: lastReason }
+      }
+
+      const responseEtag = response.headers.get('etag')
+      if (options.expectedEtag && responseEtag && responseEtag !== options.expectedEtag) {
+        try {
+          await response.body?.cancel()
+        } catch {
+          /* ignore */
+        }
+        return { kind: 'fallback', reason: 'ETag changed during on-demand range loading' }
+      }
+
+      const data = await readRangeBody(response, expectedLen)
+      if (data.byteLength === 0) {
+        lastReason = `Empty range body for bytes=${safeStart}-${safeEnd}`
+        if (attempt < maxRetries) {
+          await sleepAbortable(baseDelay * (attempt + 1), options.signal)
+          continue
+        }
+        return { kind: 'fallback', reason: lastReason }
+      }
+
+      return { kind: 'ok', start: safeStart, data, etag: responseEtag }
+    } catch (error) {
+      if (isAbortError(error, options.signal)) {
+        throw error
+      }
+      lastReason = error instanceof Error ? error.message : String(error)
+      if (attempt < maxRetries) {
+        await sleepAbortable(baseDelay * (attempt + 1), options.signal)
+        continue
+      }
+      return { kind: 'fallback', reason: lastReason }
+    }
+  }
+
+  return { kind: 'fallback', reason: lastReason }
 }
 
 /** Read a range response body, keeping at most `limit` bytes. */

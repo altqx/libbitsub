@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { fetchSubtitleAsset, probeRangeSupport } from './range-loader'
+import { fetchByteRange, fetchSubtitleAsset, probeRangeSupport } from './range-loader'
 
 function makeStreamResponse(chunks: Uint8Array[], init: ResponseInit = {}): Response {
   let index = 0
@@ -218,6 +218,53 @@ test('fetchSubtitleAsset rejects a declared Content-Length above maxBytes', asyn
     await expect(
       fetchSubtitleAsset('https://example.test/track.sup', { preferRange: false, maxBytes: 1000 })
     ).rejects.toThrow(/1000 byte limit/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('fetchByteRange retries transient 503 and returns 206 slice', async () => {
+  const originalFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls++
+    if (calls === 1) return new Response('busy', { status: 503 })
+    return new Response(new Uint8Array([42, 43, 44]), {
+      status: 206,
+      headers: { 'Content-Range': 'bytes 10-12/100', ETag: '"v1"' }
+    })
+  }) as typeof fetch
+
+  try {
+    const res = await fetchByteRange('https://example.test/movie.sub', 10, 12, {
+      expectedEtag: '"v1"',
+      retryDelayMs: 1
+    })
+    expect(calls).toBe(2)
+    expect(res.kind).toBe('ok')
+    if (res.kind === 'ok') {
+      expect(Array.from(res.data)).toEqual([42, 43, 44])
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('fetchByteRange signals fallback on 200 OK, 416, or ETag change', async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.fetch = (async () => new Response(new Uint8Array([1, 2]), { status: 200 })) as typeof fetch
+    const r200 = await fetchByteRange('https://example.test/movie.sub', 0, 1)
+    expect(r200.kind).toBe('fallback')
+
+    globalThis.fetch = (async () => new Response(null, { status: 416 })) as typeof fetch
+    const r416 = await fetchByteRange('https://example.test/movie.sub', 999, 1000)
+    expect(r416.kind).toBe('fallback')
+
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([1, 2]), { status: 206, headers: { ETag: '"v2"' } })) as typeof fetch
+    const rEtag = await fetchByteRange('https://example.test/movie.sub', 0, 1, { expectedEtag: '"v1"' })
+    expect(rEtag.kind).toBe('fallback')
   } finally {
     globalThis.fetch = originalFetch
   }

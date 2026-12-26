@@ -31,7 +31,15 @@ import {
   normalizeSubtitleError,
   warningFromRenderIssue
 } from './diagnostics'
-import { fetchSubtitleAsset, fetchSubtitleText, type AssetFetchOptions, type AssetFetchProgress } from './range-loader'
+import {
+  fetchByteRange,
+  fetchSubtitleAsset,
+  fetchSubtitleText,
+  probeRangeSupport,
+  type AssetFetchOptions,
+  type AssetFetchProgress,
+  type RangeProbeResult
+} from './range-loader'
 import { initWasm } from './wasm'
 import { getOrCreateWorker, sendToWorker } from './worker'
 import { canUseWorkerOffscreenRender } from './capabilities'
@@ -62,6 +70,27 @@ const DEFAULT_DISPLAY_SETTINGS: SubtitleDisplaySettings = {
   bottomPadding: 0,
   safeArea: 0,
   opacity: 1.0
+}
+
+/** Minimum `.sub` file size (1 MiB) before activating IDX-guided on-demand HTTP Range mode. */
+const ON_DEMAND_VOBSUB_MIN_BYTES = 1 * 1024 * 1024
+/** Coalesced HTTP Range window size (256 KiB) per on-demand VobSub fetch. */
+const ON_DEMAND_VOBSUB_WINDOW_BYTES = 256 * 1024
+/** Fallback byte span (64 KiB) for the last cue in an `.idx` when no next filepos exists. */
+const ON_DEMAND_VOBSUB_LAST_CUE_BYTES = 65_536
+/** Maximum byte scan window (256 KiB) for a single VobSub SPU packet (matches Rust core). */
+const ON_DEMAND_VOBSUB_MAX_CUE_BYTES = 262_144
+
+function areFilePositionsValidForOnDemand(filePositions: Float64Array, totalBytes: number): boolean {
+  if (filePositions.length === 0 || !Number.isFinite(totalBytes) || totalBytes <= 0) return false
+  let prev = -1
+  for (let i = 0; i < filePositions.length; i++) {
+    const pos = filePositions[i]
+    if (!Number.isFinite(pos) || pos < 0 || pos >= totalBytes || Math.floor(pos) !== pos) return false
+    if (pos < prev) return false
+    prev = pos
+  }
+  return true
 }
 
 interface SubtitleRenderLayout {
@@ -250,6 +279,11 @@ abstract class BaseVideoSubtitleRenderer {
   /** Fetch options bound to this renderer's lifetime and download budget. */
   protected fetchOptions(preferRange: boolean, onProgress?: (progress: AssetFetchProgress) => void): AssetFetchOptions {
     return { preferRange, onProgress, signal: this.lifecycle.signal, maxBytes: this.maxSubtitleBytes }
+  }
+
+  /** AbortSignal tied to this renderer's lifetime (aborted on dispose). */
+  protected get lifecycleSignal(): AbortSignal {
+    return this.lifecycle.signal
   }
 
   /** Dispose this renderer's parser in the shared worker, if a session was started. */
@@ -1260,6 +1294,16 @@ abstract class BaseVideoSubtitleRenderer {
     return { status: 'rendered', data, warning: null }
   }
 
+  /** Optional async preparation hook before presenting a cue via Worker OffscreenCanvas. */
+  protected prepareCueForOffscreen(_index: number): Promise<void> | null {
+    return null
+  }
+
+  /** Optional hook when Worker OffscreenCanvas reports a missing or truncated sparse byte range. */
+  protected handleOffscreenRangeMiss(_index: number, _issue: string): Promise<boolean> | null {
+    return null
+  }
+
   private renderFrameWorkerOffscreen(time: number, index: number): RenderFrameOutcome {
     const state = this.getWorkerRendererState()
     if (!state.sessionId || !state.workerReady) {
@@ -1270,18 +1314,24 @@ abstract class BaseVideoSubtitleRenderer {
     const token = this.getPresentationToken()
     const sessionId = state.sessionId
     const startedAt = performance.now()
+    const prepPromise = index >= 0 ? this.prepareCueForOffscreen(index) : null
 
-    void sendToWorker({
-      type: 'presentOffscreen',
-      sessionId,
-      format: this.format,
-      index,
-      canvasWidth: this.canvasPixelWidth,
-      canvasHeight: this.canvasPixelHeight,
-      displaySettings: { ...this.displaySettings }
-    })
+    const runPresent = () =>
+      sendToWorker({
+        type: 'presentOffscreen',
+        sessionId,
+        format: this.format,
+        index,
+        canvasWidth: this.canvasPixelWidth,
+        canvasHeight: this.canvasPixelHeight,
+        displaySettings: { ...this.displaySettings }
+      })
+
+    void (
+      prepPromise ? prepPromise.then(() => (this.isCurrentPresentation(token) ? runPresent() : null)) : runPresent()
+    )
       .then((response) => {
-        if (!this.isCurrentPresentation(token)) return
+        if (!response || !this.isCurrentPresentation(token)) return
         if (response.type === 'error') {
           this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
           this.fallbackFromWorkerOffscreen(response.message)
@@ -1293,7 +1343,19 @@ abstract class BaseVideoSubtitleRenderer {
           return
         }
         if (response.status === 'failed') {
-          const warning = warningFromRenderIssue(response.renderIssue?.trim() || null, {
+          const rawIssue = response.renderIssue?.trim() || ''
+          if (index >= 0 && (rawIssue === 'RANGE_MISSING' || rawIssue === 'RANGE_TRUNCATED')) {
+            const recovery = this.handleOffscreenRangeMiss(index, rawIssue)
+            if (recovery) {
+              void recovery.then((recovered) => {
+                if (!recovered || !this.isCurrentPresentation(token)) return
+                this.lastRenderedIndex = -1
+                this.renderAtMediaTime(this.getCurrentSynchronizationTime() - this.timeOffset)
+              })
+              return
+            }
+          }
+          const warning = warningFromRenderIssue(rawIssue || null, {
             format: this.format,
             cueIndex: index
           })
@@ -2223,6 +2285,17 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
   // Cue end times (ms) for the main-thread index lookup in worker mode; starts live in state.timestamps
   private cueEnds: Float64Array | null = null
 
+  // IDX-guided on-demand HTTP Range loading state
+  private onDemandActive = false
+  private onDemandTotalBytes = 0
+  private onDemandEtag: string | null = null
+  private onDemandFilePositions: Float64Array | null = null
+  private onDemandFetchedRanges: Array<{ start: number; end: number }> = []
+  private onDemandInFlight: Array<{ start: number; end: number; promise: Promise<void> }> = []
+  private onDemandFallbackPromise: Promise<void> | null = null
+  private onDemandIdxData: string | null = null
+  private onDemandBytesFetched = 0
+
   constructor(options: VideoVobSubOptions) {
     super(options, 'vobsub')
     this.idxUrl =
@@ -2416,6 +2489,11 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
   }
 
   private async loadVobSubIdxSubStreaming(): Promise<void> {
+    const canProbeRange = Boolean(!this.subContent && this.subUrl && this.rangeRequests && this.streamingLoad)
+    const probePromise: Promise<RangeProbeResult | null> = canProbeRange
+      ? probeRangeSupport(this.subUrl!, this.fetchOptions(true)).catch(() => null)
+      : Promise.resolve(null)
+
     let idxData = this.idxContent
     if (!idxData) {
       if (!this.idxUrl) {
@@ -2426,7 +2504,10 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
         this.fetchOptions(false, (progress) => this.emitLoadProgress('vobsub', progress, 0))
       )
     }
+    if (this.disposed) return
+    this.onDemandIdxData = idxData
 
+    let filePositions: Float64Array = new Float64Array(0)
     let usedWorker = await this.ensureVobSubWorkerSession()
     if (usedWorker && this.state.sessionId) {
       try {
@@ -2441,6 +2522,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
               format: 'vobsub'
             })
           }
+          filePositions = idxResponse.filePositions ?? new Float64Array(0)
           this.applyVobSubIndexState(idxResponse.metadata, idxResponse.timestamps, true, false, true)
           this.state.workerReady = true
           this.emitWorkerState(true, true, this.state.sessionId)
@@ -2470,12 +2552,82 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
     if (!usedWorker) {
       await this.yieldToMain()
+      if (this.disposed) return
       this.vobsubParser = new VobSubParserLowLevel({
         debug: this.debug,
         onWarning: (warning) => this.emitWarning(warning)
       })
       this.vobsubParser.loadFromIdx(idxData)
+      filePositions = this.vobsubParser.getCueFilePositions()
       this.applyVobSubIndexState(this.vobsubParser.getMetadata(), this.vobsubParser.getTimestamps(), true, false, false)
+    }
+
+    const probe = await probePromise
+    if (this.disposed) return
+
+    const canActivateOnDemand =
+      canProbeRange &&
+      probe !== null &&
+      probe.supportsRange &&
+      probe.confirmedPartial === true &&
+      probe.size !== null &&
+      probe.size >= ON_DEMAND_VOBSUB_MIN_BYTES &&
+      areFilePositionsValidForOnDemand(filePositions, probe.size)
+
+    if (canActivateOnDemand) {
+      const totalBytes = probe!.size!
+      if (usedWorker && this.state.sessionId) {
+        const sizeResp = await sendToWorker({
+          type: 'setVobSubTotalSize',
+          sessionId: this.state.sessionId,
+          totalBytes
+        })
+        if (sizeResp.type === 'error') {
+          throw new Error(sizeResp.message)
+        }
+      } else {
+        this.vobsubParser?.setSubTotalSize(totalBytes)
+      }
+      if (this.disposed) return
+
+      this.onDemandActive = true
+      this.onDemandTotalBytes = totalBytes
+      this.onDemandEtag = probe!.etag ?? null
+      this.onDemandFilePositions = filePositions
+      this.onDemandFetchedRanges = []
+      this.onDemandInFlight = []
+      this.onDemandFallbackPromise = null
+      this.onDemandBytesFetched = 0
+      this.cueEnds = this.buildDefaultCueEnds(this.state.timestamps)
+
+      this.isLoaded = true
+      if (usedWorker) {
+        this.state.workerReady = true
+        this.emitWorkerState(true, true, this.state.sessionId)
+      }
+      if (this.state.metadata) {
+        this.setParserMetadata(this.state.metadata)
+        this.emitIndexed('vobsub', this.state.metadata, false)
+      }
+      this.emitLoadProgress(
+        'vobsub',
+        {
+          loaded: 0,
+          total: totalBytes,
+          ratio: 0,
+          rangeSupported: true,
+          strategy: 'range-chunks'
+        },
+        this.state.timestamps.length
+      )
+
+      // Kick off the initial coalesced Range fetch around the current playback position
+      // in parallel with backend/offscreen setup so TTFC completes in 2 RTTs total.
+      const initialIndex = this.findCurrentIndex(this.video.currentTime + this.timeOffset)
+      if (initialIndex >= 0) {
+        void this.ensureOnDemandCueLoaded(initialIndex, false).catch(() => {})
+      }
+      return
     }
 
     let subData: Uint8Array
@@ -2486,9 +2638,12 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       if (!this.subUrl) {
         throw createSubtitleDiagnosticError('MISSING_INPUT', 'No SUB content or URL provided.', { format: 'vobsub' })
       }
+      // If our upfront probe already confirmed the server does not support Range,
+      // skip probing a second time and stream directly via a single GET.
+      const preferRangeForFull = probe !== null ? probe.supportsRange : this.rangeRequests && this.streamingLoad
       const fetched = await fetchSubtitleAsset(
         this.subUrl,
-        this.fetchOptions(this.rangeRequests && this.streamingLoad, (progress) =>
+        this.fetchOptions(preferRangeForFull, (progress) =>
           this.emitLoadProgress('vobsub', progress, this.state.timestamps.length)
         )
       )
@@ -2539,6 +2694,357 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     this.isLoaded = true
     this.setParserMetadata(metadata)
     this.emitIndexed('vobsub', metadata, false)
+  }
+
+  private buildDefaultCueEnds(starts: Float64Array): Float64Array {
+    const ends = new Float64Array(starts.length)
+    for (let i = 0; i < starts.length; i++) {
+      ends[i] = starts[i + 1] ?? starts[i] + 5000
+    }
+    return ends
+  }
+
+  private getCueByteSpan(index: number, widened = false): { start: number; end: number } | null {
+    const positions = this.onDemandFilePositions
+    if (!positions || index < 0 || index >= positions.length || this.onDemandTotalBytes <= 0) return null
+    const start = positions[index]
+    if (start >= this.onDemandTotalBytes) return null
+
+    if (widened) {
+      return {
+        start,
+        end: Math.min(this.onDemandTotalBytes, start + ON_DEMAND_VOBSUB_MAX_CUE_BYTES)
+      }
+    }
+
+    let nextPos = -1
+    for (let j = index + 1; j < positions.length; j++) {
+      if (positions[j] > start) {
+        nextPos = positions[j]
+        break
+      }
+    }
+
+    const rawEnd =
+      nextPos > start
+        ? Math.min(nextPos, start + ON_DEMAND_VOBSUB_MAX_CUE_BYTES)
+        : start + ON_DEMAND_VOBSUB_LAST_CUE_BYTES
+    const end = Math.min(this.onDemandTotalBytes, rawEnd)
+    return end > start ? { start, end } : null
+  }
+
+  private isByteSpanTracked(start: number, end: number): boolean {
+    if (end <= start) return true
+    const ranges = this.onDemandFetchedRanges
+    let cursor = start
+    for (let i = 0; i < ranges.length; i++) {
+      const r = ranges[i]
+      if (r.end <= cursor) continue
+      if (r.start > cursor) return false
+      cursor = r.end
+      if (cursor >= end) return true
+    }
+    return false
+  }
+
+  private recordFetchedRange(start: number, end: number): void {
+    if (end <= start) return
+    const ranges = this.onDemandFetchedRanges
+    ranges.push({ start, end })
+    ranges.sort((a, b) => a.start - b.start)
+    let write = 0
+    for (let i = 1; i < ranges.length; i++) {
+      if (ranges[i].start <= ranges[write].end) {
+        ranges[write].end = Math.max(ranges[write].end, ranges[i].end)
+      } else {
+        write++
+        ranges[write] = ranges[i]
+      }
+    }
+    ranges.length = write + 1
+  }
+
+  private untrackByteSpan(start: number, end: number): void {
+    if (end <= start) return
+    const next: Array<{ start: number; end: number }> = []
+    for (const r of this.onDemandFetchedRanges) {
+      if (r.end <= start || r.start >= end) {
+        next.push(r)
+        continue
+      }
+      if (r.start < start) next.push({ start: r.start, end: start })
+      if (r.end > end) next.push({ start: end, end: r.end })
+    }
+    this.onDemandFetchedRanges = next
+  }
+
+  private computeCoalescedWindow(
+    index: number,
+    widened = false
+  ): { start: number; end: number; cueStartIndex: number; cueEndIndex: number } | null {
+    const positions = this.onDemandFilePositions
+    const cueSpan = this.getCueByteSpan(index, widened)
+    if (!positions || !cueSpan) return null
+
+    const windowStart = cueSpan.start
+    const targetEnd = Math.min(
+      this.onDemandTotalBytes,
+      Math.max(cueSpan.end, windowStart + ON_DEMAND_VOBSUB_WINDOW_BYTES)
+    )
+
+    let windowEnd = cueSpan.end
+    let cueEndIndex = index
+
+    for (let i = index; i < positions.length; i++) {
+      const span = this.getCueByteSpan(i, false)
+      if (!span || span.start < windowStart) continue
+      if (span.end <= targetEnd) {
+        windowEnd = Math.max(windowEnd, span.end)
+        cueEndIndex = i
+      } else {
+        break
+      }
+    }
+
+    if (widened) {
+      windowEnd = Math.max(windowEnd, cueSpan.end)
+    } else {
+      for (const range of this.onDemandFetchedRanges) {
+        if (range.start > windowStart && range.start < windowEnd && range.start >= cueSpan.end) {
+          windowEnd = range.start
+          while (cueEndIndex > index) {
+            const span = this.getCueByteSpan(cueEndIndex, false)
+            if (span && span.end <= windowEnd) break
+            cueEndIndex--
+          }
+          break
+        }
+      }
+    }
+
+    let cueStartIndex = index
+    while (cueStartIndex > 0 && positions[cueStartIndex - 1] === windowStart) {
+      cueStartIndex--
+    }
+
+    return { start: windowStart, end: windowEnd, cueStartIndex, cueEndIndex }
+  }
+
+  private async ensureOnDemandCueLoaded(index: number, widened = false): Promise<void> {
+    if (!this.onDemandActive || this.disposed) return
+    if (this.onDemandFallbackPromise) {
+      await this.onDemandFallbackPromise
+      return
+    }
+
+    const cueSpan = this.getCueByteSpan(index, widened)
+    if (!cueSpan) return
+
+    if (!widened && this.isByteSpanTracked(cueSpan.start, cueSpan.end)) {
+      if (this.state.useWorker || this.vobsubParser?.hasSubRangeForCue(index)) {
+        return
+      }
+      // Rust's 32 MiB LRU evicted this chunk; untrack and re-fetch cleanly.
+      this.untrackByteSpan(cueSpan.start, cueSpan.end)
+    }
+
+    // Deduplicate against any in-flight window that already covers this cue.
+    const existing = this.onDemandInFlight.find((f) => f.start <= cueSpan.start && f.end >= cueSpan.end)
+    if (existing) {
+      await existing.promise
+      return
+    }
+
+    const win = this.computeCoalescedWindow(index, widened)
+    if (!win || win.end <= win.start) return
+
+    const task = (async () => {
+      let fetchResult
+      try {
+        fetchResult = await fetchByteRange(this.subUrl!, win.start, win.end - 1, {
+          signal: this.lifecycleSignal,
+          expectedEtag: this.onDemandEtag
+        })
+      } catch (error) {
+        if (this.disposed || this.lifecycleSignal.aborted) return
+        await this.fallbackToFullSubDownload(error instanceof Error ? error.message : String(error))
+        return
+      }
+
+      if (this.disposed || !this.onDemandActive) return
+
+      if (fetchResult.kind === 'fallback') {
+        await this.fallbackToFullSubDownload(fetchResult.reason)
+        return
+      }
+
+      if (fetchResult.etag && !this.onDemandEtag) {
+        this.onDemandEtag = fetchResult.etag
+      }
+
+      const receivedStart = fetchResult.start
+      const receivedEnd = receivedStart + fetchResult.data.byteLength
+      if (receivedEnd < cueSpan.end && receivedEnd < this.onDemandTotalBytes) {
+        await this.fallbackToFullSubDownload('Short HTTP Range response did not cover target cue')
+        return
+      }
+
+      if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
+        const transferable = createTransferableBuffer(fetchResult.data, false)
+        const resp = await sendToWorker({
+          type: 'addVobSubSubRange',
+          sessionId: this.state.sessionId,
+          startOffset: receivedStart,
+          data: transferable,
+          cueStartIndex: win.cueStartIndex,
+          cueEndIndex: win.cueEndIndex
+        })
+        if (this.disposed || !this.onDemandActive) return
+        if (resp.type === 'error') {
+          await this.fallbackToFullSubDownload(resp.message)
+          return
+        }
+        if (resp.type === 'vobSubRangeAdded' && this.cueEnds) {
+          for (let i = 0; i < resp.refinedIndices.length; i++) {
+            const cueIdx = resp.refinedIndices[i]
+            const endTime = resp.refinedEndTimes[i]
+            if (cueIdx < this.cueEnds.length && Number.isFinite(endTime) && endTime >= 0) {
+              this.cueEnds[cueIdx] = endTime
+            }
+          }
+        }
+      } else if (this.vobsubParser) {
+        this.vobsubParser.addSubRange(receivedStart, fetchResult.data)
+        if (this.cueEnds) {
+          for (let i = win.cueStartIndex; i <= win.cueEndIndex && i < this.cueEnds.length; i++) {
+            if (this.vobsubParser.hasSubRangeForCue(i)) {
+              const endTime = this.vobsubParser.getCueEndTime(i)
+              if (Number.isFinite(endTime) && endTime >= 0) {
+                this.cueEnds[i] = endTime
+              }
+            }
+          }
+        }
+      }
+
+      this.recordFetchedRange(receivedStart, receivedEnd)
+      this.onDemandBytesFetched = Math.min(
+        this.onDemandTotalBytes,
+        this.onDemandBytesFetched + fetchResult.data.byteLength
+      )
+      this.emitLoadProgress(
+        'vobsub',
+        {
+          loaded: this.onDemandBytesFetched,
+          total: this.onDemandTotalBytes,
+          ratio: this.onDemandTotalBytes > 0 ? Math.min(1, this.onDemandBytesFetched / this.onDemandTotalBytes) : null,
+          rangeSupported: true,
+          strategy: 'range-chunks'
+        },
+        this.state.timestamps.length
+      )
+    })()
+
+    const entry = { start: win.start, end: win.end, promise: task }
+    this.onDemandInFlight.push(entry)
+    try {
+      await task
+    } finally {
+      const pos = this.onDemandInFlight.indexOf(entry)
+      if (pos >= 0) this.onDemandInFlight.splice(pos, 1)
+    }
+  }
+
+  private fallbackToFullSubDownload(reason: string): Promise<void> {
+    if (this.disposed) return Promise.resolve()
+    if (!this.onDemandActive && !this.onDemandFallbackPromise) return Promise.resolve()
+    if (this.onDemandFallbackPromise) return this.onDemandFallbackPromise
+
+    this.onDemandFallbackPromise = (async () => {
+      this.emitWarning(
+        createSubtitleWarning('RANGE_FALLBACK', 'VobSub on-demand range loading fell back to full .sub download.', {
+          format: 'vobsub',
+          details: { reason }
+        })
+      )
+
+      if (!this.subUrl) {
+        this.onDemandActive = false
+        return
+      }
+
+      const fetched = await fetchSubtitleAsset(
+        this.subUrl,
+        this.fetchOptions(false, (progress) => this.emitLoadProgress('vobsub', progress, this.state.timestamps.length))
+      )
+      if (this.disposed) return
+
+      const subData = fetched.data
+      if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
+        const transferable = createTransferableBuffer(subData, false)
+        const attachResponse = await sendToWorker({
+          type: 'attachVobSubData',
+          sessionId: this.state.sessionId,
+          subData: transferable
+        })
+        if (this.disposed) return
+        if (attachResponse.type === 'error') {
+          throw new Error(attachResponse.message)
+        }
+        this.onDemandActive = false
+        this.onDemandFetchedRanges = []
+        this.onDemandInFlight = []
+        await this.loadCueTable()
+      } else {
+        if (!this.vobsubParser && this.onDemandIdxData) {
+          this.vobsubParser = new VobSubParserLowLevel({
+            debug: this.debug,
+            onWarning: (warning) => this.emitWarning(warning)
+          })
+          this.vobsubParser.loadFromIdx(this.onDemandIdxData)
+        }
+        this.vobsubParser?.attachSubData(subData)
+        this.onDemandActive = false
+        this.onDemandFetchedRanges = []
+        this.onDemandInFlight = []
+      }
+
+      this.emitLoadProgress(
+        'vobsub',
+        {
+          loaded: subData.byteLength,
+          total: fetched.total ?? subData.byteLength,
+          ratio: 1,
+          rangeSupported: false,
+          strategy: fetched.strategy
+        },
+        this.state.timestamps.length
+      )
+      this.lastRenderedIndex = -1
+      this.renderPausedFrame()
+    })().finally(() => {
+      this.onDemandFallbackPromise = null
+    })
+
+    return this.onDemandFallbackPromise
+  }
+
+  protected override prepareCueForOffscreen(index: number): Promise<void> | null {
+    if (!this.onDemandActive || index < 0) return null
+    const span = this.getCueByteSpan(index, false)
+    if (!span || this.isByteSpanTracked(span.start, span.end)) return null
+    return this.ensureOnDemandCueLoaded(index, false)
+  }
+
+  protected override handleOffscreenRangeMiss(index: number, issue: string): Promise<boolean> | null {
+    if (!this.onDemandActive || index < 0) return null
+    const widened = issue === 'RANGE_TRUNCATED'
+    const span = this.getCueByteSpan(index, false)
+    if (span) this.untrackByteSpan(span.start, span.end)
+    return this.ensureOnDemandCueLoaded(index, widened).then(
+      () => !this.disposed,
+      () => false
+    )
   }
 
   private async loadOnMainThread(subData: Uint8Array, idxData?: string, useMksSource: boolean = false): Promise<void> {
@@ -2649,27 +3155,75 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     if (this.state.useWorker && this.state.workerReady) {
       // Start async render if not already pending
       if (!this.state.pendingRenders.has(index)) {
-        const renderTask = sendToWorker({
-          type: 'renderVobSubAtIndex',
-          sessionId: this.state.sessionId!,
-          index
-        }).then((response) => {
-          if (response.type === 'vobSubFrame') {
-            return {
-              frame: response.frame ? convertFrameData(response.frame) : null,
-              renderIssue: response.renderIssue?.trim() || null
+        const renderTask = (async () => {
+          try {
+            if (this.onDemandActive) {
+              await this.ensureOnDemandCueLoaded(index, false)
+              if (this.disposed) return { frame: null, renderIssue: null }
             }
-          }
 
-          return { frame: null, renderIssue: null }
-        })
+            let response = await sendToWorker({
+              type: 'renderVobSubAtIndex',
+              sessionId: this.state.sessionId!,
+              index
+            })
+
+            // Recover cleanly if Rust LRU evicted the range or a packet spanned past the initial window
+            if (
+              !this.disposed &&
+              this.onDemandActive &&
+              response.type === 'vobSubFrame' &&
+              !response.frame &&
+              (response.renderIssue === 'RANGE_MISSING' || response.renderIssue === 'RANGE_TRUNCATED')
+            ) {
+              const span = this.getCueByteSpan(index, false)
+              if (span) this.untrackByteSpan(span.start, span.end)
+              const widened = response.renderIssue === 'RANGE_TRUNCATED'
+              await this.ensureOnDemandCueLoaded(index, widened)
+              if (this.disposed) return { frame: null, renderIssue: null }
+              response = await sendToWorker({
+                type: 'renderVobSubAtIndex',
+                sessionId: this.state.sessionId!,
+                index
+              })
+              if (
+                !this.disposed &&
+                this.onDemandActive &&
+                response.type === 'vobSubFrame' &&
+                !response.frame &&
+                response.renderIssue === 'RANGE_TRUNCATED'
+              ) {
+                await this.fallbackToFullSubDownload('Truncated VobSub packet exceeded single-cue range window')
+                if (this.disposed) return { frame: null, renderIssue: null }
+                response = await sendToWorker({
+                  type: 'renderVobSubAtIndex',
+                  sessionId: this.state.sessionId!,
+                  index
+                })
+              }
+            }
+
+            if (response.type === 'vobSubFrame') {
+              return {
+                frame: response.frame ? convertFrameData(response.frame) : null,
+                renderIssue: response.renderIssue?.trim() || null
+              }
+            }
+
+            return { frame: null, renderIssue: null }
+          } catch {
+            return { frame: null, renderIssue: null }
+          }
+        })()
 
         const renderPromise = renderTask.then(({ frame }) => frame)
 
         this.state.pendingRenders.set(index, renderPromise)
         this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
         renderTask.then(({ frame, renderIssue }) => {
-          setCachedFrame(this.state, index, frame, renderIssue)
+          if (!this.disposed) {
+            setCachedFrame(this.state, index, frame, renderIssue)
+          }
           this.state.pendingRenders.delete(index)
           this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
         })
@@ -2679,8 +3233,91 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       return undefined
     }
 
+    if (this.onDemandActive && (!this.vobsubParser || !this.vobsubParser.hasSubRangeForCue(index))) {
+      if (!this.state.pendingRenders.has(index)) {
+        const renderTask = (async () => {
+          try {
+            await this.ensureOnDemandCueLoaded(index, false)
+            if (this.disposed || !this.vobsubParser) return { frame: null, renderIssue: null }
+            let frame = this.vobsubParser.renderAtIndex(index) ?? null
+            let renderIssue = this.vobsubParser.getLastRenderIssue()
+            if (
+              !frame &&
+              this.onDemandActive &&
+              (renderIssue === 'RANGE_MISSING' || renderIssue === 'RANGE_TRUNCATED')
+            ) {
+              const span = this.getCueByteSpan(index, false)
+              if (span) this.untrackByteSpan(span.start, span.end)
+              await this.ensureOnDemandCueLoaded(index, renderIssue === 'RANGE_TRUNCATED')
+              if (this.disposed || !this.vobsubParser) return { frame: null, renderIssue: null }
+              frame = this.vobsubParser.renderAtIndex(index) ?? null
+              renderIssue = this.vobsubParser.getLastRenderIssue()
+              if (!frame && this.onDemandActive && renderIssue === 'RANGE_TRUNCATED') {
+                await this.fallbackToFullSubDownload('Truncated VobSub packet exceeded single-cue range window')
+                if (this.disposed || !this.vobsubParser) return { frame: null, renderIssue: null }
+                frame = this.vobsubParser.renderAtIndex(index) ?? null
+                renderIssue = this.vobsubParser.getLastRenderIssue()
+              }
+            }
+            return { frame, renderIssue }
+          } catch {
+            return { frame: null, renderIssue: null }
+          }
+        })()
+
+        const renderPromise = renderTask.then(({ frame }) => frame)
+        this.state.pendingRenders.set(index, renderPromise)
+        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+        renderTask.then(({ frame, renderIssue }) => {
+          if (!this.disposed) {
+            setCachedFrame(this.state, index, frame, renderIssue)
+          }
+          this.state.pendingRenders.delete(index)
+          this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+        })
+      }
+      this.watchPendingRender(index, this.state.pendingRenders.get(index)!)
+      return undefined
+    }
+
     const rendered = this.vobsubParser?.renderAtIndex(index) ?? null
-    setCachedFrame(this.state, index, rendered, this.vobsubParser?.getLastRenderIssue() ?? null)
+    const renderIssue = this.vobsubParser?.getLastRenderIssue() ?? null
+    if (!rendered && this.onDemandActive && (renderIssue === 'RANGE_MISSING' || renderIssue === 'RANGE_TRUNCATED')) {
+      const span = this.getCueByteSpan(index, false)
+      if (span) this.untrackByteSpan(span.start, span.end)
+      if (!this.state.pendingRenders.has(index)) {
+        const retryTask = (async () => {
+          try {
+            await this.ensureOnDemandCueLoaded(index, renderIssue === 'RANGE_TRUNCATED')
+            if (this.disposed || !this.vobsubParser) return { frame: null, renderIssue: null }
+            let frame = this.vobsubParser.renderAtIndex(index) ?? null
+            let issue = this.vobsubParser.getLastRenderIssue()
+            if (!frame && this.onDemandActive && issue === 'RANGE_TRUNCATED') {
+              await this.fallbackToFullSubDownload('Truncated VobSub packet exceeded single-cue range window')
+              if (this.disposed || !this.vobsubParser) return { frame: null, renderIssue: null }
+              frame = this.vobsubParser.renderAtIndex(index) ?? null
+              issue = this.vobsubParser.getLastRenderIssue()
+            }
+            return { frame, renderIssue: issue }
+          } catch {
+            return { frame: null, renderIssue: null }
+          }
+        })()
+        const retryPromise = retryTask.then(({ frame }) => frame)
+        this.state.pendingRenders.set(index, retryPromise)
+        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+        retryTask.then(({ frame, renderIssue: issue }) => {
+          if (!this.disposed) {
+            setCachedFrame(this.state, index, frame, issue)
+          }
+          this.state.pendingRenders.delete(index)
+          this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+        })
+      }
+      this.watchPendingRender(index, this.state.pendingRenders.get(index)!)
+      return undefined
+    }
+    setCachedFrame(this.state, index, rendered, renderIssue)
     this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
     return rendered ?? undefined
   }
@@ -2694,7 +3331,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     if (!metadata || index < 0 || index >= this.state.timestamps.length) return null
 
     const startTime = this.state.timestamps[index]
-    const endTime = this.state.timestamps[index + 1] ?? startTime + 5000
+    const endTime = this.cueEnds?.[index] ?? this.state.timestamps[index + 1] ?? startTime + 5000
     const frame = this.state.frameCache.get(index) ?? null
     const offscreenFrame = this.getOffscreenFrameMetadata(index)
 
@@ -2831,6 +3468,15 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   dispose(): void {
     super.dispose()
+    this.onDemandActive = false
+    this.onDemandTotalBytes = 0
+    this.onDemandEtag = null
+    this.onDemandFilePositions = null
+    this.onDemandFetchedRanges = []
+    this.onDemandInFlight = []
+    this.onDemandFallbackPromise = null
+    this.onDemandIdxData = null
+    this.onDemandBytesFetched = 0
     this.state.frameCache.clear()
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()

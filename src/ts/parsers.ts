@@ -66,6 +66,12 @@ interface WasmVobSubParserWithMks extends WasmVobSubParser {
   loadFromIdx(idxContent: string): void
   attachSubData(data: Uint8Array): void
   readonly hasSubData: boolean
+  getCueFilePositions(): Float64Array
+  setSubTotalSize(totalBytes: number): void
+  readonly subTotalSize: number
+  addSubRange(startOffset: number, data: Uint8Array): void
+  hasSubRangeForCue(index: number): boolean
+  readonly sparseBytesLoaded: number
 }
 
 interface WasmSubtitleRendererWithMks extends WasmSubtitleRenderer {
@@ -628,6 +634,36 @@ export class VobSubParserLowLevel {
 
   get hasSubData(): boolean {
     return this.parser?.hasSubData ?? false
+  }
+
+  getCueFilePositions(): Float64Array {
+    return this.parser?.getCueFilePositions() ?? new Float64Array(0)
+  }
+
+  setSubTotalSize(totalBytes: number): void {
+    this.parser?.setSubTotalSize(totalBytes)
+  }
+
+  addSubRange(startOffset: number, data: Uint8Array): void {
+    try {
+      if (!this.parser) throw new Error('Parser not initialized')
+      this.parser.addSubRange(startOffset, data)
+      this.cueMetadataCache.clear()
+    } catch (error) {
+      throw normalizeSubtitleError(error, { format: 'vobsub' })
+    }
+  }
+
+  hasSubRangeForCue(index: number): boolean {
+    return this.parser?.hasSubRangeForCue(index) ?? false
+  }
+
+  getCueEndTime(index: number): number {
+    return this.parser?.getCueEndTime(index) ?? -1
+  }
+
+  get sparseBytesLoaded(): number {
+    return this.parser?.sparseBytesLoaded ?? 0
   }
 
   /**

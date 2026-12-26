@@ -322,6 +322,40 @@ impl VobSubParser {
         self.inner.get_cue_file_position(index)
     }
 
+    #[wasm_bindgen(js_name = getCueFilePositions)]
+    pub fn get_cue_file_positions(&self) -> Float64Array {
+        timestamps_to_array(self.inner.get_cue_file_positions())
+    }
+
+    #[wasm_bindgen(js_name = setSubTotalSize)]
+    pub fn set_sub_total_size(&mut self, total_bytes: f64) {
+        if total_bytes.is_finite() && total_bytes >= 0.0 {
+            self.inner.set_sub_total_size(total_bytes as u64);
+        }
+    }
+
+    #[wasm_bindgen(getter, js_name = subTotalSize)]
+    pub fn sub_total_size(&self) -> f64 {
+        self.inner.sub_total_size() as f64
+    }
+
+    #[wasm_bindgen(js_name = addSubRange)]
+    pub fn add_sub_range(&mut self, start_offset: f64, data: Vec<u8>) {
+        if start_offset.is_finite() && start_offset >= 0.0 {
+            self.inner.add_sub_range(start_offset as u64, data);
+        }
+    }
+
+    #[wasm_bindgen(js_name = hasSubRangeForCue)]
+    pub fn has_sub_range_for_cue(&self, index: usize) -> bool {
+        self.inner.has_sub_range_for_cue(index)
+    }
+
+    #[wasm_bindgen(getter, js_name = sparseBytesLoaded)]
+    pub fn sparse_bytes_loaded(&self) -> usize {
+        self.inner.sparse_bytes_loaded()
+    }
+
     #[wasm_bindgen(js_name = renderAtIndex)]
     pub fn render_at_index(&mut self, index: usize) -> Option<VobSubFrame> {
         self.inner

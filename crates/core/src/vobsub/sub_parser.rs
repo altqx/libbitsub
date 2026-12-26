@@ -81,8 +81,9 @@ impl SubtitlePacket {
             | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
                 &sub_data[*start..*end]
             }
-            SubtitlePacketData::Owned(data)
-            | SubtitlePacketData::OwnedWithColcon { data, .. } => data,
+            SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
+                data
+            }
         }
     }
 
@@ -104,6 +105,24 @@ impl SubtitlePacket {
             SubtitlePacketData::SharedRange { .. } | SubtitlePacketData::Owned(_) => &[],
         }
     }
+
+    /// Convert any borrowed `SharedRange` payload into an owned buffer so the
+    /// packet can outlive sparse range chunks or chunk merges/evictions.
+    pub(crate) fn into_owned(mut self, source_data: &[u8]) -> Self {
+        self.packet_data = match self.packet_data {
+            SubtitlePacketData::SharedRange { start, end } => {
+                SubtitlePacketData::Owned(source_data[start..end].to_vec())
+            }
+            SubtitlePacketData::SharedRangeWithColcon { start, end, colcon } => {
+                SubtitlePacketData::OwnedWithColcon {
+                    data: source_data[start..end].to_vec(),
+                    colcon,
+                }
+            }
+            owned => owned,
+        };
+        self
+    }
 }
 
 /// Parse a subtitle packet from the SUB file at the given position.
@@ -124,8 +143,22 @@ pub(crate) fn scan_subtitle_packet(
     data: &[u8],
     start_offset: usize,
 ) -> (Option<SubtitlePacket>, usize) {
+    let (packet, end, _truncated) = scan_subtitle_packet_checked(data, start_offset);
+    (packet, end)
+}
+
+/// Parse a subtitle packet at `start_offset` and report whether the packet
+/// appears truncated by the end of `data` (used for sparse byte-range backing).
+pub(crate) fn scan_subtitle_packet_checked(
+    data: &[u8],
+    start_offset: usize,
+) -> (Option<SubtitlePacket>, usize, bool) {
     let mut offset = start_offset;
     let data_len = data.len();
+
+    if start_offset >= data_len {
+        return (None, start_offset, true);
+    }
 
     // Safety: limit how far we scan for a single packet (256KB should be more than enough)
     let max_scan = (start_offset + 262144).min(data_len);
@@ -134,6 +167,7 @@ pub(crate) fn scan_subtitle_packet(
     let mut data_chunks: Vec<(usize, usize)> = Vec::new();
     let mut expected_size: usize = 0;
     let mut collected_size: usize = 0;
+    let mut hit_eof = false;
 
     // Look for MPEG-2 PS headers and collect all packets
     while offset < max_scan.saturating_sub(4) {
@@ -163,10 +197,21 @@ pub(crate) fn scan_subtitle_packet(
                 if offset < data_len {
                     let stuffing = (data[offset] & 0x07) as usize;
                     offset += 1 + stuffing;
+                    if offset > data_len {
+                        hit_eof = true;
+                        break;
+                    }
+                } else {
+                    hit_eof = true;
+                    break;
                 }
             } else {
                 // MPEG-1: 8 bytes
                 offset += 8;
+                if offset > data_len {
+                    hit_eof = true;
+                    break;
+                }
             }
             continue;
         }
@@ -176,6 +221,7 @@ pub(crate) fn scan_subtitle_packet(
             offset += 4;
 
             if offset + 2 > data_len {
+                hit_eof = true;
                 break;
             }
 
@@ -184,7 +230,11 @@ pub(crate) fn scan_subtitle_packet(
 
             let packet_end = match offset.checked_add(pes_length) {
                 Some(packet_end) if packet_end <= data_len => packet_end,
-                _ => break,
+                Some(_) => {
+                    hit_eof = true;
+                    break;
+                }
+                None => break,
             };
 
             if offset + 3 > packet_end {
@@ -239,10 +289,15 @@ pub(crate) fn scan_subtitle_packet(
         if stream_id == 0xBE {
             offset += 4;
             if offset + 2 > data_len {
+                hit_eof = true;
                 break;
             }
             let length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
             offset += 2 + length;
+            if offset > data_len {
+                hit_eof = true;
+                break;
+            }
             continue;
         }
 
@@ -253,6 +308,7 @@ pub(crate) fn scan_subtitle_packet(
             }
             offset += 4;
             if offset + 2 > data_len {
+                hit_eof = true;
                 break;
             }
             let length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
@@ -263,9 +319,11 @@ pub(crate) fn scan_subtitle_packet(
         offset += 1;
     }
 
+    let truncated = hit_eof || (expected_size > 0 && collected_size < expected_size);
+
     // Reassemble collected data
     if data_chunks.is_empty() {
-        return (None, offset);
+        return (None, offset, truncated);
     }
 
     if data_chunks.len() == 1 {
@@ -281,10 +339,14 @@ pub(crate) fn scan_subtitle_packet(
         };
         let subtitle_data = &data[start..trimmed_end];
         if subtitle_data.len() < 4 {
-            return (None, offset);
+            return (None, offset, truncated);
         }
 
-        (parse_subtitle_data(packet_source, data, pts), offset)
+        (
+            parse_subtitle_data(packet_source, data, pts),
+            offset,
+            truncated,
+        )
     } else {
         let final_size = if expected_size > 0 {
             expected_size.min(collected_size)
@@ -304,12 +366,13 @@ pub(crate) fn scan_subtitle_packet(
         }
 
         if merged.len() < 4 {
-            return (None, offset);
+            return (None, offset, truncated);
         }
 
         (
             parse_subtitle_data(SubtitlePacketData::Owned(merged), data, pts),
             offset,
+            truncated,
         )
     }
 }
@@ -339,7 +402,9 @@ fn parse_subtitle_data(
 ) -> Option<SubtitlePacket> {
     let data = match &packet_data {
         SubtitlePacketData::SharedRange { start, end }
-        | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => &source_data[*start..*end],
+        | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
+            &source_data[*start..*end]
+        }
         SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
             data.as_slice()
         }
@@ -542,8 +607,7 @@ fn parse_subtitle_data(
                     colcon: Box::new(colcon_bands),
                 }
             }
-            SubtitlePacketData::Owned(data)
-            | SubtitlePacketData::OwnedWithColcon { data, .. } => {
+            SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
                 SubtitlePacketData::OwnedWithColcon {
                     data,
                     colcon: Box::new(colcon_bands),

@@ -49,12 +49,7 @@ export type SubtitleDiagnosticErrorCode =
 
 /** Stable diagnostic warning code. */
 export type SubtitleDiagnosticWarningCode =
-  | 'BAD_IDX'
-  | 'INVALID_FRAME_DATA'
-  | 'INVALID_SUBTITLE_DATA'
-  | 'MISSING_PALETTE'
-  | 'RANGE_FALLBACK'
-  | 'WORKER_FALLBACK'
+  'BAD_IDX' | 'INVALID_FRAME_DATA' | 'INVALID_SUBTITLE_DATA' | 'MISSING_PALETTE' | 'RANGE_FALLBACK' | 'WORKER_FALLBACK'
 
 /** Strategy used to fetch a subtitle asset. */
 export type AssetFetchStrategy = 'memory' | 'stream' | 'range-chunks' | 'basic'
@@ -142,10 +137,7 @@ export interface SubtitleRenderedFrameData {
 
 /** Canvas target accepted by toCanvas(). */
 export type SubtitleFrameCanvasTarget =
-  | HTMLCanvasElement
-  | OffscreenCanvas
-  | CanvasRenderingContext2D
-  | OffscreenCanvasRenderingContext2D
+  HTMLCanvasElement | OffscreenCanvas | CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 
 /** Options for drawing a rendered frame onto a canvas. */
 export interface SubtitleFrameCanvasOptions extends SubtitleFrameRenderOptions {
@@ -474,6 +466,15 @@ export type WorkerRequest =
   | { type: 'loadVobSub'; sessionId: string; idxContent: string; subData: ArrayBuffer }
   | { type: 'loadVobSubIdx'; sessionId: string; idxContent: string }
   | { type: 'attachVobSubData'; sessionId: string; subData: ArrayBuffer }
+  | { type: 'setVobSubTotalSize'; sessionId: string; totalBytes: number }
+  | {
+      type: 'addVobSubSubRange'
+      sessionId: string
+      startOffset: number
+      data: ArrayBuffer
+      cueStartIndex?: number
+      cueEndIndex?: number
+    }
   | { type: 'loadVobSubMks'; sessionId: string; subData: ArrayBuffer }
   | { type: 'loadVobSubOnly'; sessionId: string; subData: ArrayBuffer }
   | { type: 'renderPgsAtIndex'; sessionId: string; index: number }
@@ -552,6 +553,14 @@ export type WorkerResponse =
       hasSubData: boolean
       metadata: WorkerSessionMetadata
       timestamps: Float64Array
+      filePositions?: Float64Array
+    }
+  | { type: 'vobSubTotalSizeSet' }
+  | {
+      type: 'vobSubRangeAdded'
+      sparseBytesLoaded: number
+      refinedIndices: Uint32Array
+      refinedEndTimes: Float64Array
     }
   | { type: 'pgsFrame'; frame: FrameData | null; renderIssue?: string }
   | { type: 'dvbFrame'; frame: FrameData | null; renderIssue?: string }
