@@ -41,6 +41,40 @@ import {
   trimTransparentImageData
 } from './utils'
 
+const CUE_METADATA_CACHE_LIMIT = 256
+
+function freeWasmHandle(handle: { free?: () => void } | null | undefined): void {
+  if (handle && typeof handle.free === 'function') {
+    handle.free()
+  }
+}
+
+function getBoundedCueMetadata(
+  cache: Map<number, SubtitleCueMetadata | null>,
+  index: number
+): SubtitleCueMetadata | null | undefined {
+  if (!cache.has(index)) return undefined
+  const value = cache.get(index) ?? null
+  cache.delete(index)
+  cache.set(index, value)
+  return value
+}
+
+function setBoundedCueMetadata(
+  cache: Map<number, SubtitleCueMetadata | null>,
+  index: number,
+  value: SubtitleCueMetadata | null,
+  limit = CUE_METADATA_CACHE_LIMIT
+): void {
+  if (cache.has(index)) cache.delete(index)
+  cache.set(index, value)
+  while (cache.size > limit) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
+}
+
 interface WasmPgsParserWithFeed extends WasmPgsParser {
   getTimestampsFrom(start: number): Float64Array
   reset(): void
@@ -206,13 +240,14 @@ export class PgsParser {
   }
 
   /** Get cue metadata for the given index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null {
+  getCueMetadata(index: number, renderedFrame?: SubtitleData | null): SubtitleCueMetadata | null {
     if (!this.parser || index < 0 || index >= this.count) return null
-    if (this.cueMetadataCache.has(index)) return this.cueMetadataCache.get(index) ?? null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
 
     const startTime = this.parser.getCueStartTime(index)
     const endTime = this.parser.getCueEndTime(index)
-    const frame = this.renderAtIndex(index)
+    const frame = renderedFrame !== undefined ? renderedFrame : this.renderAtIndex(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -228,7 +263,7 @@ export class PgsParser {
       compositionState: this.parser.getCueCompositionState(index)
     }
 
-    this.cueMetadataCache.set(index, cueMetadata)
+    setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
     return cueMetadata
   }
 
@@ -316,7 +351,7 @@ export class PgsParser {
         compositionData
       }
     } finally {
-      frame.free?.()
+      freeWasmHandle(frame)
     }
   }
 
@@ -474,13 +509,14 @@ export class DvbParser {
     }
   }
 
-  getCueMetadata(index: number): SubtitleCueMetadata | null {
+  getCueMetadata(index: number, renderedFrame?: SubtitleData | null): SubtitleCueMetadata | null {
     if (!this.parser || index < 0 || index >= this.count) return null
-    if (this.cueMetadataCache.has(index)) return this.cueMetadataCache.get(index) ?? null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
 
     const startTime = this.parser.getCueStartTime(index)
     const endTime = this.parser.getCueEndTime(index)
-    const frame = this.renderAtIndex(index)
+    const frame = renderedFrame !== undefined ? renderedFrame : this.renderAtIndex(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -495,7 +531,7 @@ export class DvbParser {
       compositionState: this.parser.getCuePageState(index)
     }
 
-    this.cueMetadataCache.set(index, cueMetadata)
+    setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
     return cueMetadata
   }
 
@@ -567,7 +603,7 @@ export class DvbParser {
         compositionData
       }
     } finally {
-      frame.free?.()
+      freeWasmHandle(frame)
     }
   }
 
@@ -744,13 +780,14 @@ export class VobSubParserLowLevel {
   }
 
   /** Get cue metadata for the given index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null {
+  getCueMetadata(index: number, renderedFrame?: SubtitleData | null): SubtitleCueMetadata | null {
     if (!this.parser || index < 0 || index >= this.count) return null
-    if (this.cueMetadataCache.has(index)) return this.cueMetadataCache.get(index) ?? null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
 
     const startTime = this.parser.getCueStartTime(index)
     const endTime = this.parser.getCueEndTime(index)
-    const frame = this.renderAtIndex(index)
+    const frame = renderedFrame !== undefined ? renderedFrame : this.renderAtIndex(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -767,7 +804,7 @@ export class VobSubParserLowLevel {
       filePosition: this.parser.getCueFilePosition(index)
     }
 
-    this.cueMetadataCache.set(index, cueMetadata)
+    setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
     return cueMetadata
   }
 
@@ -856,7 +893,7 @@ export class VobSubParserLowLevel {
         ]
       }
     } finally {
-      frame.free?.()
+      freeWasmHandle(frame)
     }
   }
 
@@ -1132,13 +1169,14 @@ export class UnifiedSubtitleParser {
   }
 
   /** Get cue metadata for the given index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null {
+  getCueMetadata(index: number, renderedFrame?: SubtitleData | null): SubtitleCueMetadata | null {
     if (!this.renderer || !this.format || index < 0 || index >= this.count) return null
-    if (this.cueMetadataCache.has(index)) return this.cueMetadataCache.get(index) ?? null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
 
     const startTime = this.renderer.getCueStartTime(index)
     const endTime = this.renderer.getCueEndTime(index)
-    const frame = this.renderAtIndex(index)
+    const frame = renderedFrame !== undefined ? renderedFrame : this.renderAtIndex(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -1154,7 +1192,7 @@ export class UnifiedSubtitleParser {
       trackId: this.format === 'vobsub' ? this.renderer.trackId || null : null
     }
 
-    this.cueMetadataCache.set(index, cueMetadata)
+    setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
     return cueMetadata
   }
 
@@ -1242,7 +1280,7 @@ export class UnifiedSubtitleParser {
         compositionData
       }
     } finally {
-      result.free?.()
+      freeWasmHandle(result)
     }
   }
 

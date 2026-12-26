@@ -33,6 +33,21 @@ const pgsParsers = new Map();
 const dvbParsers = new Map();
 const vobSubParsers = new Map();
 const offscreenSurfaces = new Map();
+const sessionEpochs = new Map();
+
+function freeWasm(handle) {
+    if (handle && typeof handle.free === 'function') {
+        handle.free();
+    }
+}
+
+function checkAndUpdateEpoch(sessionId, epoch) {
+    if (epoch === undefined) return true;
+    const current = sessionEpochs.get(sessionId) || 0;
+    if (epoch < current) return false;
+    if (epoch > current) sessionEpochs.set(sessionId, epoch);
+    return true;
+}
 
 function buildPgsMetadata(parser) {
     return {
@@ -71,19 +86,20 @@ function detachOffscreenSurface(sessionId) {
 function disposeSession(sessionId) {
     const pgsParser = pgsParsers.get(sessionId);
     if (pgsParser) {
-        pgsParser.free();
+        freeWasm(pgsParser);
         pgsParsers.delete(sessionId);
     }
     const dvbParser = dvbParsers.get(sessionId);
     if (dvbParser) {
-        dvbParser.free();
+        freeWasm(dvbParser);
         dvbParsers.delete(sessionId);
     }
     const vobSubParser = vobSubParsers.get(sessionId);
     if (vobSubParser) {
-        vobSubParser.free();
+        freeWasm(vobSubParser);
         vobSubParsers.delete(sessionId);
     }
+    sessionEpochs.delete(sessionId);
     detachOffscreenSurface(sessionId);
 }
 
@@ -249,7 +265,7 @@ function convertFrame(frame, isVobSub) {
 
         return { width: frame.width, height: frame.height, compositions };
     } finally {
-        frame.free?.();
+        freeWasm(frame);
     }
 }
 
@@ -507,7 +523,19 @@ self.onmessage = async function(event) {
                 );
                 break;
             }
+            case 'setSessionEpoch': {
+                const current = sessionEpochs.get(request.sessionId) || 0;
+                if (request.epoch > current) {
+                    sessionEpochs.set(request.sessionId, request.epoch);
+                }
+                postResponse({ type: 'epochSet' }, [], _id);
+                break;
+            }
             case 'renderPgsAtIndex': {
+                if (!checkAndUpdateEpoch(request.sessionId, request.epoch)) {
+                    postResponse({ type: 'pgsFrame', frame: null, skipped: true }, [], _id);
+                    break;
+                }
                 const parser = pgsParsers.get(request.sessionId);
                 if (!parser) { postResponse({ type: 'pgsFrame', frame: null }, [], _id); break; }
                 const frame = parser.renderAtIndex(request.index);
@@ -518,6 +546,10 @@ self.onmessage = async function(event) {
                 break;
             }
             case 'renderDvbAtIndex': {
+                if (!checkAndUpdateEpoch(request.sessionId, request.epoch)) {
+                    postResponse({ type: 'dvbFrame', frame: null, skipped: true }, [], _id);
+                    break;
+                }
                 const parser = dvbParsers.get(request.sessionId);
                 if (!parser) { postResponse({ type: 'dvbFrame', frame: null }, [], _id); break; }
                 const frame = parser.renderAtIndex(request.index);
@@ -528,6 +560,10 @@ self.onmessage = async function(event) {
                 break;
             }
             case 'renderVobSubAtIndex': {
+                if (!checkAndUpdateEpoch(request.sessionId, request.epoch)) {
+                    postResponse({ type: 'vobSubFrame', frame: null, skipped: true }, [], _id);
+                    break;
+                }
                 const parser = vobSubParsers.get(request.sessionId);
                 if (!parser) { postResponse({ type: 'vobSubFrame', frame: null }, [], _id); break; }
                 const frame = parser.renderAtIndex(request.index);
@@ -601,27 +637,30 @@ self.onmessage = async function(event) {
             case 'disposePgs': {
                 const parser = pgsParsers.get(request.sessionId);
                 if (parser) {
-                    parser.free();
+                    freeWasm(parser);
                     pgsParsers.delete(request.sessionId);
                 }
+                sessionEpochs.delete(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
             case 'disposeDvb': {
                 const parser = dvbParsers.get(request.sessionId);
                 if (parser) {
-                    parser.free();
+                    freeWasm(parser);
                     dvbParsers.delete(request.sessionId);
                 }
+                sessionEpochs.delete(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
             case 'disposeVobSub': {
                 const parser = vobSubParsers.get(request.sessionId);
                 if (parser) {
-                    parser.free();
+                    freeWasm(parser);
                     vobSubParsers.delete(request.sessionId);
                 }
+                sessionEpochs.delete(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
@@ -686,6 +725,10 @@ self.onmessage = async function(event) {
                 break;
             }
             case 'presentOffscreen': {
+                if (!checkAndUpdateEpoch(request.sessionId, request.epoch)) {
+                    postResponse({ type: 'offscreenPresented', status: 'empty', skipped: true, compositionCount: 0 }, [], _id);
+                    break;
+                }
                 const surface = offscreenSurfaces.get(request.sessionId);
                 if (!surface) {
                     postResponse({ type: 'offscreenPresented', status: 'failed', fatal: true, renderIssue: 'OFFSCREEN_SURFACE_MISSING' }, [], _id);
