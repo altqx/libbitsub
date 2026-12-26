@@ -92,7 +92,7 @@ impl OdsData {
     #[inline]
     pub fn as_slice<'a>(&'a self, backing: &'a [u8]) -> &'a [u8] {
         match self {
-            Self::Range(start, end) => &backing[*start..*end],
+            Self::Range(start, end) => backing.get(*start..*end).unwrap_or(&[]),
             Self::Owned(vec) => vec.as_slice(),
         }
     }
@@ -100,7 +100,7 @@ impl OdsData {
     #[inline]
     pub fn len(&self) -> usize {
         match self {
-            Self::Range(start, end) => end - start,
+            Self::Range(start, end) => end.saturating_sub(*start),
             Self::Owned(vec) => vec.len(),
         }
     }

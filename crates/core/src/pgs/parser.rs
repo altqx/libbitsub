@@ -451,7 +451,10 @@ impl PgsParser {
             let obj_width: u16;
             let obj_height: u16;
 
-            if let Some(decoded) = indexed_cache.get(&cache_key) {
+            if let Some(decoded) = indexed_cache
+                .get(&cache_key)
+                .filter(|d| d.width == obj.width && d.height == obj.height)
+            {
                 apply_palette_rgba_bytes(&decoded.indexed, &palette.rgba, &mut rgba);
                 obj_width = decoded.width;
                 obj_height = decoded.height;
@@ -717,6 +720,7 @@ impl RenderContext {
             // Fast path: complete single-segment ODS (0xC0) — zero copies, zero allocations!
             if obj.is_first_in_sequence() && obj.is_last_in_sequence() {
                 self.object_parts.remove(&obj.id);
+                updated_multi_ids.retain(|&id| id != obj.id);
                 let declared_size = obj.data_length as usize;
                 let payload_size = declared_size.saturating_sub(4);
                 if obj.width > 0
@@ -1395,5 +1399,339 @@ mod tests {
         let mut direct_full = vec![0xAAu8; 12 * 4];
         decode_rle_to_rgba_bytes(&rle_full, &palette, &mut direct_full);
         assert_eq!(direct_full, expected_full);
+    }
+
+    fn build_single_seg_ods_payload(
+        obj_id: u16,
+        version: u8,
+        w: u16,
+        h: u16,
+        rle: &[u8],
+    ) -> Vec<u8> {
+        let mut ods = Vec::new();
+        ods.extend_from_slice(&obj_id.to_be_bytes());
+        ods.push(version);
+        ods.push(0xC0);
+        let dl = (4 + rle.len()) as u32;
+        ods.push(((dl >> 16) & 0xff) as u8);
+        ods.push(((dl >> 8) & 0xff) as u8);
+        ods.push((dl & 0xff) as u8);
+        ods.extend_from_slice(&w.to_be_bytes());
+        ods.extend_from_slice(&h.to_be_bytes());
+        ods.extend_from_slice(rle);
+        ods
+    }
+
+    #[test]
+    fn streaming_feed_render_before_palette_update_arrives_is_bit_exact() {
+        let rle = vec![1, 2, 0x00, 0x02, 2, 1, 0x00, 0x02]; // 4x2
+
+        // Cue 0: EpochStart defining object 1 with alpha=60
+        let mut cue0 = Vec::new();
+        write_pgs_seg(
+            &mut cue0,
+            90_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
+        );
+        write_pgs_seg(&mut cue0, 90_000, 0x14, &build_pds_payload(60));
+        write_pgs_seg(
+            &mut cue0,
+            90_000,
+            0x15,
+            &build_single_seg_ods_payload(1, 0, 4, 2, &rle),
+        );
+        write_pgs_seg(&mut cue0, 90_000, 0x80, &[]);
+
+        // Cue 1: Normal palette-only update (alpha=220) arriving LATER via feed()
+        let mut cue1 = Vec::new();
+        write_pgs_seg(
+            &mut cue1,
+            180_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1),
+        );
+        write_pgs_seg(&mut cue1, 180_000, 0x14, &build_pds_payload(220));
+        write_pgs_seg(&mut cue1, 180_000, 0x80, &[]);
+
+        // Cue 2: Normal update without palette_update_flag (0x00) still reusing obj 1 with alpha=140
+        let mut cue2 = Vec::new();
+        write_pgs_seg(
+            &mut cue2,
+            270_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x00, 0x00, 1),
+        );
+        write_pgs_seg(&mut cue2, 270_000, 0x14, &build_pds_payload(140));
+        write_pgs_seg(&mut cue2, 270_000, 0x80, &[]);
+
+        // Reference batch parse
+        let combined = [cue0.as_slice(), cue1.as_slice(), cue2.as_slice()].concat();
+        let mut batch = PgsParser::new();
+        assert_eq!(batch.parse(&combined), 3);
+        let ref0 = batch.render_at_index(0).unwrap().compositions[0]
+            .rgba
+            .clone();
+        let ref1 = batch.render_at_index(1).unwrap().compositions[0]
+            .rgba
+            .clone();
+        let ref2 = batch.render_at_index(2).unwrap().compositions[0]
+            .rgba
+            .clone();
+
+        // Progressive streaming: feed(cue 0) -> render(0) BEFORE cue 1 arrives!
+        let mut stream = PgsParser::new();
+        assert_eq!(stream.feed(&cue0), 1);
+        let s0_early = stream.render_at_index(0).unwrap().compositions[0]
+            .rgba
+            .clone();
+        assert_eq!(s0_early, ref0);
+        // Cue 0 went 1-pass since cue 1 had not arrived yet
+        assert_eq!(stream.indexed_cache_bytes, 0);
+
+        // Now cue 1 (palette-only) arrives and is rendered
+        assert_eq!(stream.feed(&cue1), 1);
+        let s1 = stream.render_at_index(1).unwrap().compositions[0]
+            .rgba
+            .clone();
+        assert_eq!(s1, ref1);
+        assert!(stream.indexed_cache_bytes > 0);
+
+        // Seeking back to cue 0 after cue 1 populated indexed_cache must still match ref0 bit-for-bit
+        let s0_back = stream.render_at_index(0).unwrap().compositions[0]
+            .rgba
+            .clone();
+        assert_eq!(s0_back, ref0);
+
+        // Now cue 2 (Normal, palette_update_flag=0x00) arrives and reuses cue 0's object
+        assert_eq!(stream.feed(&cue2), 1);
+        let s2 = stream.render_at_index(2).unwrap().compositions[0]
+            .rgba
+            .clone();
+        assert_eq!(s2, ref2);
+    }
+
+    #[test]
+    fn ods_range_lifecycle_parse_feed_clear_cache_reset_and_three_part_ods() {
+        let rle = vec![1, 2, 1, 2, 2, 1, 2, 1]; // 4x2
+
+        // Build a 3-fragment ODS (0x80 first, 0x00 middle, 0x40 last)
+        let mut cue_3part = Vec::new();
+        write_pgs_seg(
+            &mut cue_3part,
+            90_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x80, 0, 1),
+        );
+        write_pgs_seg(&mut cue_3part, 90_000, 0x14, &build_pds_payload(255));
+        let total_len = (4 + rle.len()) as u32;
+        let mut frag1 = Vec::new();
+        frag1.extend_from_slice(&1u16.to_be_bytes());
+        frag1.push(0);
+        frag1.push(0x80);
+        frag1.push(((total_len >> 16) & 0xff) as u8);
+        frag1.push(((total_len >> 8) & 0xff) as u8);
+        frag1.push((total_len & 0xff) as u8);
+        frag1.extend_from_slice(&4u16.to_be_bytes());
+        frag1.extend_from_slice(&2u16.to_be_bytes());
+        frag1.extend_from_slice(&rle[0..3]);
+        write_pgs_seg(&mut cue_3part, 90_000, 0x15, &frag1);
+
+        let mut frag2 = Vec::new();
+        frag2.extend_from_slice(&1u16.to_be_bytes());
+        frag2.push(0);
+        frag2.push(0x00);
+        frag2.extend_from_slice(&rle[3..6]);
+        write_pgs_seg(&mut cue_3part, 90_000, 0x15, &frag2);
+
+        let mut frag3 = Vec::new();
+        frag3.extend_from_slice(&1u16.to_be_bytes());
+        frag3.push(0);
+        frag3.push(0x40);
+        frag3.extend_from_slice(&rle[6..8]);
+        write_pgs_seg(&mut cue_3part, 90_000, 0x15, &frag3);
+        write_pgs_seg(&mut cue_3part, 90_000, 0x80, &[]);
+
+        // Single-segment cue appended later via feed() after parse_owned()
+        let mut cue_single = Vec::new();
+        write_pgs_seg(
+            &mut cue_single,
+            180_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x80, 0, 1),
+        );
+        write_pgs_seg(&mut cue_single, 180_000, 0x14, &build_pds_payload(180));
+        write_pgs_seg(
+            &mut cue_single,
+            180_000,
+            0x15,
+            &build_single_seg_ods_payload(1, 0, 4, 2, &rle),
+        );
+        write_pgs_seg(&mut cue_single, 180_000, 0x80, &[]);
+
+        // Append truncated trailing garbage to verify no OOB panic on parse_owned
+        let mut with_trunc = cue_3part.clone();
+        with_trunc.extend_from_slice(&cue_single[..20]);
+
+        let mut parser = PgsParser::new();
+        assert_eq!(parser.parse_owned(with_trunc), 1);
+        let f0 = parser.render_at_index(0).unwrap().compositions[0]
+            .rgba
+            .clone();
+        assert_eq!(f0.len(), 4 * 2 * 4);
+
+        // Mix feed() after parse_owned() — existing OdsData::Range entries must remain valid!
+        assert_eq!(parser.feed(&cue_single), 1);
+        assert_eq!(parser.count(), 2);
+        let f1 = parser.render_at_index(1).unwrap().compositions[0]
+            .rgba
+            .clone();
+        assert_eq!(f1[3], 180);
+
+        // clear_cache() must preserve owned_buffer so re-rendering cue 0 succeeds identically
+        parser.clear_cache();
+        assert_eq!(parser.render_at_index(0).unwrap().compositions[0].rgba, f0);
+        assert_eq!(parser.render_at_index(1).unwrap().compositions[0].rgba, f1);
+
+        // reset() clears everything cleanly and subsequent out-of-range renders fail safely
+        parser.reset();
+        assert_eq!(parser.count(), 0);
+        assert!(parser.owned_buffer.is_empty());
+        assert!(parser.render_at_index(0).is_none());
+    }
+
+    #[test]
+    fn backward_seek_across_epochs_and_redefined_object_never_serves_stale_pixels() {
+        let rle_a = vec![1; 4 * 2]; // 4x2 color 1
+        let rle_b = vec![2; 6 * 3]; // 6x3 color 2 (SAME id=1, SAME version=0, NEW dimensions!)
+        let rle_c = vec![1, 2, 1, 2, 1, 2, 1, 2]; // 4x2 alternating (id=1, version=1)
+
+        let mut stream = Vec::new();
+        // Epoch 0, Cue 0: id=1, v=0, 4x2 (color 1)
+        write_pgs_seg(
+            &mut stream,
+            90_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
+        );
+        write_pgs_seg(&mut stream, 90_000, 0x14, &build_pds_payload(255));
+        write_pgs_seg(
+            &mut stream,
+            90_000,
+            0x15,
+            &build_single_seg_ods_payload(1, 0, 4, 2, &rle_a),
+        );
+        write_pgs_seg(&mut stream, 90_000, 0x80, &[]);
+
+        // Epoch 0, Cue 1: palette-only fade on Cue 0's object (caches (0, 1, 0))
+        write_pgs_seg(
+            &mut stream,
+            120_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1),
+        );
+        write_pgs_seg(&mut stream, 120_000, 0x14, &build_pds_payload(200));
+        write_pgs_seg(&mut stream, 120_000, 0x80, &[]);
+
+        // Epoch 0, Cue 2: SAME epoch, redefines id=1 with SAME version=0 but 6x3 & color 2!
+        write_pgs_seg(
+            &mut stream,
+            150_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x00, 0x00, 1),
+        );
+        write_pgs_seg(&mut stream, 150_000, 0x14, &build_pds_payload(255));
+        write_pgs_seg(
+            &mut stream,
+            150_000,
+            0x15,
+            &build_single_seg_ods_payload(1, 0, 6, 3, &rle_b),
+        );
+        write_pgs_seg(&mut stream, 150_000, 0x80, &[]);
+
+        // Epoch 0, Cue 3: palette-only fade on Cue 2's 6x3 object (caches (2, 1, 0))
+        write_pgs_seg(
+            &mut stream,
+            180_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1),
+        );
+        write_pgs_seg(&mut stream, 180_000, 0x14, &build_pds_payload(150));
+        write_pgs_seg(&mut stream, 180_000, 0x80, &[]);
+
+        // Epoch 1, Cue 4: new EpochStart with id=1, v=1, 4x2 alternating
+        write_pgs_seg(
+            &mut stream,
+            270_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
+        );
+        write_pgs_seg(&mut stream, 270_000, 0x14, &build_pds_payload(255));
+        write_pgs_seg(
+            &mut stream,
+            270_000,
+            0x15,
+            &build_single_seg_ods_payload(1, 1, 4, 2, &rle_c),
+        );
+        write_pgs_seg(&mut stream, 270_000, 0x80, &[]);
+
+        // Reference: fresh parser per cue
+        let mut refs = Vec::new();
+        for i in 0..5 {
+            let mut fresh = PgsParser::new();
+            assert_eq!(fresh.parse(&stream), 5);
+            let f = fresh.render_at_index(i).unwrap();
+            let c = &f.compositions[0];
+            refs.push((c.width, c.height, c.rgba.clone()));
+        }
+
+        // Now scrub forward, backward across epochs, and ping-pong inside Epoch 0
+        let mut p = PgsParser::new();
+        assert_eq!(p.parse(&stream), 5);
+        for &idx in &[0, 1, 2, 3, 4, 3, 2, 1, 0, 2, 0, 4, 1, 3, 0] {
+            let f = p.render_at_index(idx).unwrap();
+            let c = &f.compositions[0];
+            assert_eq!(
+                (c.width, c.height, c.rgba.as_slice()),
+                (refs[idx].0, refs[idx].1, refs[idx].2.as_slice()),
+                "mismatch at seek index {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_display_set_incomplete_first_then_valid_complete_ods_renders_complete() {
+        let mut stream = Vec::new();
+        write_pgs_seg(
+            &mut stream,
+            90_000,
+            0x16,
+            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
+        );
+        write_pgs_seg(&mut stream, 90_000, 0x14, &build_pds_payload(255));
+        // Incomplete 0x80 fragment for obj 1
+        let mut incomplete = Vec::new();
+        incomplete.extend_from_slice(&1u16.to_be_bytes());
+        incomplete.push(0);
+        incomplete.push(0x80);
+        incomplete.extend_from_slice(&[0x00, 0x00, 0x20]); // expects 28 payload bytes
+        incomplete.extend_from_slice(&4u16.to_be_bytes());
+        incomplete.extend_from_slice(&2u16.to_be_bytes());
+        incomplete.extend_from_slice(&[1, 1]);
+        write_pgs_seg(&mut stream, 90_000, 0x15, &incomplete);
+        // Followed in the SAME DisplaySet by a valid complete 0xC0 segment for obj 1
+        write_pgs_seg(
+            &mut stream,
+            90_000,
+            0x15,
+            &build_single_seg_ods_payload(1, 1, 4, 2, &[1; 8]),
+        );
+        write_pgs_seg(&mut stream, 90_000, 0x80, &[]);
+
+        let mut parser = PgsParser::new();
+        assert_eq!(parser.parse(&stream), 1);
+        let frame = parser.render_at_index(0).expect("frame");
+        assert_eq!(frame.composition_count(), 1);
+        assert_eq!(frame.compositions[0].rgba.len(), 4 * 2 * 4);
     }
 }

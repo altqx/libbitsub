@@ -154,4 +154,33 @@ mod tests {
         assert_eq!(bytes[2], 255); // B
         assert_eq!(bytes[3], 255); // A
     }
+
+    #[test]
+    fn test_ycbcr_to_rgba_matches_f32_reference_grid() {
+        fn reference_f32(y: u8, cb: u8, cr: u8, a: u8) -> u32 {
+            let y = y as f32;
+            let cb = (cb as f32) - 128.0;
+            let cr = (cr as f32) - 128.0;
+            let r = clamp((y + 1.40200 * cr).round() as i32, 0, 255) as u8;
+            let g = clamp((y - 0.34414 * cb - 0.71414 * cr).round() as i32, 0, 255) as u8;
+            let b = clamp((y + 1.77200 * cb).round() as i32, 0, 255) as u8;
+            u32::from_le_bytes([r, g, b, a])
+        }
+
+        let samples: Vec<u8> = (0u8..=255)
+            .step_by(7)
+            .chain([0, 1, 16, 127, 128, 129, 235, 240, 254, 255])
+            .collect();
+        for &y in &samples {
+            for &cb in &samples {
+                for &cr in &samples {
+                    assert_eq!(
+                        ycbcr_to_rgba(y, cb, cr, 173),
+                        reference_f32(y, cb, cr, 173),
+                        "mismatch for y={y} cb={cb} cr={cr}"
+                    );
+                }
+            }
+        }
+    }
 }

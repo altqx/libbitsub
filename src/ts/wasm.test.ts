@@ -42,6 +42,29 @@ describe('WASM variant selection', () => {
     expect(api.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
   })
 
+  test('falls back to the compat build cleanly if WebAssembly.validate throws on SIMD128 probe', async () => {
+    let callCount = 0
+    const validate = spyOn(WebAssembly, 'validate').mockImplementation(() => {
+      callCount += 1
+      if (callCount <= 2) return true
+      throw new TypeError('unsupported SIMD opcode')
+    })
+    const api = await importFreshWasmApi()
+    try {
+      expect(api.getWasmVariant()).toBe('compat')
+      expect(callCount).toBe(3)
+    } finally {
+      validate.mockRestore()
+    }
+    expect(api.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
+    expect(api.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
+
+    await api.initWasm()
+    const parser = new (api.getWasm().PgsParser)()
+    expect(parser.count).toBe(0)
+    parser.free()
+  })
+
   test('falls back to the compat build when the engine rejects those features', async () => {
     const validate = spyOn(WebAssembly, 'validate').mockReturnValue(false)
     const api = await importFreshWasmApi()
