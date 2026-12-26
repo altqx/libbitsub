@@ -8,6 +8,8 @@ import type {
 } from './types'
 import { getSubtitleBounds } from './utils'
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
+
 function blendSourceOver(dst: Uint8ClampedArray, dstIndex: number, src: Uint8ClampedArray, srcIndex: number): void {
   const srcAlpha = src[srcIndex + 3]
   if (srcAlpha === 0) return
@@ -157,7 +159,117 @@ function normalizeRenderedFrame(
 
 /** Default output area limit, matching the per-frame limit of the parsers. */
 const DEFAULT_MAX_EXPORT_PIXELS = 16_777_216
-const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
+
+function copyExactBoundsComposition(src: Uint8ClampedArray, totalPixels: number): Uint8ClampedArray<ArrayBuffer> {
+  const expectedBytes = totalPixels * 4
+  const output = new Uint8ClampedArray(src.byteLength === expectedBytes ? src : src.subarray(0, expectedBytes))
+  const output32 = new Uint32Array(output.buffer, output.byteOffset, totalPixels)
+  for (let i = 0; i < totalPixels; i += 1) {
+    if ((output32[i] - 1) >>> 0 < 0x00ffffff) {
+      output32[i] = 0
+    }
+  }
+  return output
+}
+
+function copyNonOverlappingU32(
+  output32: Uint32Array,
+  targetWidth: number,
+  src32: Uint32Array,
+  srcWidth: number,
+  dstX: number,
+  dstY: number,
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number
+): void {
+  if (startX === 0 && endX === targetWidth && dstX === 0 && srcWidth === targetWidth) {
+    let si = (startY - dstY) * srcWidth
+    let di = startY * targetWidth
+    const diEnd = endY * targetWidth
+    for (; di < diEnd; di += 1, si += 1) {
+      const sp = src32[si]
+      if (sp >= 0x01000000) {
+        output32[di] = sp
+      }
+    }
+    return
+  }
+
+  const copyWidth = endX - startX
+  for (let y = startY; y < endY; y += 1) {
+    let si = (y - dstY) * srcWidth + (startX - dstX)
+    let di = y * targetWidth + startX
+    const diEnd = di + copyWidth
+    for (; di < diEnd; di += 1, si += 1) {
+      const sp = src32[si]
+      if (sp >= 0x01000000) {
+        output32[di] = sp
+      }
+    }
+  }
+}
+
+function blendOverlappingU32(
+  output32: Uint32Array,
+  targetWidth: number,
+  src32: Uint32Array,
+  srcWidth: number,
+  dstX: number,
+  dstY: number,
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number
+): void {
+  const copyWidth = endX - startX
+  for (let y = startY; y < endY; y += 1) {
+    let si = (y - dstY) * srcWidth + (startX - dstX)
+    let di = y * targetWidth + startX
+    const diEnd = di + copyWidth
+    for (; di < diEnd; di += 1, si += 1) {
+      const sp = src32[si]
+      const sa = sp >>> 24
+      if (sa === 0) continue
+
+      if (sa === 255) {
+        output32[di] = sp
+        continue
+      }
+
+      const dp = output32[di]
+      const da = dp >>> 24
+      if (da === 0) {
+        output32[di] = sp
+        continue
+      }
+
+      const srcAlphaNorm = sa / 255
+      const dstAlphaNorm = da / 255
+      const invSrcAlpha = 1 - srcAlphaNorm
+      const outAlphaNorm = srcAlphaNorm + dstAlphaNorm * invSrcAlpha
+
+      if (outAlphaNorm <= 0) {
+        output32[di] = 0
+        continue
+      }
+
+      const srcRed = (sp & 0xff) * srcAlphaNorm
+      const srcGreen = ((sp >>> 8) & 0xff) * srcAlphaNorm
+      const srcBlue = ((sp >>> 16) & 0xff) * srcAlphaNorm
+      const dstRed = (dp & 0xff) * dstAlphaNorm
+      const dstGreen = ((dp >>> 8) & 0xff) * dstAlphaNorm
+      const dstBlue = ((dp >>> 16) & 0xff) * dstAlphaNorm
+
+      const r = Math.round((srcRed + dstRed * invSrcAlpha) / outAlphaNorm)
+      const g = Math.round((srcGreen + dstGreen * invSrcAlpha) / outAlphaNorm)
+      const b = Math.round((srcBlue + dstBlue * invSrcAlpha) / outAlphaNorm)
+      const a = Math.round(outAlphaNorm * 255)
+      output32[di] = ((a << 24) | (b << 16) | (g << 8) | r) >>> 0
+    }
+  }
+}
 
 /** Compose a subtitle frame into RGBA pixels. */
 export function renderFrameData(
@@ -185,14 +297,40 @@ export function renderFrameData(
   ) {
     throw new RangeError(`Subtitle frame export of ${targetWidth}x${targetHeight} exceeds the ${maxPixels} pixel limit`)
   }
-  const output = new Uint8ClampedArray(targetWidth * targetHeight * 4)
-  const dst32 = IS_LITTLE_ENDIAN ? new Uint32Array(output.buffer, output.byteOffset, targetWidth * targetHeight) : null
 
-  let drawnMinX = targetWidth
-  let drawnMinY = targetHeight
-  let drawnMaxX = 0
-  let drawnMaxY = 0
-  let hasDrawn = false
+  // Fast path: single composition matching the exact output dimensions (common for crop: 'bounds').
+  if (frame.compositionData.length === 1) {
+    const comp = frame.compositionData[0]
+    const src = comp.pixelData.data
+    const expectedSrcBytes = targetWidth * targetHeight * 4
+    if (
+      IS_LITTLE_ENDIAN &&
+      comp.x === offsetX &&
+      comp.y === offsetY &&
+      comp.pixelData.width === targetWidth &&
+      comp.pixelData.height === targetHeight &&
+      src.byteLength >= expectedSrcBytes
+    ) {
+      const output = copyExactBoundsComposition(src, targetWidth * targetHeight)
+      return {
+        imageData: new ImageData(output, targetWidth, targetHeight),
+        bounds,
+        offsetX,
+        offsetY,
+        screenWidth: frame.width,
+        screenHeight: frame.height,
+        crop,
+        compositionCount: 1
+      }
+    }
+  }
+
+  const output = new Uint8ClampedArray(targetWidth * targetHeight * 4)
+  const output32 =
+    IS_LITTLE_ENDIAN && (output.byteOffset & 3) === 0
+      ? new Uint32Array(output.buffer, output.byteOffset, targetWidth * targetHeight)
+      : null
+  const drawnRects: Array<{ startX: number; startY: number; endX: number; endY: number }> = []
 
   for (const composition of frame.compositionData) {
     const src = composition.pixelData.data
@@ -210,77 +348,22 @@ export function renderFrameData(
 
     if (startX >= endX || startY >= endY) continue
 
-    const rowWidth = endX - startX
-    const disjointFromDrawn =
-      !hasDrawn || endX <= drawnMinX || startX >= drawnMaxX || endY <= drawnMinY || startY >= drawnMaxY
+    let overlaps = false
+    for (let j = 0; j < drawnRects.length; j += 1) {
+      const prev = drawnRects[j]
+      if (startX < prev.endX && endX > prev.startX && startY < prev.endY && endY > prev.startY) {
+        overlaps = true
+        break
+      }
+    }
 
-    if (dst32 && (src.byteOffset & 3) === 0 && src.byteLength >= srcWidth * srcHeight * 4) {
+    const expectedSrcBytes = srcWidth * srcHeight * 4
+    if (output32 && (src.byteOffset & 3) === 0 && src.byteLength >= expectedSrcBytes) {
       const src32 = new Uint32Array(src.buffer, src.byteOffset, srcWidth * srcHeight)
-
-      if (disjointFromDrawn) {
-        // Fast path into empty destination: copy non-transparent 32-bit pixels directly
-        // while keeping transparent pixels zeroed to match blendSourceOver bit-for-bit.
-        if (startX === 0 && endX === targetWidth && dstX === 0 && srcWidth === targetWidth) {
-          let s = (startY - dstY) * srcWidth
-          let d = startY * targetWidth
-          const dEnd = endY * targetWidth
-          for (; d < dEnd; d += 1, s += 1) {
-            const spx = src32[s]
-            if (spx >= 0x01000000) dst32[d] = spx
-          }
-        } else {
-          for (let y = startY; y < endY; y += 1) {
-            let s = (y - dstY) * srcWidth + (startX - dstX)
-            let d = y * targetWidth + startX
-            const dEnd = d + rowWidth
-            for (; d < dEnd; d += 1, s += 1) {
-              const spx = src32[s]
-              if (spx >= 0x01000000) dst32[d] = spx
-            }
-          }
-        }
+      if (!overlaps) {
+        copyNonOverlappingU32(output32, targetWidth, src32, srcWidth, dstX, dstY, startX, startY, endX, endY)
       } else {
-        for (let y = startY; y < endY; y += 1) {
-          let s = (y - dstY) * srcWidth + (startX - dstX)
-          let d = y * targetWidth + startX
-          const dEnd = d + rowWidth
-          for (; d < dEnd; d += 1, s += 1) {
-            const spx = src32[s]
-            if (spx < 0x01000000) continue
-            if (spx >= 0xff000000) {
-              dst32[d] = spx
-              continue
-            }
-            const dpx = dst32[d]
-            if (dpx < 0x01000000) {
-              dst32[d] = spx
-              continue
-            }
-
-            const srcAlpha = spx >>> 24
-            const dstAlpha = dpx >>> 24
-            const srcAlphaNorm = srcAlpha / 255
-            const dstAlphaNorm = dstAlpha / 255
-            const invSrcAlpha = 1 - srcAlphaNorm
-            const outAlphaNorm = srcAlphaNorm + dstAlphaNorm * invSrcAlpha
-
-            if (outAlphaNorm <= 0) {
-              dst32[d] = 0
-              continue
-            }
-
-            const dstWeight = dstAlphaNorm * invSrcAlpha
-            const outR = Math.round(((spx & 0xff) * srcAlphaNorm + (dpx & 0xff) * dstWeight) / outAlphaNorm)
-            const outG = Math.round(
-              (((spx >>> 8) & 0xff) * srcAlphaNorm + ((dpx >>> 8) & 0xff) * dstWeight) / outAlphaNorm
-            )
-            const outB = Math.round(
-              (((spx >>> 16) & 0xff) * srcAlphaNorm + ((dpx >>> 16) & 0xff) * dstWeight) / outAlphaNorm
-            )
-            const outA = Math.round(outAlphaNorm * 255)
-            dst32[d] = (outR | (outG << 8) | (outB << 16) | (outA << 24)) >>> 0
-          }
-        }
+        blendOverlappingU32(output32, targetWidth, src32, srcWidth, dstX, dstY, startX, startY, endX, endY)
       }
     } else {
       for (let y = startY; y < endY; y += 1) {
@@ -295,11 +378,7 @@ export function renderFrameData(
       }
     }
 
-    hasDrawn = true
-    if (startX < drawnMinX) drawnMinX = startX
-    if (startY < drawnMinY) drawnMinY = startY
-    if (endX > drawnMaxX) drawnMaxX = endX
-    if (endY > drawnMaxY) drawnMaxY = endY
+    drawnRects.push({ startX, startY, endX, endY })
   }
 
   return {

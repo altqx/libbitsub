@@ -165,6 +165,16 @@ export interface SubtitleCueBounds {
   height: number
 }
 
+/** Options for querying cue metadata. */
+export interface SubtitleCueMetadataOptions {
+  /**
+   * When `false`, skip pixel decoding when the cue is not already cached and
+   * return header-level timing/composition metadata (`bounds: null` if uncached).
+   * Defaults to `true` for full trimmed pixel bounds.
+   */
+  includeBounds?: boolean
+}
+
 /** Indexed cue timing and placement metadata. */
 export interface SubtitleCueMetadata {
   index: number
@@ -214,7 +224,9 @@ export interface OpenedSubtitles {
     options?: SubtitleFrameRenderOptions
   ): SubtitleRenderedFrameData | undefined
   /** Get cue metadata for a specific cue index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null
+  getCueMetadata(index: number, options?: SubtitleCueMetadataOptions): SubtitleCueMetadata | null
+  /** Get the cue end time in milliseconds without decoding pixels. */
+  getCueEndTime?(index: number): number
   /** Get the latest non-fatal render issue. */
   getLastRenderIssue(): string | null
   /** Clear parser-side caches. */

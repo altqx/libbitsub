@@ -1381,15 +1381,26 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
   if (isOpenedSubtitles(source)) {
     const cues: EncodeCueInput[] = []
     const count = source.metadata.cueCount
+    const timestamps = source.timestamps
     for (let i = 0; i < count; i++) {
       throwIfAborted(options?.signal)
-      const meta = source.getCueMetadata(i)
-      if (!meta || meta.endTime <= meta.startTime) continue
+      let startTime: number
+      let endTime: number
+      if (typeof source.getCueEndTime === 'function' && i < timestamps.length) {
+        startTime = timestamps[i]
+        endTime = source.getCueEndTime(i)
+      } else {
+        const meta = source.getCueMetadata(i, { includeBounds: false })
+        if (!meta) continue
+        startTime = meta.startTime
+        endTime = meta.endTime
+      }
+      if (!(endTime > startTime)) continue
       const data = source.renderAtIndex(i)
       if (!data || data.compositionData.length === 0) continue
       cues.push({
-        startMs: Math.round(meta.startTime),
-        endMs: Math.round(meta.endTime),
+        startMs: Math.round(startTime),
+        endMs: Math.round(endTime),
         subtitleData: data
       })
     }
