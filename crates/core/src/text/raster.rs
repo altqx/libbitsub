@@ -214,6 +214,15 @@ struct MatchedFace {
     faux_italic: bool,
 }
 
+struct CachedFaceMetrics {
+    units_per_em: f32,
+    ascent: f32,
+    descent: f32,
+    underline_offset: f32,
+    strikeout_offset: f32,
+    stroke_size: f32,
+}
+
 struct LoadedFace {
     data: Arc<dyn AsRef<[u8]> + Send + Sync>,
     face_index: u32,
@@ -221,6 +230,11 @@ struct LoadedFace {
     cache_key: CacheKey,
     weight: u16,
     italic: bool,
+    metrics: CachedFaceMetrics,
+    /// Bitset for ASCII codepoints `0..128` indicating whether this face maps the char.
+    ascii_coverage: [u64; 2],
+    /// Memoized charmap coverage for non-ASCII codepoints.
+    non_ascii_coverage: HashMap<char, bool>,
 }
 
 impl LoadedFace {
@@ -234,6 +248,26 @@ impl LoadedFace {
         let mut r = FontRef::from_index(self.bytes(), self.face_index as usize)?;
         r.key = self.cache_key;
         Some(r)
+    }
+
+    #[inline]
+    fn has_char(&mut self, ch: char) -> bool {
+        let code = ch as u32;
+        if code < 128 {
+            let word = (code >> 6) as usize;
+            let bit = code & 63;
+            return ((self.ascii_coverage[word] >> bit) & 1) != 0;
+        }
+        if let Some(&cached) = self.non_ascii_coverage.get(&ch) {
+            return cached;
+        }
+        let has = self
+            .swash_font_ref()
+            .is_some_and(|fref| fref.charmap().map(ch) != 0);
+        if self.non_ascii_coverage.len() < 4096 {
+            self.non_ascii_coverage.insert(ch, has);
+        }
+        has
     }
 }
 
@@ -252,13 +286,49 @@ fn load_face_from_db(db: &Database, id: FontId) -> Option<LoadedFace> {
     };
 
     let hb_font = HbFont::new(data.clone(), face_index)?;
+    let cache_key = CacheKey::new();
+
+    let mut ascii_coverage = [0u64; 2];
+    let metrics = if let Some(mut fref) = FontRef::from_index(data.as_ref().as_ref(), face_index as usize) {
+        fref.key = cache_key;
+        let cmap = fref.charmap();
+        for code in 0u32..128 {
+            if let Some(ch) = char::from_u32(code) {
+                if cmap.map(ch) != 0 {
+                    ascii_coverage[(code >> 6) as usize] |= 1u64 << (code & 63);
+                }
+            }
+        }
+        let m = fref.metrics(&[]);
+        CachedFaceMetrics {
+            units_per_em: (m.units_per_em as f32).max(1.0),
+            ascent: m.ascent,
+            descent: m.descent,
+            underline_offset: m.underline_offset,
+            strikeout_offset: m.strikeout_offset,
+            stroke_size: m.stroke_size,
+        }
+    } else {
+        CachedFaceMetrics {
+            units_per_em: 1000.0,
+            ascent: 800.0,
+            descent: 200.0,
+            underline_offset: -100.0,
+            strikeout_offset: 300.0,
+            stroke_size: 50.0,
+        }
+    };
+
     Some(LoadedFace {
         data,
         face_index,
         hb_font,
-        cache_key: CacheKey::new(),
+        cache_key,
         weight,
         italic,
+        metrics,
+        ascii_coverage,
+        non_ascii_coverage: HashMap::new(),
     })
 }
 
@@ -312,17 +382,84 @@ fn metric_compatible_aliases(family: &str) -> &'static [&'static str] {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IndexedFaceEntry {
+    id: FontId,
+    weight: u16,
+    italic: bool,
+}
+
+#[derive(Default)]
+struct FamilyIndex {
+    by_name: HashMap<String, Vec<IndexedFaceEntry>>,
+    all_faces: Vec<IndexedFaceEntry>,
+}
+
+impl FamilyIndex {
+    fn from_db(db: &Database) -> Self {
+        let mut by_name: HashMap<String, Vec<IndexedFaceEntry>> = HashMap::new();
+        let mut all_faces = Vec::with_capacity(db.len());
+        for face in db.faces() {
+            let entry = IndexedFaceEntry {
+                id: face.id,
+                weight: face.weight.0,
+                italic: matches!(face.style, FontStyle::Italic | FontStyle::Oblique),
+            };
+            all_faces.push(entry);
+            for (name, _) in &face.families {
+                let lower = name.to_ascii_lowercase();
+                let list = by_name.entry(lower).or_default();
+                if list.last().is_none_or(|e| e.id != entry.id) {
+                    list.push(entry);
+                }
+            }
+            if !face.post_script_name.is_empty() {
+                let ps_lower = face.post_script_name.to_ascii_lowercase();
+                let list = by_name.entry(ps_lower).or_default();
+                if !list.iter().any(|e| e.id == entry.id) {
+                    list.push(entry);
+                }
+            }
+        }
+        Self { by_name, all_faces }
+    }
+
+    fn best_for_family(&self, family_lower: &str, weight: u16, italic: bool) -> Option<(FontId, u16, bool)> {
+        let candidates = self.by_name.get(family_lower)?;
+        let mut best: Option<(FontId, u32, u16, bool)> = None;
+        for &entry in candidates {
+            let italic_pen: u32 = if entry.italic == italic { 0 } else { 1000 };
+            let weight_pen: u32 = (entry.weight as i32 - weight as i32).unsigned_abs();
+            let score = italic_pen + weight_pen;
+            if best.is_none_or(|b| score < b.1) {
+                best = Some((entry.id, score, entry.weight, entry.italic));
+                if score == 0 {
+                    break;
+                }
+            }
+        }
+        best.map(|(id, _, w, it)| (id, w, it))
+    }
+}
+
 struct FontResolver<'a> {
     engine_db: &'a Database,
+    engine_family_index: &'a FamilyIndex,
     engine_cache: &'a mut HashMap<FontId, LoadedFace>,
     embedded_db: Database,
+    embedded_family_index: FamilyIndex,
     embedded_cache: HashMap<FontId, LoadedFace>,
     fallback_order_cache: Vec<FontKey>,
+    /// Per-render cache mapping `(requested_lower, weight, italic)` -> `Option<MatchedFace>`.
+    primary_cache: HashMap<(String, u16, bool), Option<MatchedFace>>,
+    /// Per-render cache for character fallback misses: `(preferred.key, weight, italic, ch)` -> `MatchedFace`.
+    char_fallback_cache: HashMap<(FontKey, u16, bool, char), MatchedFace>,
 }
 
 impl<'a> FontResolver<'a> {
     fn new(
         engine_db: &'a Database,
+        engine_family_index: &'a FamilyIndex,
         engine_cache: &'a mut HashMap<FontId, LoadedFace>,
         embedded_fonts: &[EmbeddedFont],
     ) -> Self {
@@ -332,21 +469,26 @@ impl<'a> FontResolver<'a> {
                 embedded_db.load_font_source(FontSource::Binary(Arc::new(ef.data.clone())));
             }
         }
+        let embedded_family_index = FamilyIndex::from_db(&embedded_db);
 
         let mut fallback_order_cache = Vec::with_capacity(embedded_db.len() + engine_db.len());
-        for face in embedded_db.faces() {
-            fallback_order_cache.push(FontKey::Embedded(face.id));
+        for entry in &embedded_family_index.all_faces {
+            fallback_order_cache.push(FontKey::Embedded(entry.id));
         }
-        for face in engine_db.faces() {
-            fallback_order_cache.push(FontKey::Engine(face.id));
+        for entry in &engine_family_index.all_faces {
+            fallback_order_cache.push(FontKey::Engine(entry.id));
         }
 
         Self {
             engine_db,
+            engine_family_index,
             engine_cache,
             embedded_db,
+            embedded_family_index,
             embedded_cache: HashMap::new(),
             fallback_order_cache,
+            primary_cache: HashMap::new(),
+            char_fallback_cache: HashMap::new(),
         }
     }
 
@@ -355,74 +497,52 @@ impl<'a> FontResolver<'a> {
     }
 
     fn get_face(&mut self, key: FontKey) -> Option<&LoadedFace> {
+        self.get_face_mut(key).map(|f| &*f)
+    }
+
+    fn get_face_mut(&mut self, key: FontKey) -> Option<&mut LoadedFace> {
         match key {
             FontKey::Engine(id) => {
                 if !self.engine_cache.contains_key(&id) {
                     let loaded = load_face_from_db(self.engine_db, id)?;
                     self.engine_cache.insert(id, loaded);
                 }
-                self.engine_cache.get(&id)
+                self.engine_cache.get_mut(&id)
             }
             FontKey::Embedded(id) => {
                 if !self.embedded_cache.contains_key(&id) {
                     let loaded = load_face_from_db(&self.embedded_db, id)?;
                     self.embedded_cache.insert(id, loaded);
                 }
-                self.embedded_cache.get(&id)
+                self.embedded_cache.get_mut(&id)
             }
         }
     }
 
     fn face_has_char(&mut self, key: FontKey, ch: char) -> bool {
-        let Some(face) = self.get_face(key) else {
+        let Some(face) = self.get_face_mut(key) else {
             return false;
         };
-        let Some(fref) = face.swash_font_ref() else {
-            return false;
-        };
-        fref.charmap().map(ch) != 0
+        face.has_char(ch)
     }
 
-    fn best_in_db(db: &Database, family_lower: &str, weight: u16, italic: bool) -> Option<(FontId, u16, bool)> {
-        let mut best: Option<(FontId, u32, u16, bool)> = None;
-        for face in db.faces() {
-            let matches_family = face
-                .families
-                .iter()
-                .any(|(name, _)| name.to_ascii_lowercase() == family_lower)
-                || face.post_script_name.to_ascii_lowercase() == family_lower;
-            if !matches_family {
-                continue;
-            }
-            let face_italic = matches!(face.style, FontStyle::Italic | FontStyle::Oblique);
-            let italic_pen: u32 = if face_italic == italic { 0 } else { 1000 };
-            let weight_pen: u32 = (face.weight.0 as i32 - weight as i32).unsigned_abs();
-            let score = italic_pen + weight_pen;
-            if best.is_none_or(|b| score < b.1) {
-                best = Some((face.id, score, face.weight.0, face_italic));
-            }
-        }
-        best.map(|(id, _, w, it)| (id, w, it))
-    }
-
-    fn match_family(
+    fn match_family_lower(
         &self,
-        family: &str,
+        lower: &str,
         weight: u16,
         italic: bool,
     ) -> Option<MatchedFace> {
-        let lower = family.trim().to_ascii_lowercase();
         if lower.is_empty() {
             return None;
         }
-        if let Some((id, w, it)) = Self::best_in_db(&self.embedded_db, &lower, weight, italic) {
+        if let Some((id, w, it)) = self.embedded_family_index.best_for_family(lower, weight, italic) {
             return Some(MatchedFace {
                 key: FontKey::Embedded(id),
                 faux_bold: weight >= 600 && w < 550,
                 faux_italic: italic && !it,
             });
         }
-        if let Some((id, w, it)) = Self::best_in_db(self.engine_db, &lower, weight, italic) {
+        if let Some((id, w, it)) = self.engine_family_index.best_for_family(lower, weight, italic) {
             return Some(MatchedFace {
                 key: FontKey::Engine(id),
                 faux_bold: weight >= 600 && w < 550,
@@ -432,15 +552,48 @@ impl<'a> FontResolver<'a> {
         None
     }
 
-    fn resolve_primary(
+    fn match_family(
         &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+    ) -> Option<MatchedFace> {
+        let trimmed = family.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        self.match_family_lower(&lower, weight, italic)
+    }
+
+    fn resolve_primary(
+        &mut self,
+        requested: &str,
+        weight: u16,
+        italic: bool,
+        fallbacks: &[String],
+    ) -> Option<MatchedFace> {
+        let lower = requested.trim().to_ascii_lowercase();
+        let cache_key = (lower, weight, italic);
+        if let Some(&cached) = self.primary_cache.get(&cache_key) {
+            return cached;
+        }
+
+        let resolved = self.resolve_primary_uncached(&cache_key.0, requested, weight, italic, fallbacks);
+        self.primary_cache.insert(cache_key, resolved);
+        resolved
+    }
+
+    fn resolve_primary_uncached(
+        &self,
+        requested_lower: &str,
         requested: &str,
         weight: u16,
         italic: bool,
         fallbacks: &[String],
     ) -> Option<MatchedFace> {
         // 1. Exact (case-insensitive) requested family
-        if let Some(m) = self.match_family(requested, weight, italic) {
+        if let Some(m) = self.match_family_lower(requested_lower, weight, italic) {
             return Some(m);
         }
         // 2. Metric-compatible aliases for requested family
@@ -463,21 +616,29 @@ impl<'a> FontResolver<'a> {
         }
         // 5. Any loaded face matching weight/italic closest (embedded first, then engine)
         let mut best: Option<(FontKey, u32, u16, bool)> = None;
-        for (db, is_emb) in [(&self.embedded_db, true), (self.engine_db, false)] {
-            for face in db.faces() {
-                let face_italic = matches!(face.style, FontStyle::Italic | FontStyle::Oblique);
+        for (entries, is_emb) in [
+            (&self.embedded_family_index.all_faces, true),
+            (&self.engine_family_index.all_faces, false),
+        ] {
+            for &entry in entries {
                 let emb_bonus: u32 = if is_emb { 0 } else { 50 };
-                let italic_pen: u32 = if face_italic == italic { 0 } else { 1000 };
-                let weight_pen: u32 = (face.weight.0 as i32 - weight as i32).unsigned_abs();
+                let italic_pen: u32 = if entry.italic == italic { 0 } else { 1000 };
+                let weight_pen: u32 = (entry.weight as i32 - weight as i32).unsigned_abs();
                 let score = emb_bonus + italic_pen + weight_pen;
                 let key = if is_emb {
-                    FontKey::Embedded(face.id)
+                    FontKey::Embedded(entry.id)
                 } else {
-                    FontKey::Engine(face.id)
+                    FontKey::Engine(entry.id)
                 };
                 if best.is_none_or(|b| score < b.1) {
-                    best = Some((key, score, face.weight.0, face_italic));
+                    best = Some((key, score, entry.weight, entry.italic));
+                    if score == 0 {
+                        break;
+                    }
                 }
+            }
+            if best.is_some_and(|b| b.1 == 0) {
+                break;
             }
         }
         best.map(|(key, _, w, it)| MatchedFace {
@@ -507,18 +668,24 @@ impl<'a> FontResolver<'a> {
         if self.face_has_char(preferred.key, ch) {
             return preferred;
         }
+        let fb_key = (preferred.key, weight, italic, ch);
+        if let Some(&cached) = self.char_fallback_cache.get(&fb_key) {
+            return cached;
+        }
         // Try caller fallback families
         for fb in fallbacks {
             if let Some(cand) = self.match_family(fb, weight, italic) {
                 if self.face_has_char(cand.key, ch) {
+                    self.char_fallback_cache.insert(fb_key, cand);
                     return cand;
                 }
             }
         }
         // Try all loaded faces (embedded first, then engine), preferring matching style/weight
         let mut best: Option<(MatchedFace, u32)> = None;
-        let keys: Vec<FontKey> = self.fallback_order_cache.clone();
-        for key in keys {
+        let num_keys = self.fallback_order_cache.len();
+        for idx in 0..num_keys {
+            let key = self.fallback_order_cache[idx];
             if key == preferred.key {
                 continue;
             }
@@ -545,7 +712,241 @@ impl<'a> FontResolver<'a> {
                 }
             }
         }
-        best.map(|(m, _)| m).unwrap_or(preferred)
+        let resolved = best.map(|(m, _)| m).unwrap_or(preferred);
+        self.char_fallback_cache.insert(fb_key, resolved);
+        resolved
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded LRU Glyph Alpha-Mask Cache & Reusable Blur Scratch
+// ---------------------------------------------------------------------------
+
+const GLYPH_CACHE_DEFAULT_MAX_ENTRIES: usize = 4096;
+const GLYPH_CACHE_DEFAULT_MAX_BYTES: usize = 24 * 1024 * 1024; // 24 MiB cap
+const GLYPH_CACHE_MAX_SINGLE_ENTRY_BYTES: usize = 1024 * 1024; // 1 MiB max per glyph
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct GlyphMaskKey {
+    face_cache_key: CacheKey,
+    glyph_id: u16,
+    size_q: u32,
+    flags: u8, // bit 0: faux_bold, bit 1: faux_italic, bit 2: is_stroke
+    scale_x_q: u32,
+    scale_y_q: u32,
+    bord_x_q: u32,
+    bord_y_q: u32,
+    subpx_x: u8,
+    subpx_y: u8,
+}
+
+#[derive(Clone)]
+struct CachedGlyphMask {
+    left: i32,
+    top: i32,
+    width: usize,
+    height: usize,
+    data: Arc<[u8]>,
+}
+
+impl CachedGlyphMask {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0 || self.data.is_empty()
+    }
+}
+
+struct LruNode {
+    key: GlyphMaskKey,
+    val: CachedGlyphMask,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct GlyphMaskCache {
+    map: HashMap<GlyphMaskKey, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    current_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl Default for GlyphMaskCache {
+    fn default() -> Self {
+        Self::with_limits(GLYPH_CACHE_DEFAULT_MAX_ENTRIES, GLYPH_CACHE_DEFAULT_MAX_BYTES)
+    }
+}
+
+impl GlyphMaskCache {
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
+            current_bytes: 0,
+            max_entries,
+            max_bytes,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn current_bytes(&self) -> usize {
+        self.current_bytes
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let n = self.nodes[idx].as_ref().unwrap();
+            (n.prev, n.next)
+        };
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(nx) = next {
+            self.nodes[nx].as_mut().unwrap().prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let n = self.nodes[idx].as_mut().unwrap();
+        n.prev = None;
+        n.next = None;
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let n = self.nodes[idx].as_mut().unwrap();
+            n.prev = None;
+            n.next = old_head;
+        }
+        if let Some(oh) = old_head {
+            self.nodes[oh].as_mut().unwrap().prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(idx) = self.tail else {
+            return false;
+        };
+        self.detach(idx);
+        if let Some(node) = self.nodes[idx].take() {
+            self.map.remove(&node.key);
+            self.current_bytes = self.current_bytes.saturating_sub(node.val.data.len());
+            self.evictions += 1;
+            self.free_slots.push(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn get(&mut self, key: &GlyphMaskKey) -> Option<CachedGlyphMask> {
+        let Some(&idx) = self.map.get(key) else {
+            self.misses += 1;
+            return None;
+        };
+        self.hits += 1;
+        if self.head != Some(idx) {
+            self.detach(idx);
+            self.push_front(idx);
+        }
+        Some(self.nodes[idx].as_ref().unwrap().val.clone())
+    }
+
+    fn insert(&mut self, key: GlyphMaskKey, val: CachedGlyphMask) {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return;
+        }
+        let entry_bytes = val.data.len();
+        if entry_bytes > GLYPH_CACHE_MAX_SINGLE_ENTRY_BYTES || entry_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(&idx) = self.map.get(&key) {
+            let old_bytes = self.nodes[idx].as_ref().unwrap().val.data.len();
+            self.current_bytes = self.current_bytes.saturating_sub(old_bytes) + entry_bytes;
+            self.nodes[idx].as_mut().unwrap().val = val;
+            if self.head != Some(idx) {
+                self.detach(idx);
+                self.push_front(idx);
+            }
+            while self.current_bytes > self.max_bytes && self.map.len() > 1 {
+                if !self.evict_lru() {
+                    break;
+                }
+            }
+            return;
+        }
+
+        while !self.map.is_empty()
+            && (self.map.len() >= self.max_entries || self.current_bytes + entry_bytes > self.max_bytes)
+        {
+            if !self.evict_lru() {
+                break;
+            }
+        }
+
+        let node = LruNode {
+            key,
+            val,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free_slots.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.map.insert(key, idx);
+        self.push_front(idx);
+        self.current_bytes += entry_bytes;
+    }
+}
+
+#[derive(Default)]
+struct BlurScratch {
+    buf_a: Vec<f32>,
+    buf_b: Vec<f32>,
+    col_sum: Vec<f32>,
+    kernel: Vec<f32>,
+}
+
+impl BlurScratch {
+    /// Keep reusable buffers bounded so a one-off gigantic mask does not pin huge RAM forever.
+    fn trim_if_excessive(&mut self) {
+        const MAX_KEEP_FLOATS: usize = 4 * 1024 * 1024; // 16 MiB per buffer
+        if self.buf_a.capacity() > MAX_KEEP_FLOATS {
+            self.buf_a = Vec::new();
+        }
+        if self.buf_b.capacity() > MAX_KEEP_FLOATS {
+            self.buf_b = Vec::new();
+        }
+        if self.col_sum.capacity() > 65536 {
+            self.col_sum = Vec::new();
+        }
     }
 }
 
@@ -556,9 +957,13 @@ impl<'a> FontResolver<'a> {
 /// Pure-Rust, `wasm32`-compatible text shaping and subtitle rasterization engine.
 pub struct TextSubtitleEngine {
     db: Database,
+    family_index: FamilyIndex,
+    family_index_dirty: bool,
     face_cache: HashMap<FontId, LoadedFace>,
     scale_ctx: ScaleContext,
     zeno_scratch: Scratch,
+    glyph_cache: GlyphMaskCache,
+    blur_scratch: BlurScratch,
 }
 
 impl Default for TextSubtitleEngine {
@@ -572,9 +977,20 @@ impl TextSubtitleEngine {
     pub fn new() -> Self {
         Self {
             db: Database::new(),
+            family_index: FamilyIndex::default(),
+            family_index_dirty: false,
             face_cache: HashMap::new(),
             scale_ctx: ScaleContext::new(),
             zeno_scratch: Scratch::new(),
+            glyph_cache: GlyphMaskCache::default(),
+            blur_scratch: BlurScratch::default(),
+        }
+    }
+
+    fn ensure_family_index(&mut self) {
+        if self.family_index_dirty {
+            self.family_index = FamilyIndex::from_db(&self.db);
+            self.family_index_dirty = false;
         }
     }
 
@@ -585,6 +1001,9 @@ impl TextSubtitleEngine {
             return 0;
         }
         let ids = self.db.load_font_source(FontSource::Binary(Arc::new(data)));
+        if !ids.is_empty() {
+            self.family_index_dirty = true;
+        }
         ids.len()
     }
 
@@ -592,6 +1011,7 @@ impl TextSubtitleEngine {
     #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
     pub fn load_system_fonts(&mut self) {
         self.db.load_system_fonts();
+        self.family_index_dirty = true;
     }
 
     /// Number of font faces currently loaded in the engine.
@@ -626,16 +1046,36 @@ impl TextSubtitleEngine {
         options: &TextRenderOptions,
     ) -> Result<Vec<EncodeRegion>, EncodeError> {
         validate_options(options)?;
-        let mut resolver = FontResolver::new(&self.db, &mut self.face_cache, &doc.embedded_fonts);
-        render_frame_internal(
+        self.ensure_family_index();
+        let active: Vec<(usize, &TimedTextEvent)> = doc
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, ev)| ev.start_ms <= time_ms && time_ms < ev.end_ms)
+            .collect();
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut resolver = FontResolver::new(
+            &self.db,
+            &self.family_index,
+            &mut self.face_cache,
+            &doc.embedded_fonts,
+        );
+        let res = render_frame_with_active(
             doc,
+            &active,
             time_ms,
             options,
             true,
             &mut resolver,
             &mut self.scale_ctx,
             &mut self.zeno_scratch,
-        )
+            &mut self.glyph_cache,
+            &mut self.blur_scratch,
+        );
+        self.blur_scratch.trim_if_excessive();
+        res
     }
 
     /// Render an entire [`ParsedTextDocument`] into non-overlapping, time-ordered [`EncodeCue`]s.
@@ -654,23 +1094,32 @@ impl TextSubtitleEngine {
         options: &TextRenderOptions,
     ) -> Result<Vec<EncodeCue>, EncodeError> {
         validate_options(options)?;
+        self.ensure_family_index();
 
-        let valid_events: Vec<(usize, &TimedTextEvent)> = doc
+        let mut sorted_events: Vec<(usize, &TimedTextEvent)> = doc
             .events
             .iter()
             .enumerate()
             .filter(|(_, ev)| ev.end_ms > ev.start_ms)
             .collect();
 
-        if valid_events.is_empty() {
+        if sorted_events.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut resolver = FontResolver::new(&self.db, &mut self.face_cache, &doc.embedded_fonts);
+        // Sort events once by `(start_ms, doc_idx)` for O(N log N) sweep-line traversal.
+        sorted_events.sort_by_key(|&(idx, ev)| (ev.start_ms, idx));
+
+        let mut resolver = FontResolver::new(
+            &self.db,
+            &self.family_index,
+            &mut self.face_cache,
+            &doc.embedded_fonts,
+        );
 
         // Collect all exact discrete timeline boundaries.
         let mut boundaries = BTreeSet::new();
-        for &(_, ev) in &valid_events {
+        for &(_, ev) in &sorted_events {
             boundaries.insert(ev.start_ms);
             boundaries.insert(ev.end_ms);
             for span in &ev.spans {
@@ -694,6 +1143,8 @@ impl TextSubtitleEngine {
         let points: Vec<u32> = boundaries.into_iter().collect();
         let fps = options.animation_fps.unwrap_or(23.976);
         let mut out_cues: Vec<EncodeCue> = Vec::new();
+        let mut active: Vec<(usize, &TimedTextEvent)> = Vec::new();
+        let mut next_ev = 0usize;
 
         for win in points.windows(2) {
             let seg_start = win[0];
@@ -702,22 +1153,26 @@ impl TextSubtitleEngine {
                 continue;
             }
 
-            let active: Vec<&TimedTextEvent> = valid_events
-                .iter()
-                .map(|&(_, ev)| ev)
-                .filter(|ev| ev.start_ms <= seg_start && ev.end_ms >= seg_end)
-                .collect();
+            // Sweep-line update: drop expired events and admit events starting at or before `seg_start`.
+            active.retain(|&(_, ev)| ev.end_ms > seg_start);
+            while next_ev < sorted_events.len() && sorted_events[next_ev].1.start_ms <= seg_start {
+                let item = sorted_events[next_ev];
+                next_ev += 1;
+                if item.1.end_ms > seg_start {
+                    active.push(item);
+                }
+            }
 
             if active.is_empty() {
                 continue;
             }
 
-            let any_forced = active.iter().any(|ev| ev.forced);
+            let any_forced = active.iter().any(|&(_, ev)| ev.forced);
 
             // Fast-path: single active event whose ONLY continuous animation is simple `\fad(t1, t2)`
             // spanning the full segment, with `optimize_simple_fade == true`.
             if options.optimize_simple_fade && active.len() == 1 {
-                let ev = active[0];
+                let ev = active[0].1;
                 if ev.start_ms == seg_start
                     && ev.end_ms == seg_end
                     && !event_has_non_simple_fade_continuous_anim(ev)
@@ -729,14 +1184,17 @@ impl TextSubtitleEngine {
                     {
                         if fade_in_ms > 0 || fade_out_ms > 0 {
                             let sample_t = seg_start + (seg_end - seg_start) / 2;
-                            let regions = render_frame_internal(
+                            let regions = render_frame_with_active(
                                 doc,
+                                &active,
                                 sample_t,
                                 options,
                                 false, // keep full opacity; PGS applies palette fade!
                                 &mut resolver,
                                 &mut self.scale_ctx,
                                 &mut self.zeno_scratch,
+                                &mut self.glyph_cache,
+                                &mut self.blur_scratch,
                             )?;
                             if !regions.is_empty() {
                                 out_cues.push(EncodeCue {
@@ -757,7 +1215,7 @@ impl TextSubtitleEngine {
             }
 
             // Check if any active event has continuous animation on this segment.
-            let needs_sampling = active.iter().any(|ev| {
+            let needs_sampling = active.iter().any(|&(_, ev)| {
                 if event_has_non_simple_fade_continuous_anim(ev) {
                     return true;
                 }
@@ -771,14 +1229,17 @@ impl TextSubtitleEngine {
             });
 
             if !needs_sampling {
-                let regions = render_frame_internal(
+                let regions = render_frame_with_active(
                     doc,
+                    &active,
                     seg_start,
                     options,
                     true,
                     &mut resolver,
                     &mut self.scale_ctx,
                     &mut self.zeno_scratch,
+                    &mut self.glyph_cache,
+                    &mut self.blur_scratch,
                 )?;
                 if !regions.is_empty() {
                     push_or_merge_cue(
@@ -795,14 +1256,17 @@ impl TextSubtitleEngine {
             } else if fps <= 0.0 {
                 // Static midpoint snapshot mode.
                 let mid_t = seg_start + (seg_end - seg_start) / 2;
-                let regions = render_frame_internal(
+                let regions = render_frame_with_active(
                     doc,
+                    &active,
                     mid_t,
                     options,
                     true,
                     &mut resolver,
                     &mut self.scale_ctx,
                     &mut self.zeno_scratch,
+                    &mut self.glyph_cache,
+                    &mut self.blur_scratch,
                 )?;
                 if !regions.is_empty() {
                     push_or_merge_cue(
@@ -832,14 +1296,17 @@ impl TextSubtitleEngine {
                         continue;
                     }
                     let sample_t = f_start + (f_end - f_start) / 2;
-                    let regions = render_frame_internal(
+                    let regions = render_frame_with_active(
                         doc,
+                        &active,
                         sample_t,
                         options,
                         true,
                         &mut resolver,
                         &mut self.scale_ctx,
                         &mut self.zeno_scratch,
+                        &mut self.glyph_cache,
+                        &mut self.blur_scratch,
                     )?;
                     if !regions.is_empty() {
                         push_or_merge_cue(
@@ -857,6 +1324,7 @@ impl TextSubtitleEngine {
             }
         }
 
+        self.blur_scratch.trim_if_excessive();
         Ok(out_cues)
     }
 }
@@ -1782,70 +2250,91 @@ fn rasterize_stroke(
 }
 
 /// Apply `\be<n>` (3x3 binomial kernel `[1,2,1]/4` horizontal + vertical, `n` passes, clamped to 127)
-/// and `\blur<r>` (separable Gaussian with 2x cascade downscale for large radii).
-fn apply_blur_and_be(mask: AlphaMask, blur_sigma: f32, be_passes: u8) -> AlphaMask {
+/// and `\blur<r>` (exact row-SIMD separable Gaussian for small radii, O(1)-per-pixel 3-pass
+/// fractional-edge sliding box blur for `sigma >= 1.2`) using reusable scratch buffers.
+fn apply_blur_and_be(
+    mask: AlphaMask,
+    blur_sigma: f32,
+    be_passes: u8,
+    blur_scratch: &mut BlurScratch,
+) -> AlphaMask {
     let be = be_passes.min(127) as usize;
-    let sigma = blur_sigma.max(0.0);
+    let sigma = if blur_sigma.is_finite() {
+        blur_sigma.clamp(0.0, 128.0)
+    } else {
+        0.0
+    };
     if mask.is_empty() || (be == 0 && sigma < 0.05) {
         return mask;
     }
 
-    let pad_gauss = if sigma >= 0.05 {
-        (sigma * 3.0).ceil() as usize
+    // For large `\be` (> 6 passes), fold its exact binomial variance (`0.5 * be`) into the
+    // O(1) Gaussian approximation; for small `\be <= 6`, execute exact `[1,2,1]/4` passes.
+    let (eff_sigma, exact_be) = if be > 6 {
+        ((sigma * sigma + 0.5 * be as f32).sqrt().min(128.0), 0usize)
+    } else {
+        (sigma, be)
+    };
+
+    let pad_gauss = if eff_sigma >= 0.05 {
+        (eff_sigma * 3.0).ceil() as usize
     } else {
         0
     };
-    let pad = (pad_gauss + be).min(192);
+    let pad = (pad_gauss + exact_be).min(192);
     let new_w = mask.width + pad * 2;
     let new_h = mask.height + pad * 2;
-    let mut buf = vec![0.0f32; new_w * new_h];
+    let total = new_w * new_h;
+
+    blur_scratch.buf_a.clear();
+    blur_scratch.buf_a.resize(total, 0.0f32);
+    if blur_scratch.buf_b.len() < total {
+        blur_scratch.buf_b.resize(total, 0.0f32);
+    }
 
     for y in 0..mask.height {
-        let dst_row = (y + pad) * new_w + pad;
-        let src_row = y * mask.width;
-        for x in 0..mask.width {
-            buf[dst_row + x] = mask.data[src_row + x] as f32;
+        let dst_row =
+            &mut blur_scratch.buf_a[(y + pad) * new_w + pad..(y + pad) * new_w + pad + mask.width];
+        let src_row = &mask.data[y * mask.width..(y + 1) * mask.width];
+        for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+            *d = s as f32;
         }
     }
 
-    if sigma >= 0.05 {
-        buf = gaussian_blur_cascade(buf, new_w, new_h, sigma);
+    if eff_sigma >= 1.2 {
+        trapezoid_box_blur_3pass(
+            &mut blur_scratch.buf_a[..total],
+            &mut blur_scratch.buf_b[..total],
+            &mut blur_scratch.col_sum,
+            new_w,
+            new_h,
+            eff_sigma,
+        );
+    } else if eff_sigma >= 0.05 {
+        separable_gaussian_simd(
+            &mut blur_scratch.buf_a[..total],
+            &mut blur_scratch.buf_b[..total],
+            &mut blur_scratch.kernel,
+            new_w,
+            new_h,
+            eff_sigma,
+        );
     }
 
-    if be > 0 {
-        let mut tmp = vec![0.0f32; new_w * new_h];
-        for _ in 0..be {
-            // Horizontal [1, 2, 1] / 4
-            for y in 0..new_h {
-                let row = y * new_w;
-                for x in 0..new_w {
-                    let l = if x > 0 { buf[row + x - 1] } else { 0.0 };
-                    let c = buf[row + x];
-                    let r = if x + 1 < new_w { buf[row + x + 1] } else { 0.0 };
-                    tmp[row + x] = (l + 2.0 * c + r) * 0.25;
-                }
-            }
-            // Vertical [1, 2, 1] / 4
-            for y in 0..new_h {
-                let row = y * new_w;
-                for x in 0..new_w {
-                    let u = if y > 0 { tmp[(y - 1) * new_w + x] } else { 0.0 };
-                    let c = tmp[row + x];
-                    let d = if y + 1 < new_h {
-                        tmp[(y + 1) * new_w + x]
-                    } else {
-                        0.0
-                    };
-                    buf[row + x] = (u + 2.0 * c + d) * 0.25;
-                }
-            }
-        }
+    if exact_be > 0 {
+        apply_binomial_be_passes(
+            &mut blur_scratch.buf_a[..total],
+            &mut blur_scratch.buf_b[..total],
+            new_w,
+            new_h,
+            exact_be,
+        );
     }
 
-    let data: Vec<u8> = buf
-        .into_iter()
-        .map(|v| v.round().clamp(0.0, 255.0) as u8)
-        .collect();
+    let mut data = vec![0u8; total];
+    for (d, &v) in data.iter_mut().zip(blur_scratch.buf_a[..total].iter()) {
+        *d = (v.clamp(0.0, 255.0) + 0.5) as u8;
+    }
 
     AlphaMask {
         left: mask.left - pad as i32,
@@ -1856,75 +2345,24 @@ fn apply_blur_and_be(mask: AlphaMask, blur_sigma: f32, be_passes: u8) -> AlphaMa
     }
 }
 
-fn gaussian_blur_cascade(mut buf: Vec<f32>, w: usize, h: usize, mut sigma: f32) -> Vec<f32> {
+/// Exact row-contiguous separable Gaussian blur (`buf_a` -> `buf_b` -> `buf_a`).
+/// Used for small `sigma < 1.2` where radius <= 4 (at most 9 taps).
+fn separable_gaussian_simd(
+    buf_a: &mut [f32],
+    buf_b: &mut [f32],
+    kernel: &mut Vec<f32>,
+    w: usize,
+    h: usize,
+    sigma: f32,
+) {
     if w == 0 || h == 0 {
-        return buf;
+        return;
     }
-    // Downscale pyramid for large radii (sigma > 4.0) to keep complexity O(N).
-    let mut levels: Vec<(usize, usize)> = Vec::new();
-    let mut cw = w;
-    let mut ch = h;
-    while sigma > 4.0 && cw >= 8 && ch >= 8 && levels.len() < 4 {
-        levels.push((cw, ch));
-        let nw = cw.div_ceil(2);
-        let nh = ch.div_ceil(2);
-        let mut down = vec![0.0f32; nw * nh];
-        for y in 0..nh {
-            let sy0 = (y * 2).min(ch - 1);
-            let sy1 = (y * 2 + 1).min(ch - 1);
-            for x in 0..nw {
-                let sx0 = (x * 2).min(cw - 1);
-                let sx1 = (x * 2 + 1).min(cw - 1);
-                down[y * nw + x] = 0.25
-                    * (buf[sy0 * cw + sx0]
-                        + buf[sy0 * cw + sx1]
-                        + buf[sy1 * cw + sx0]
-                        + buf[sy1 * cw + sx1]);
-            }
-        }
-        buf = down;
-        cw = nw;
-        ch = nh;
-        sigma *= 0.5;
-    }
-
-    buf = separable_gaussian(&buf, cw, ch, sigma);
-
-    // Bilinear upsample back to original resolution.
-    while let Some((tw, th)) = levels.pop() {
-        let mut up = vec![0.0f32; tw * th];
-        for y in 0..th {
-            let fy = ((y as f32) + 0.5) * 0.5 - 0.5;
-            let y0 = (fy.floor() as isize).clamp(0, (ch as isize) - 1) as usize;
-            let y1 = (y0 + 1).min(ch - 1);
-            let wy = (fy - fy.floor()).clamp(0.0, 1.0);
-            for x in 0..tw {
-                let fx = ((x as f32) + 0.5) * 0.5 - 0.5;
-                let x0 = (fx.floor() as isize).clamp(0, (cw as isize) - 1) as usize;
-                let x1 = (x0 + 1).min(cw - 1);
-                let wx = (fx - fx.floor()).clamp(0.0, 1.0);
-
-                let v00 = buf[y0 * cw + x0];
-                let v10 = buf[y0 * cw + x1];
-                let v01 = buf[y1 * cw + x0];
-                let v11 = buf[y1 * cw + x1];
-                let top = v00 + (v10 - v00) * wx;
-                let bot = v01 + (v11 - v01) * wx;
-                up[y * tw + x] = top + (bot - top) * wy;
-            }
-        }
-        buf = up;
-        cw = tw;
-        ch = th;
-    }
-
-    buf
-}
-
-fn separable_gaussian(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let radius = (sigma * 3.0).ceil().clamp(1.0, 64.0) as usize;
+    let klen = radius * 2 + 1;
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    let mut kernel = vec![0.0f32; radius * 2 + 1];
+    kernel.clear();
+    kernel.resize(klen, 0.0f32);
     let mut sum = 0.0f32;
     for (i, slot) in kernel.iter_mut().enumerate() {
         let d = (i as isize - radius as isize) as f32;
@@ -1932,39 +2370,388 @@ fn separable_gaussian(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
         *slot = weight;
         sum += weight;
     }
-    for v in &mut kernel {
-        *v /= sum;
+    let inv_sum = 1.0 / sum;
+    for v in kernel.iter_mut() {
+        *v *= inv_sum;
     }
 
-    let mut tmp = vec![0.0f32; w * h];
+    // Horizontal pass: buf_a -> buf_b (split edge vs branchless interior).
+    let left_end = radius.min(w);
+    let right_start = w.saturating_sub(radius).max(left_end);
     for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
+        let srow = &buf_a[y * w..(y + 1) * w];
+        let drow = &mut buf_b[y * w..(y + 1) * w];
+
+        for x in 0..left_end {
+            let k_start = radius - x;
+            let k_end = (radius + (w - 1 - x)).min(radius * 2);
             let mut acc = 0.0f32;
+            let mut sx = 0usize;
+            for &weight in &kernel[k_start..=k_end] {
+                acc += srow[sx] * weight;
+                sx += 1;
+            }
+            drow[x] = acc;
+        }
+        for x in left_end..right_start {
+            let mut acc = 0.0f32;
+            let base = x - radius;
+            for (k, &weight) in kernel.iter().enumerate() {
+                acc += srow[base + k] * weight;
+            }
+            drow[x] = acc;
+        }
+        for x in right_start..w {
             let k_start = radius.saturating_sub(x);
             let k_end = (radius + (w - 1 - x)).min(radius * 2);
-            for (offset, &weight) in kernel[k_start..=k_end].iter().enumerate() {
-                let sx = x + (k_start + offset) - radius;
-                acc += src[row + sx] * weight;
+            let mut acc = 0.0f32;
+            let mut sx = x + k_start - radius;
+            for &weight in &kernel[k_start..=k_end] {
+                acc += srow[sx] * weight;
+                sx += 1;
             }
-            tmp[row + x] = acc;
+            drow[x] = acc;
         }
     }
 
-    let mut dst = vec![0.0f32; w * h];
+    // Vertical pass: buf_b -> buf_a in row-contiguous `(y, k, x)` order (auto-vectorizable SIMD).
     for y in 0..h {
         let k_start = radius.saturating_sub(y);
         let k_end = (radius + (h - 1 - y)).min(radius * 2);
-        for x in 0..w {
-            let mut acc = 0.0f32;
-            for (offset, &weight) in kernel[k_start..=k_end].iter().enumerate() {
-                let sy = y + (k_start + offset) - radius;
-                acc += tmp[sy * w + x] * weight;
+        let drow = &mut buf_a[y * w..(y + 1) * w];
+        drow.fill(0.0);
+        for (offset, &weight) in kernel[k_start..=k_end].iter().enumerate() {
+            let sy = y + (k_start + offset) - radius;
+            let srow = &buf_b[sy * w..(sy + 1) * w];
+            for (d, &s) in drow.iter_mut().zip(srow.iter()) {
+                *d += s * weight;
             }
-            dst[y * w + x] = acc;
         }
     }
-    dst
+}
+
+/// Fast O(1)-per-pixel 3-pass sliding-window fractional-edge box blur (`[alpha, 1, ..., 1, alpha]`),
+/// matching exact continuous Gaussian variance `sigma^2` with zero quantization steps and
+/// 100% row-contiguous SIMD vertical passes.
+fn trapezoid_box_blur_3pass(
+    buf_a: &mut [f32],
+    buf_b: &mut [f32],
+    col_sum: &mut Vec<f32>,
+    w: usize,
+    h: usize,
+    sigma: f32,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let sigma = sigma.clamp(0.0, 128.0);
+    let sigma2 = sigma * sigma;
+    let v_target = sigma2 / 3.0;
+    // Choose integer core radius `r` such that `r*(r+1) <= sigma^2 < (r+1)*(r+2)`.
+    let r = ((((1.0 + 4.0 * sigma2).sqrt() - 1.0) * 0.5).floor().max(0.0) as usize).min(128);
+    let rf = r as f32;
+    let den0 = 2.0 * rf + 1.0;
+    let num0 = rf * (rf + 1.0) * den0 / 3.0;
+    let rp1_sq = (rf + 1.0) * (rf + 1.0);
+    let denom = 2.0 * (rp1_sq - v_target);
+    let alpha = if denom > 1e-6 {
+        ((v_target * den0 - num0) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let inv_s = 1.0 / (den0 + 2.0 * alpha);
+
+    col_sum.clear();
+    col_sum.resize(w, 0.0f32);
+
+    for _ in 0..3 {
+        trapezoid_horiz_pass(buf_a, buf_b, w, h, r, alpha, inv_s);
+        trapezoid_vert_pass(buf_b, buf_a, col_sum, w, h, r, alpha, inv_s);
+    }
+}
+
+fn trapezoid_horiz_pass(
+    src: &[f32],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    r: usize,
+    alpha: f32,
+    inv_s: f32,
+) {
+    let rp1 = r + 1;
+    let has_interior = w > 2 * rp1;
+    let left_end = rp1.min(w);
+    let right_start = w.saturating_sub(rp1).max(left_end);
+    let init_end = (r + 1).min(w);
+
+    if has_interior {
+        // Process 4 rows concurrently to expose 4-way ILP across independent running sums.
+        let mut y = 0usize;
+        while y + 4 <= h {
+            let s0 = &src[y * w..(y + 1) * w];
+            let s1 = &src[(y + 1) * w..(y + 2) * w];
+            let s2 = &src[(y + 2) * w..(y + 3) * w];
+            let s3 = &src[(y + 3) * w..(y + 4) * w];
+            let (d01, d23) = dst[y * w..(y + 4) * w].split_at_mut(2 * w);
+            let (d0, d1) = d01.split_at_mut(w);
+            let (d2, d3) = d23.split_at_mut(w);
+
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for x in 0..init_end {
+                a0 += s0[x];
+                a1 += s1[x];
+                a2 += s2[x];
+                a3 += s3[x];
+            }
+
+            for x in 0..left_end {
+                let rf0 = s0[x + rp1];
+                let rf1 = s1[x + rp1];
+                let rf2 = s2[x + rp1];
+                let rf3 = s3[x + rp1];
+                d0[x] = (a0 + alpha * rf0) * inv_s;
+                d1[x] = (a1 + alpha * rf1) * inv_s;
+                d2[x] = (a2 + alpha * rf2) * inv_s;
+                d3[x] = (a3 + alpha * rf3) * inv_s;
+                a0 += rf0;
+                a1 += rf1;
+                a2 += rf2;
+                a3 += rf3;
+                if x >= r {
+                    a0 -= s0[x - r];
+                    a1 -= s1[x - r];
+                    a2 -= s2[x - r];
+                    a3 -= s3[x - r];
+                }
+            }
+
+            for x in left_end..right_start {
+                let lf0 = s0[x - rp1];
+                let lf1 = s1[x - rp1];
+                let lf2 = s2[x - rp1];
+                let lf3 = s3[x - rp1];
+                let rf0 = s0[x + rp1];
+                let rf1 = s1[x + rp1];
+                let rf2 = s2[x + rp1];
+                let rf3 = s3[x + rp1];
+                d0[x] = (a0 + alpha * (lf0 + rf0)) * inv_s;
+                d1[x] = (a1 + alpha * (lf1 + rf1)) * inv_s;
+                d2[x] = (a2 + alpha * (lf2 + rf2)) * inv_s;
+                d3[x] = (a3 + alpha * (lf3 + rf3)) * inv_s;
+                a0 += rf0 - s0[x - r];
+                a1 += rf1 - s1[x - r];
+                a2 += rf2 - s2[x - r];
+                a3 += rf3 - s3[x - r];
+            }
+
+            for x in right_start..w {
+                let lf0 = s0[x - rp1];
+                let lf1 = s1[x - rp1];
+                let lf2 = s2[x - rp1];
+                let lf3 = s3[x - rp1];
+                let has_rf = x + rp1 < w;
+                let (rf0, rf1, rf2, rf3) = if has_rf {
+                    (s0[x + rp1], s1[x + rp1], s2[x + rp1], s3[x + rp1])
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+                d0[x] = (a0 + alpha * (lf0 + rf0)) * inv_s;
+                d1[x] = (a1 + alpha * (lf1 + rf1)) * inv_s;
+                d2[x] = (a2 + alpha * (lf2 + rf2)) * inv_s;
+                d3[x] = (a3 + alpha * (lf3 + rf3)) * inv_s;
+                a0 += rf0 - s0[x - r];
+                a1 += rf1 - s1[x - r];
+                a2 += rf2 - s2[x - r];
+                a3 += rf3 - s3[x - r];
+            }
+            y += 4;
+        }
+
+        for row_y in y..h {
+            let srow = &src[row_y * w..(row_y + 1) * w];
+            let drow = &mut dst[row_y * w..(row_y + 1) * w];
+            let mut acc = 0.0f32;
+            for &v in &srow[..init_end] {
+                acc += v;
+            }
+            for x in 0..left_end {
+                let rf = srow[x + rp1];
+                drow[x] = (acc + alpha * rf) * inv_s;
+                acc += rf;
+                if x >= r {
+                    acc -= srow[x - r];
+                }
+            }
+            for x in left_end..right_start {
+                let lf = srow[x - rp1];
+                let rf = srow[x + rp1];
+                drow[x] = (acc + alpha * (lf + rf)) * inv_s;
+                acc += rf - srow[x - r];
+            }
+            for x in right_start..w {
+                let lf = srow[x - rp1];
+                let rf = if x + rp1 < w { srow[x + rp1] } else { 0.0 };
+                drow[x] = (acc + alpha * (lf + rf)) * inv_s;
+                acc += rf - srow[x - r];
+            }
+        }
+    } else {
+        for y in 0..h {
+            let srow = &src[y * w..(y + 1) * w];
+            let drow = &mut dst[y * w..(y + 1) * w];
+            let mut acc = 0.0f32;
+            for &v in &srow[..init_end] {
+                acc += v;
+            }
+            for x in 0..w {
+                let lf = if x >= rp1 { srow[x - rp1] } else { 0.0 };
+                let rf = if x + rp1 < w { srow[x + rp1] } else { 0.0 };
+                drow[x] = (acc + alpha * (lf + rf)) * inv_s;
+                acc += rf;
+                if x >= r {
+                    acc -= srow[x - r];
+                }
+            }
+        }
+    }
+}
+
+fn trapezoid_vert_pass(
+    src: &[f32],
+    dst: &mut [f32],
+    col_sum: &mut [f32],
+    w: usize,
+    h: usize,
+    r: usize,
+    alpha: f32,
+    inv_s: f32,
+) {
+    let rp1 = r + 1;
+    col_sum[..w].fill(0.0);
+    let init_end = (r + 1).min(h);
+    for sy in 0..init_end {
+        let srow = &src[sy * w..(sy + 1) * w];
+        for (cs, &s) in col_sum[..w].iter_mut().zip(srow.iter()) {
+            *cs += s;
+        }
+    }
+
+    for y in 0..h {
+        let drow = &mut dst[y * w..(y + 1) * w];
+        let has_top_f = y >= rp1;
+        let has_bot_f = y + rp1 < h;
+        let has_sub = y >= r;
+
+        if has_top_f && has_bot_f && has_sub {
+            // Fast interior path: single pass over all 5 contiguous slices (auto-vectorizes to SIMD).
+            let top_f = &src[(y - rp1) * w..(y - r) * w];
+            let sub_r = &src[(y - r) * w..(y - r + 1) * w];
+            let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
+            for x in 0..w {
+                let cs = col_sum[x];
+                let bf = bot_f[x];
+                drow[x] = (cs + alpha * (top_f[x] + bf)) * inv_s;
+                col_sum[x] = cs + bf - sub_r[x];
+            }
+        } else {
+            match (has_top_f, has_bot_f) {
+                (true, true) => {
+                    let top_f = &src[(y - rp1) * w..(y - r) * w];
+                    let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
+                    for x in 0..w {
+                        drow[x] = (col_sum[x] + alpha * (top_f[x] + bot_f[x])) * inv_s;
+                    }
+                }
+                (true, false) => {
+                    let top_f = &src[(y - rp1) * w..(y - r) * w];
+                    for x in 0..w {
+                        drow[x] = (col_sum[x] + alpha * top_f[x]) * inv_s;
+                    }
+                }
+                (false, true) => {
+                    let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
+                    for x in 0..w {
+                        drow[x] = (col_sum[x] + alpha * bot_f[x]) * inv_s;
+                    }
+                }
+                (false, false) => {
+                    for x in 0..w {
+                        drow[x] = col_sum[x] * inv_s;
+                    }
+                }
+            }
+            if y + 1 < h {
+                if has_bot_f {
+                    let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
+                    for (cs, &bf) in col_sum[..w].iter_mut().zip(bot_f.iter()) {
+                        *cs += bf;
+                    }
+                }
+                if has_sub {
+                    let sub_r = &src[(y - r) * w..(y - r + 1) * w];
+                    for (cs, &sr) in col_sum[..w].iter_mut().zip(sub_r.iter()) {
+                        *cs -= sr;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Row-contiguous `[1, 2, 1] / 4` binomial filter passes (`buf_a` -> `buf_b` -> `buf_a`).
+fn apply_binomial_be_passes(buf_a: &mut [f32], buf_b: &mut [f32], w: usize, h: usize, passes: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    for _ in 0..passes {
+        // Horizontal [1, 2, 1] / 4
+        for y in 0..h {
+            let srow = &buf_a[y * w..(y + 1) * w];
+            let drow = &mut buf_b[y * w..(y + 1) * w];
+            if w == 1 {
+                drow[0] = srow[0] * 0.5;
+            } else {
+                drow[0] = (2.0 * srow[0] + srow[1]) * 0.25;
+                for x in 1..(w - 1) {
+                    drow[x] = (srow[x - 1] + 2.0 * srow[x] + srow[x + 1]) * 0.25;
+                }
+                drow[w - 1] = (srow[w - 2] + 2.0 * srow[w - 1]) * 0.25;
+            }
+        }
+        // Vertical [1, 2, 1] / 4 (row-contiguous)
+        if h == 1 {
+            for x in 0..w {
+                buf_a[x] = buf_b[x] * 0.5;
+            }
+        } else {
+            {
+                let c0 = &buf_b[0..w];
+                let d0 = &buf_b[w..2 * w];
+                let dst0 = &mut buf_a[0..w];
+                for x in 0..w {
+                    dst0[x] = (2.0 * c0[x] + d0[x]) * 0.25;
+                }
+            }
+            for y in 1..(h - 1) {
+                let u = &buf_b[(y - 1) * w..y * w];
+                let c = &buf_b[y * w..(y + 1) * w];
+                let d = &buf_b[(y + 1) * w..(y + 2) * w];
+                let dst = &mut buf_a[y * w..(y + 1) * w];
+                for x in 0..w {
+                    dst[x] = (u[x] + 2.0 * c[x] + d[x]) * 0.25;
+                }
+            }
+            {
+                let ul = &buf_b[(h - 2) * w..(h - 1) * w];
+                let cl = &buf_b[(h - 1) * w..h * w];
+                let dstl = &mut buf_a[(h - 1) * w..h * w];
+                for x in 0..w {
+                    dstl[x] = (ul[x] + 2.0 * cl[x]) * 0.25;
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2071,6 +2858,8 @@ fn shape_line_range(
         }
 
         let mut sub_runs: Vec<SubRun> = Vec::new();
+        // Hoist `resolve_primary` out of the per-character loop: only resolve when `span_idx` changes.
+        let mut cached_span_primary: Option<(usize, MatchedFace)> = None;
         for (rel_i, ch) in para.text[run.clone()].char_indices() {
             let abs_i = run.start + rel_i;
             let span_idx = para.byte_to_span[abs_i];
@@ -2084,14 +2873,21 @@ fn shape_line_range(
             }
 
             let st = &spans[span_idx].style;
-            let preferred = resolver
-                .resolve_primary(&st.font_name, st.bold, st.italic, fallbacks)
-                .ok_or_else(|| {
-                    EncodeError::TextError(
-                        "no fonts loaded; call add_font_data() or load_system_fonts() before rendering text"
-                            .to_string(),
-                    )
-                })?;
+            let preferred = match cached_span_primary {
+                Some((prev_idx, pref)) if prev_idx == span_idx => pref,
+                _ => {
+                    let pref = resolver
+                        .resolve_primary(&st.font_name, st.bold, st.italic, fallbacks)
+                        .ok_or_else(|| {
+                            EncodeError::TextError(
+                                "no fonts loaded; call add_font_data() or load_system_fonts() before rendering text"
+                                    .to_string(),
+                            )
+                        })?;
+                    cached_span_primary = Some((span_idx, pref));
+                    pref
+                }
+            };
             let matched = resolver.resolve_for_char(ch, preferred, st.bold, st.italic, fallbacks);
             let char_end = abs_i + ch.len_utf8();
 
@@ -2151,11 +2947,8 @@ fn shape_line_range(
                     let loaded = resolver.get_face(face_match.key).ok_or_else(|| {
                         EncodeError::TextError("failed to load font face".to_string())
                     })?;
-                    let fref = loaded.swash_font_ref().ok_or_else(|| {
-                        EncodeError::TextError("failed to parse font face".to_string())
-                    })?;
-                    let metrics = fref.metrics(&[]);
-                    let upem = (metrics.units_per_em as f32).max(1.0);
+                    let metrics = &loaded.metrics;
+                    let upem = metrics.units_per_em;
                     let h_units = (metrics.ascent + metrics.descent).max(upem * 0.5);
 
                     let target_px_h = st.font_size * scales.scale_y;
@@ -2939,9 +3732,160 @@ fn resolve_collisions(events: &mut [LaidOutEvent<'_>], collisions_reverse: bool,
     }
 }
 
-struct SpanGeometry {
+enum MaskBuf {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl MaskBuf {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            MaskBuf::Owned(v) => v,
+            MaskBuf::Shared(a) => a,
+        }
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            MaskBuf::Owned(v) => v,
+            MaskBuf::Shared(a) => a.to_vec(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+struct PlacedMask {
+    left: i32,
+    top: i32,
+    width: usize,
+    height: usize,
+    data: MaskBuf,
+}
+
+impl PlacedMask {
+    #[inline]
+    fn from_alpha_mask(mask: AlphaMask) -> Option<Self> {
+        if mask.is_empty() {
+            None
+        } else {
+            Some(Self {
+                left: mask.left,
+                top: mask.top,
+                width: mask.width,
+                height: mask.height,
+                data: MaskBuf::Owned(mask.data),
+            })
+        }
+    }
+
+    #[inline]
+    fn from_cached(cached: CachedGlyphMask, ox: i32, oy: i32) -> Option<Self> {
+        if cached.is_empty() {
+            None
+        } else {
+            Some(Self {
+                left: ox + cached.left,
+                top: oy + cached.top,
+                width: cached.width,
+                height: cached.height,
+                data: MaskBuf::Shared(cached.data),
+            })
+        }
+    }
+}
+
+/// Composite per-glyph / per-piece masks into one tight `AlphaMask` using `max()` blending.
+fn compose_placed_masks(mut pieces: Vec<PlacedMask>) -> AlphaMask {
+    if pieces.is_empty() {
+        return AlphaMask {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+    }
+    if pieces.len() == 1 {
+        let p = pieces.pop().unwrap();
+        return AlphaMask {
+            left: p.left,
+            top: p.top,
+            width: p.width,
+            height: p.height,
+            data: p.data.into_vec(),
+        };
+    }
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for p in &pieces {
+        if p.width == 0 || p.height == 0 || p.data.is_empty() {
+            continue;
+        }
+        min_x = min_x.min(p.left);
+        min_y = min_y.min(p.top);
+        max_x = max_x.max(p.left + p.width as i32);
+        max_y = max_y.max(p.top + p.height as i32);
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return AlphaMask {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+    }
+
+    let w = (max_x - min_x) as usize;
+    let h = (max_y - min_y) as usize;
+    let mut data = vec![0u8; w * h];
+    for p in &pieces {
+        if p.width == 0 || p.height == 0 || p.data.is_empty() {
+            continue;
+        }
+        let ox = (p.left - min_x) as usize;
+        let oy = (p.top - min_y) as usize;
+        let src = p.data.as_slice();
+        for y in 0..p.height {
+            let dst_row = &mut data[(oy + y) * w + ox..(oy + y) * w + ox + p.width];
+            let src_row = &src[y * p.width..(y + 1) * p.width];
+            for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                *d = (*d).max(s);
+            }
+        }
+    }
+
+    AlphaMask {
+        left: min_x,
+        top: min_y,
+        width: w,
+        height: h,
+        data,
+    }
+}
+
+struct SpanRasterPlan {
+    want_outline: bool,
+    bx: f32,
+    by: f32,
+    has_3d_transform: bool,
+    bx_q: u32,
+    by_q: u32,
+}
+
+struct SpanMasks {
     span_idx: usize,
-    path: VectorPath,
+    fill_masks: Vec<PlacedMask>,
+    stroke_masks: Vec<PlacedMask>,
     min_x: f32,
     max_x: f32,
 }
@@ -2953,12 +3897,56 @@ struct ColorPiece {
     karaoke_wipe: Option<(f32, [u8; 4])>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_glyph_outline_path(
+    loaded: &LoadedFace,
+    glyph_id: u16,
+    em_size_px: f32,
+    faux_bold: bool,
+    faux_italic: bool,
+    sx_pct: f32,
+    sy_pct: f32,
+    origin_x: f32,
+    origin_y: f32,
+    scale_ctx: &mut ScaleContext,
+) -> VectorPath {
+    let mut raw_path = VectorPath::default();
+    if let Some(fref) = loaded.swash_font_ref() {
+        let mut scaler = scale_ctx
+            .builder(fref)
+            .size(em_size_px)
+            .hint(false)
+            .build();
+        if let Some(mut outline) = scaler.scale_outline(glyph_id) {
+            if faux_bold {
+                let strength = (em_size_px * 0.025).max(0.5);
+                outline.embolden(strength, strength);
+            }
+            let italic_skew = if faux_italic { 0.2125 } else { 0.0 };
+            raw_path.points.reserve(outline.points().len());
+            raw_path.verbs.extend_from_slice(outline.verbs());
+            for &pt in outline.points() {
+                // swash outline is Y-up; convert to screen Y-down around baseline (origin_x, origin_y).
+                let ux = pt.x + pt.y * italic_skew;
+                let uy = pt.y;
+                raw_path
+                    .points
+                    .push(Point::new(origin_x + ux * sx_pct, origin_y - uy * sy_pct));
+            }
+        }
+    }
+    raw_path
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rasterize_event(
     ev: &LaidOutEvent<'_>,
     scales: RenderScales,
     resolver: &mut FontResolver<'_>,
     scale_ctx: &mut ScaleContext,
     scratch: &mut Scratch,
+    glyph_cache: &mut GlyphMaskCache,
+    blur_scratch: &mut BlurScratch,
 ) -> Result<Option<EncodeRegion>, EncodeError> {
     let h_align = (ev.alignment - 1) % 3;
     let (org_x, org_y) = match ev.event.origin {
@@ -2966,9 +3954,40 @@ fn rasterize_event(
         None => (ev.anchor_x, ev.anchor_y),
     };
 
-    // Collect transformed paths grouped per span (preserving order & karaoke horizontal extents).
-    let mut span_geoms: Vec<SpanGeometry> = Vec::new();
-    let mut span_geom_map: HashMap<usize, usize> = HashMap::new();
+    // Precompute per-span outline & transform flags so we only rasterize strokes when needed.
+    let span_plans: Vec<SpanRasterPlan> = ev
+        .spans
+        .iter()
+        .map(|prepared| {
+            let st = &prepared.style;
+            let ko_hide_outline = matches!(
+                prepared.karaoke,
+                Some(k) if k.kind == KaraokeKind::Outline && ev.rel_ms < k.start_offset_ms as f32
+            );
+            let bx = st.outline_x * scales.border_scale_x;
+            let by = st.outline_y * scales.border_scale_y;
+            let want_outline = st.border_style == BorderStyle::OutlineAndShadow
+                && !ko_hide_outline
+                && (bx > 0.01 || by > 0.01);
+            let has_3d_transform = st.rotate_x.abs() > 1e-5
+                || st.rotate_y.abs() > 1e-5
+                || st.rotate_z.abs() > 1e-5
+                || st.shear_x.abs() > 1e-6
+                || st.shear_y.abs() > 1e-6;
+            SpanRasterPlan {
+                want_outline,
+                bx,
+                by,
+                has_3d_transform,
+                bx_q: (bx * 16.0).round() as u32,
+                by_q: (by * 16.0).round() as u32,
+            }
+        })
+        .collect();
+
+    // Collect per-glyph / per-piece rasterized masks grouped per span (avoiding whole-line zeno blowup).
+    let mut span_masks: Vec<SpanMasks> = Vec::new();
+    let mut span_mask_map: HashMap<usize, usize> = HashMap::new();
     let mut line_boxes: Vec<(f32, f32, f32, f32, usize)> = Vec::new(); // (x1, y1, x2, y2, sample_span_idx)
 
     let mut cur_y = ev.block_y;
@@ -2995,8 +4014,10 @@ fn rasterize_event(
 
         let flush_deco = |deco: &mut Option<(usize, f32, f32, f32, f32, f32)>,
                           spans: &[PreparedSpan],
-                          span_geoms: &mut Vec<SpanGeometry>,
-                          span_geom_map: &mut HashMap<usize, usize>| {
+                          span_plans: &[SpanRasterPlan],
+                          span_masks: &mut Vec<SpanMasks>,
+                          span_mask_map: &mut HashMap<usize, usize>,
+                          scratch: &mut Scratch| {
             let Some((s_idx, x1, x2, ul_off, so_off, thick)) = deco.take() else {
                 return;
             };
@@ -3004,6 +4025,7 @@ fn rasterize_event(
                 return;
             }
             let st = &spans[s_idx].style;
+            let plan = &span_plans[s_idx];
             let mut raw = VectorPath::default();
             if st.underline {
                 let uy = baseline_y - ul_off;
@@ -3014,32 +4036,50 @@ fn rasterize_event(
                 raw.push_rect(x1, sy, x2 - x1, thick);
             }
             if !raw.is_empty() {
-                let g_idx = *span_geom_map.entry(s_idx).or_insert_with(|| {
-                    let i = span_geoms.len();
-                    span_geoms.push(SpanGeometry {
+                let path = if plan.has_3d_transform {
+                    let mut tr = VectorPath::default();
+                    tr.append_transformed_3d(
+                        &raw,
+                        org_x,
+                        org_y,
+                        st.rotate_x,
+                        st.rotate_y,
+                        st.rotate_z,
+                        st.shear_x,
+                        st.shear_y,
+                        scales.perspective_dist,
+                    );
+                    tr
+                } else {
+                    raw
+                };
+                let g_idx = *span_mask_map.entry(s_idx).or_insert_with(|| {
+                    let i = span_masks.len();
+                    span_masks.push(SpanMasks {
                         span_idx: s_idx,
-                        path: VectorPath::default(),
+                        fill_masks: Vec::new(),
+                        stroke_masks: Vec::new(),
                         min_x: f32::INFINITY,
                         max_x: f32::NEG_INFINITY,
                     });
                     i
                 });
-                span_geoms[g_idx].path.append_transformed_3d(
-                    &raw,
-                    org_x,
-                    org_y,
-                    st.rotate_x,
-                    st.rotate_y,
-                    st.rotate_z,
-                    st.shear_x,
-                    st.shear_y,
-                    scales.perspective_dist,
-                );
+                if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_fill(&path, scratch)) {
+                    span_masks[g_idx].fill_masks.push(pm);
+                }
+                if plan.want_outline {
+                    if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_stroke(
+                        &path, plan.bx, plan.by, scratch,
+                    )) {
+                        span_masks[g_idx].stroke_masks.push(pm);
+                    }
+                }
             }
         };
 
         for glyph in &line.glyphs {
             let st = &ev.spans[glyph.span_idx].style;
+            let plan = &span_plans[glyph.span_idx];
             let gx = line_x + glyph.x + glyph.x_offset;
             let gy = baseline_y - glyph.y_offset;
 
@@ -3054,8 +4094,10 @@ fn rasterize_event(
                         flush_deco(
                             &mut deco_span_start,
                             &ev.spans,
-                            &mut span_geoms,
-                            &mut span_geom_map,
+                            &span_plans,
+                            &mut span_masks,
+                            &mut span_mask_map,
+                            scratch,
                         );
                         deco_span_start = Some((
                             glyph.span_idx,
@@ -3071,87 +4113,229 @@ fn rasterize_event(
                 flush_deco(
                     &mut deco_span_start,
                     &ev.spans,
-                    &mut span_geoms,
-                    &mut span_geom_map,
+                    &span_plans,
+                    &mut span_masks,
+                    &mut span_mask_map,
+                    scratch,
                 );
             }
 
-            let mut raw_path = VectorPath::default();
-
-            if let Some((p_idx, d_idx)) = glyph.drawing_idx {
-                if let Some(dr) = ev
-                    .paragraphs
-                    .get(p_idx)
-                    .and_then(|p| p.drawings.get(d_idx))
-                {
-                    raw_path = dr.path.clone();
-                    raw_path.translate(gx, gy);
-                }
-            } else if glyph.glyph_id <= u16::MAX as u32 {
-                if let Some(loaded) = resolver.get_face(glyph.face.key) {
-                    if let Some(fref) = loaded.swash_font_ref() {
-                        let mut scaler = scale_ctx
-                            .builder(fref)
-                            .size(glyph.em_size_px)
-                            .hint(false)
-                            .build();
-                        if let Some(mut outline) = scaler.scale_outline(glyph.glyph_id as u16) {
-                            if glyph.face.faux_bold {
-                                let strength = (glyph.em_size_px * 0.025).max(0.5);
-                                outline.embolden(strength, strength);
-                            }
-                            let sx_pct = st.scale_x / 100.0;
-                            let sy_pct = st.scale_y / 100.0;
-                            let italic_skew = if glyph.face.faux_italic { 0.2125 } else { 0.0 };
-
-                            raw_path.points.reserve(outline.points().len());
-                            raw_path.verbs.extend_from_slice(outline.verbs());
-                            for &pt in outline.points() {
-                                // swash outline is Y-up; convert to screen Y-down around baseline (gx, gy).
-                                let ux = pt.x + pt.y * italic_skew;
-                                let uy = pt.y;
-                                raw_path
-                                    .points
-                                    .push(Point::new(gx + ux * sx_pct, gy - uy * sy_pct));
-                            }
-                        }
-                    }
-                }
-            }
-
-            let g_idx = *span_geom_map.entry(glyph.span_idx).or_insert_with(|| {
-                let i = span_geoms.len();
-                span_geoms.push(SpanGeometry {
+            let g_idx = *span_mask_map.entry(glyph.span_idx).or_insert_with(|| {
+                let i = span_masks.len();
+                span_masks.push(SpanMasks {
                     span_idx: glyph.span_idx,
-                    path: VectorPath::default(),
+                    fill_masks: Vec::new(),
+                    stroke_masks: Vec::new(),
                     min_x: f32::INFINITY,
                     max_x: f32::NEG_INFINITY,
                 });
                 i
             });
-            span_geoms[g_idx].min_x = span_geoms[g_idx].min_x.min(line_x + glyph.x);
-            span_geoms[g_idx].max_x = span_geoms[g_idx].max_x.max(line_x + glyph.x + glyph.advance);
+            let gx_start = line_x + glyph.x;
+            let gx_end = gx_start + glyph.advance;
+            span_masks[g_idx].min_x = span_masks[g_idx].min_x.min(gx_start.min(gx_end));
+            span_masks[g_idx].max_x = span_masks[g_idx].max_x.max(gx_start.max(gx_end));
 
-            if !raw_path.is_empty() {
-                span_geoms[g_idx].path.append_transformed_3d(
-                    &raw_path,
-                    org_x,
-                    org_y,
-                    st.rotate_x,
-                    st.rotate_y,
-                    st.rotate_z,
-                    st.shear_x,
-                    st.shear_y,
-                    scales.perspective_dist,
-                );
+            if !gx.is_finite() || !gy.is_finite() {
+                continue;
+            }
+
+            if let Some((p_idx, d_idx)) = glyph.drawing_idx {
+                // Keep `\p` vector drawings on the exact full-drawing vector path.
+                if let Some(dr) = ev
+                    .paragraphs
+                    .get(p_idx)
+                    .and_then(|p| p.drawings.get(d_idx))
+                {
+                    let mut raw_path = dr.path.clone();
+                    raw_path.translate(gx, gy);
+                    let path = if plan.has_3d_transform {
+                        let mut tr = VectorPath::default();
+                        tr.append_transformed_3d(
+                            &raw_path,
+                            org_x,
+                            org_y,
+                            st.rotate_x,
+                            st.rotate_y,
+                            st.rotate_z,
+                            st.shear_x,
+                            st.shear_y,
+                            scales.perspective_dist,
+                        );
+                        tr
+                    } else {
+                        raw_path
+                    };
+                    if !path.is_empty() {
+                        if let Some(pm) =
+                            PlacedMask::from_alpha_mask(rasterize_fill(&path, scratch))
+                        {
+                            span_masks[g_idx].fill_masks.push(pm);
+                        }
+                        if plan.want_outline {
+                            if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_stroke(
+                                &path, plan.bx, plan.by, scratch,
+                            )) {
+                                span_masks[g_idx].stroke_masks.push(pm);
+                            }
+                        }
+                    }
+                }
+            } else if glyph.glyph_id <= u16::MAX as u32 {
+                let gid = glyph.glyph_id as u16;
+                let sx_pct = st.scale_x / 100.0;
+                let sy_pct = st.scale_y / 100.0;
+
+                if !plan.has_3d_transform {
+                    // Standard horizontal text: per-glyph rasterization + bounded LRU alpha-mask cache!
+                    let qx = (gx * 4.0).round() as i32;
+                    let qy = (gy * 4.0).round() as i32;
+                    let ix = qx.div_euclid(4);
+                    let iy = qy.div_euclid(4);
+                    let subpx_x = qx.rem_euclid(4) as u8;
+                    let subpx_y = qy.rem_euclid(4) as u8;
+
+                    if let Some(loaded) = resolver.get_face(glyph.face.key) {
+                        let base_flags = (glyph.face.faux_bold as u8)
+                            | ((glyph.face.faux_italic as u8) << 1);
+                        let size_q = (glyph.em_size_px * 16.0).round() as u32;
+                        let scale_x_q = (st.scale_x * 10.0).round() as u32;
+                        let scale_y_q = (st.scale_y * 10.0).round() as u32;
+
+                        let fill_key = GlyphMaskKey {
+                            face_cache_key: loaded.cache_key,
+                            glyph_id: gid,
+                            size_q,
+                            flags: base_flags,
+                            scale_x_q,
+                            scale_y_q,
+                            bord_x_q: 0,
+                            bord_y_q: 0,
+                            subpx_x,
+                            subpx_y,
+                        };
+                        let stroke_key = if plan.want_outline {
+                            Some(GlyphMaskKey {
+                                flags: base_flags | 0x04,
+                                bord_x_q: plan.bx_q,
+                                bord_y_q: plan.by_q,
+                                ..fill_key
+                            })
+                        } else {
+                            None
+                        };
+
+                        let mut fill_hit = glyph_cache.get(&fill_key);
+                        let mut stroke_hit = stroke_key.and_then(|sk| glyph_cache.get(&sk));
+
+                        if fill_hit.is_none() || (stroke_key.is_some() && stroke_hit.is_none()) {
+                            let fx = subpx_x as f32 * 0.25;
+                            let fy = subpx_y as f32 * 0.25;
+                            let local_path = build_glyph_outline_path(
+                                loaded,
+                                gid,
+                                glyph.em_size_px,
+                                glyph.face.faux_bold,
+                                glyph.face.faux_italic,
+                                sx_pct,
+                                sy_pct,
+                                fx,
+                                fy,
+                                scale_ctx,
+                            );
+
+                            if fill_hit.is_none() {
+                                let m = rasterize_fill(&local_path, scratch);
+                                let cm = CachedGlyphMask {
+                                    left: m.left,
+                                    top: m.top,
+                                    width: m.width,
+                                    height: m.height,
+                                    data: Arc::from(m.data),
+                                };
+                                glyph_cache.insert(fill_key, cm.clone());
+                                fill_hit = Some(cm);
+                            }
+
+                            if let Some(sk) = stroke_key {
+                                if stroke_hit.is_none() {
+                                    let m = rasterize_stroke(&local_path, plan.bx, plan.by, scratch);
+                                    let cm = CachedGlyphMask {
+                                        left: m.left,
+                                        top: m.top,
+                                        width: m.width,
+                                        height: m.height,
+                                        data: Arc::from(m.data),
+                                    };
+                                    glyph_cache.insert(sk, cm.clone());
+                                    stroke_hit = Some(cm);
+                                }
+                            }
+                        }
+
+                        if let Some(cm) = fill_hit {
+                            if let Some(pm) = PlacedMask::from_cached(cm, ix, iy) {
+                                span_masks[g_idx].fill_masks.push(pm);
+                            }
+                        }
+                        if let Some(cm) = stroke_hit {
+                            if let Some(pm) = PlacedMask::from_cached(cm, ix, iy) {
+                                span_masks[g_idx].stroke_masks.push(pm);
+                            }
+                        }
+                    }
+                } else if let Some(loaded) = resolver.get_face(glyph.face.key) {
+                    // Rotated / 3D-projected / sheared text: still rasterize PER GLYPH to avoid
+                    // whole-line zeno scanline blowup while preserving exact ASS 3D transforms!
+                    let raw_path = build_glyph_outline_path(
+                        loaded,
+                        gid,
+                        glyph.em_size_px,
+                        glyph.face.faux_bold,
+                        glyph.face.faux_italic,
+                        sx_pct,
+                        sy_pct,
+                        gx,
+                        gy,
+                        scale_ctx,
+                    );
+                    if !raw_path.is_empty() {
+                        let mut tr_path = VectorPath::default();
+                        tr_path.append_transformed_3d(
+                            &raw_path,
+                            org_x,
+                            org_y,
+                            st.rotate_x,
+                            st.rotate_y,
+                            st.rotate_z,
+                            st.shear_x,
+                            st.shear_y,
+                            scales.perspective_dist,
+                        );
+                        if let Some(pm) =
+                            PlacedMask::from_alpha_mask(rasterize_fill(&tr_path, scratch))
+                        {
+                            span_masks[g_idx].fill_masks.push(pm);
+                        }
+                        if plan.want_outline {
+                            if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_stroke(
+                                &tr_path, plan.bx, plan.by, scratch,
+                            )) {
+                                span_masks[g_idx].stroke_masks.push(pm);
+                            }
+                        }
+                    }
+                }
             }
         }
 
         flush_deco(
             &mut deco_span_start,
             &ev.spans,
-            &mut span_geoms,
-            &mut span_geom_map,
+            &span_plans,
+            &mut span_masks,
+            &mut span_mask_map,
+            scratch,
         );
         cur_y += line.line_height;
     }
@@ -3219,7 +4403,12 @@ fn rasterize_event(
             scales.perspective_dist,
         );
 
-        let box_mask = apply_blur_and_be(rasterize_fill(&transformed_box, scratch), sigma, st.blur_edges);
+        let box_mask = apply_blur_and_be(
+            rasterize_fill(&transformed_box, scratch),
+            sigma,
+            st.blur_edges,
+            blur_scratch,
+        );
         if !box_mask.is_empty() {
             if first_border_style == BorderStyle::OpaqueBox
                 && (sx.abs() > 0.01 || sy.abs() > 0.01)
@@ -3253,23 +4442,23 @@ fn rasterize_event(
         }
     }
 
-    // Rasterize each span geometry (fill, outline, shadow).
-    for geom in &span_geoms {
-        if geom.path.is_empty() {
+    // Compose & blur each span's fill, outline, and shadow layers.
+    for sm in span_masks {
+        if sm.fill_masks.is_empty() && sm.stroke_masks.is_empty() {
             continue;
         }
-        let prepared = &ev.spans[geom.span_idx];
+        let prepared = &ev.spans[sm.span_idx];
+        let plan = &span_plans[sm.span_idx];
         let st = &prepared.style;
         let sigma = st.blur * scales.blur_scale * 0.849_321_8;
-        let bx = st.outline_x * scales.border_scale_x;
-        let by = st.outline_y * scales.border_scale_y;
         let sx = st.shadow_x * scales.border_scale_x;
         let sy = st.shadow_y * scales.border_scale_y;
+
+        let fill_raw = compose_placed_masks(sm.fill_masks);
 
         // Evaluate karaoke state for this span at `ev.rel_ms`.
         let mut fill_rgba = f32_to_rgba(st.primary_color);
         let mut karaoke_wipe: Option<(f32, [u8; 4])> = None;
-        let mut ko_hide_outline = false;
 
         if let Some(k) = prepared.karaoke {
             let ks = k.start_offset_ms as f32;
@@ -3281,19 +4470,20 @@ fn rasterize_event(
                     }
                 }
                 KaraokeKind::Outline => {
-                    if ev.rel_ms < ks {
-                        ko_hide_outline = true;
-                    }
+                    // Handled via `plan.want_outline`.
                 }
                 KaraokeKind::Fill => {
                     if ev.rel_ms <= ks {
                         fill_rgba = f32_to_rgba(st.secondary_color);
                     } else if kd > 0.0 && ev.rel_ms < ks + kd {
                         let frac = ((ev.rel_ms - ks) / kd).clamp(0.0, 1.0);
-                        let (lo_x, hi_x) = if geom.min_x.is_finite() && geom.max_x > geom.min_x {
-                            (geom.min_x, geom.max_x)
-                        } else if let Some((b0, _, b1, _)) = geom.path.bounds() {
-                            (b0, b1)
+                        let (lo_x, hi_x) = if sm.min_x.is_finite() && sm.max_x > sm.min_x {
+                            (sm.min_x, sm.max_x)
+                        } else if !fill_raw.is_empty() {
+                            (
+                                fill_raw.left as f32,
+                                (fill_raw.left + fill_raw.width as i32) as f32,
+                            )
                         } else {
                             (0.0, 0.0)
                         };
@@ -3304,16 +4494,16 @@ fn rasterize_event(
             }
         }
 
-        let fill_raw = rasterize_fill(&geom.path, scratch);
-        let fill_blurred = apply_blur_and_be(fill_raw, sigma, st.blur_edges);
+        let fill_blurred = apply_blur_and_be(fill_raw, sigma, st.blur_edges, blur_scratch);
 
-        let want_outline = st.border_style == BorderStyle::OutlineAndShadow
-            && !ko_hide_outline
-            && (bx > 0.01 || by > 0.01);
-
-        let outline_blurred = if want_outline {
-            let stroke_raw = rasterize_stroke(&geom.path, bx, by, scratch);
-            Some(apply_blur_and_be(stroke_raw, sigma, st.blur_edges))
+        let outline_blurred = if plan.want_outline && !sm.stroke_masks.is_empty() {
+            let stroke_raw = compose_placed_masks(sm.stroke_masks);
+            Some(apply_blur_and_be(
+                stroke_raw,
+                sigma,
+                st.blur_edges,
+                blur_scratch,
+            ))
         } else {
             None
         };
@@ -3467,17 +4657,29 @@ fn union_masks(a: &AlphaMask, b: &AlphaMask) -> AlphaMask {
     let bottom = (a.top + a.height as i32).max(b.top + b.height as i32);
     let w = (right - left) as usize;
     let h = (bottom - top) as usize;
-    let mut data = vec![0u8; w * h];
-    for m in [a, b] {
-        let ox = (m.left - left) as usize;
-        let oy = (m.top - top) as usize;
-        for y in 0..m.height {
-            let dst_row = (oy + y) * w + ox;
-            let src_row = y * m.width;
-            for x in 0..m.width {
-                let d = &mut data[dst_row + x];
-                *d = (*d).max(m.data[src_row + x]);
-            }
+
+    // Fast path when `b` (typically the larger outline mask) already matches the union bbox.
+    let mut data = if b.left == left && b.top == top && b.width == w && b.height == h {
+        b.data.clone()
+    } else {
+        let mut buf = vec![0u8; w * h];
+        let ox = (b.left - left) as usize;
+        let oy = (b.top - top) as usize;
+        for y in 0..b.height {
+            let dst_row = &mut buf[(oy + y) * w + ox..(oy + y) * w + ox + b.width];
+            let src_row = &b.data[y * b.width..(y + 1) * b.width];
+            dst_row.copy_from_slice(src_row);
+        }
+        buf
+    };
+
+    let ox = (a.left - left) as usize;
+    let oy = (a.top - top) as usize;
+    for y in 0..a.height {
+        let dst_row = &mut data[(oy + y) * w + ox..(oy + y) * w + ox + a.width];
+        let src_row = &a.data[y * a.width..(y + 1) * a.width];
+        for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+            *d = (*d).max(s);
         }
     }
     AlphaMask {
@@ -3497,14 +4699,16 @@ fn subtract_mask_in_place(dst: &mut AlphaMask, sub: &AlphaMask) {
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let span = (x1 - x0) as usize;
+    let dx0 = (x0 - dst.left) as usize;
+    let bx0 = (x0 - sub.left) as usize;
     for sy in y0..y1 {
         let dy = (sy - dst.top) as usize;
         let by = (sy - sub.top) as usize;
-        for sx in x0..x1 {
-            let dx = (sx - dst.left) as usize;
-            let bx = (sx - sub.left) as usize;
-            let d = &mut dst.data[dy * dst.width + dx];
-            *d = d.saturating_sub(sub.data[by * sub.width + bx]);
+        let drow = &mut dst.data[dy * dst.width + dx0..dy * dst.width + dx0 + span];
+        let brow = &sub.data[by * sub.width + bx0..by * sub.width + bx0 + span];
+        for (d, &b) in drow.iter_mut().zip(brow.iter()) {
+            *d = d.saturating_sub(b);
         }
     }
 }
@@ -3530,41 +4734,79 @@ fn blit_piece(
     }
 
     let primary = piece.color;
-    let wipe = piece.karaoke_wipe;
+    let span = (x1 - x0) as usize;
+    let dx0 = (x0 - cx) as usize;
+    let mx0 = (x0 - mask.left) as usize;
+
+    let Some((split_x, secondary)) = piece.karaoke_wipe else {
+        // Fast path for non-wipe pieces (99.9% of subtitle blits).
+        let [pr, pg, pb, pa] = primary;
+        if pa == 0 {
+            return;
+        }
+        let pa32 = pa as u32;
+        for sy in y0..y1 {
+            let dy = (sy - cy) as usize;
+            let my = (sy - mask.top) as usize;
+            let mrow = &mask.data[my * mask.width + mx0..my * mask.width + mx0 + span];
+            let crow = &mut canvas[(dy * cw + dx0) * 4..(dy * cw + dx0 + span) * 4];
+            for (i, &cov) in mrow.iter().enumerate() {
+                if cov == 0 {
+                    continue;
+                }
+                let eff_a = if pa == 255 {
+                    cov
+                } else {
+                    ((pa32 * cov as u32 + 127) / 255) as u8
+                };
+                if eff_a == 0 {
+                    continue;
+                }
+                let off = i * 4;
+                let dst_a = crow[off + 3];
+                if eff_a == 255 || dst_a == 0 {
+                    crow[off] = pr;
+                    crow[off + 1] = pg;
+                    crow[off + 2] = pb;
+                    crow[off + 3] = eff_a;
+                } else {
+                    let mut dst = [crow[off], crow[off + 1], crow[off + 2], dst_a];
+                    blend_rgba_pixel(&mut dst, [pr, pg, pb, eff_a]);
+                    crow[off..off + 4].copy_from_slice(&dst);
+                }
+            }
+        }
+        return;
+    };
 
     for sy in y0..y1 {
         let dy = (sy - cy) as usize;
         let my = (sy - mask.top) as usize;
-        for sx in x0..x1 {
-            let cov = mask.data[my * mask.width + (sx - mask.left) as usize];
+        let mrow = &mask.data[my * mask.width + mx0..my * mask.width + mx0 + span];
+        for (i, &cov) in mrow.iter().enumerate() {
             if cov == 0 {
                 continue;
             }
-            let color = match wipe {
-                None => primary,
-                Some((split_x, secondary)) => {
-                    let px_f = sx as f32 + 0.5;
-                    if px_f <= split_x - 0.5 {
-                        primary
-                    } else if px_f >= split_x + 0.5 {
-                        secondary
-                    } else {
-                        let t = (px_f - (split_x - 0.5)).clamp(0.0, 1.0);
-                        [
-                            lerp(primary[0] as f32, secondary[0] as f32, t).round() as u8,
-                            lerp(primary[1] as f32, secondary[1] as f32, t).round() as u8,
-                            lerp(primary[2] as f32, secondary[2] as f32, t).round() as u8,
-                            lerp(primary[3] as f32, secondary[3] as f32, t).round() as u8,
-                        ]
-                    }
-                }
+            let sx = x0 + i as i32;
+            let px_f = sx as f32 + 0.5;
+            let color = if px_f <= split_x - 0.5 {
+                primary
+            } else if px_f >= split_x + 0.5 {
+                secondary
+            } else {
+                let t = (px_f - (split_x - 0.5)).clamp(0.0, 1.0);
+                [
+                    lerp(primary[0] as f32, secondary[0] as f32, t).round() as u8,
+                    lerp(primary[1] as f32, secondary[1] as f32, t).round() as u8,
+                    lerp(primary[2] as f32, secondary[2] as f32, t).round() as u8,
+                    lerp(primary[3] as f32, secondary[3] as f32, t).round() as u8,
+                ]
             };
             let eff_a = ((color[3] as u32 * cov as u32 + 127) / 255) as u8;
             if eff_a == 0 {
                 continue;
             }
-            let dx = (sx - cx) as usize;
-            let off = (dy * cw + dx) * 4;
+            let off = (dy * cw + dx0 + i) * 4;
             let mut dst = [
                 canvas[off],
                 canvas[off + 1],
@@ -3712,33 +4954,33 @@ fn apply_clip_mask(
     }
 }
 
-fn render_frame_internal(
+#[allow(clippy::too_many_arguments)]
+fn render_frame_with_active(
     doc: &ParsedTextDocument,
+    active_events: &[(usize, &TimedTextEvent)],
     time_ms: u32,
     options: &TextRenderOptions,
     apply_simple_fade: bool,
     resolver: &mut FontResolver<'_>,
     scale_ctx: &mut ScaleContext,
     scratch: &mut Scratch,
+    glyph_cache: &mut GlyphMaskCache,
+    blur_scratch: &mut BlurScratch,
 ) -> Result<Vec<EncodeRegion>, EncodeError> {
-    let scales = RenderScales::from_doc(doc, options);
-
-    // Collect active events at `time_ms`, sorted by ASS `layer` ascending (then doc order).
-    let mut active: Vec<(usize, &TimedTextEvent)> = doc
-        .events
-        .iter()
-        .enumerate()
-        .filter(|(_, ev)| ev.start_ms <= time_ms && time_ms < ev.end_ms)
-        .collect();
-
-    if active.is_empty() {
+    if active_events.is_empty() {
         return Ok(Vec::new());
     }
 
-    active.sort_by_key(|&(idx, ev)| (ev.layer, idx));
+    let scales = RenderScales::from_doc(doc, options);
 
-    let mut laid_out: Vec<LaidOutEvent<'_>> = Vec::with_capacity(active.len());
-    for (idx, ev) in active {
+    // Sort active events by ASS `layer` ascending (then doc order).
+    let mut sorted_active: Vec<(usize, &TimedTextEvent)> = active_events.to_vec();
+    if sorted_active.len() > 1 {
+        sorted_active.sort_by_key(|&(idx, ev)| (ev.layer, idx));
+    }
+
+    let mut laid_out: Vec<LaidOutEvent<'_>> = Vec::with_capacity(sorted_active.len());
+    for (idx, ev) in sorted_active {
         if let Some(lo) = layout_event(
             idx,
             doc,
@@ -3765,7 +5007,15 @@ fn render_frame_internal(
 
     let mut regions = Vec::with_capacity(laid_out.len());
     for lo in &laid_out {
-        if let Some(region) = rasterize_event(lo, scales, resolver, scale_ctx, scratch)? {
+        if let Some(region) = rasterize_event(
+            lo,
+            scales,
+            resolver,
+            scale_ctx,
+            scratch,
+            glyph_cache,
+            blur_scratch,
+        )? {
             regions.push(region);
         }
     }
@@ -4877,5 +6127,793 @@ mod tests {
             assert_eq!(emb_cues.len(), 1);
             assert!(count_opaque_pixels(&emb_cues[0].regions[0]) > 200);
         }
+    }
+
+    #[test]
+    fn glyph_cache_lru_hits_eviction_and_memory_cap() {
+        let mut cache = GlyphMaskCache::with_limits(3, 250);
+        let mk_key = |gid: u16| GlyphMaskKey {
+            face_cache_key: CacheKey::new(),
+            glyph_id: gid,
+            size_q: 864,
+            flags: 0,
+            scale_x_q: 1000,
+            scale_y_q: 1000,
+            bord_x_q: 0,
+            bord_y_q: 0,
+            subpx_x: 0,
+            subpx_y: 0,
+        };
+        let mk_val = |bytes: usize, fill: u8| CachedGlyphMask {
+            left: 0,
+            top: 0,
+            width: bytes,
+            height: 1,
+            data: Arc::from(vec![fill; bytes]),
+        };
+
+        let k1 = mk_key(1);
+        let k2 = mk_key(2);
+        let k3 = mk_key(3);
+        let k4 = mk_key(4);
+
+        cache.insert(k1, mk_val(80, 11));
+        cache.insert(k2, mk_val(80, 22));
+        cache.insert(k3, mk_val(80, 33));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.current_bytes(), 240);
+
+        // Touch k1 so k2 becomes LRU.
+        let got1 = cache.get(&k1).expect("k1 hit");
+        assert_eq!(got1.data[0], 11);
+        assert_eq!(cache.hits, 1);
+
+        // Inserting k4 (80 bytes) exceeds both max_entries=3 and max_bytes=250 -> evicts k2!
+        cache.insert(k4, mk_val(80, 44));
+        assert!(cache.len() <= 3);
+        assert!(cache.current_bytes() <= 250);
+        assert!(cache.evictions >= 1);
+        assert!(cache.get(&k2).is_none(), "LRU entry k2 must be evicted");
+        assert!(cache.get(&k1).is_some(), "MRU entry k1 must remain");
+        assert!(cache.get(&k4).is_some(), "new entry k4 must be present");
+
+        // Oversized single entry (> max_bytes) is safely skipped without corrupting cache.
+        let k_huge = mk_key(99);
+        cache.insert(k_huge, mk_val(500, 99));
+        assert!(cache.get(&k_huge).is_none());
+        assert!(cache.current_bytes() <= 250);
+
+        // Engine-level cache hit verification across repeated cues.
+        if let Some(ttf) = find_system_ttf() {
+            let mut engine = TextSubtitleEngine::new();
+            engine.add_font_data(ttf);
+            let opts = TextRenderOptions {
+                screen_width: 640,
+                screen_height: 360,
+                ..Default::default()
+            };
+            let cues = vec![
+                PlainTextCue {
+                    start_ms: 0,
+                    end_ms: 1000,
+                    text: "Cache Test Line Alpha".to_string(),
+                    style: None,
+                    forced: false,
+                },
+                PlainTextCue {
+                    start_ms: 1500,
+                    end_ms: 2500,
+                    text: "Cache Test Line Alpha".to_string(),
+                    style: None,
+                    forced: false,
+                },
+            ];
+            let rendered = engine.render_plain_cues(&cues, &opts).unwrap();
+            assert_eq!(rendered.len(), 2);
+            assert!(engine.glyph_cache.hits > 0, "second cue should hit glyph cache");
+            assert!(engine.glyph_cache.current_bytes() <= GLYPH_CACHE_DEFAULT_MAX_BYTES);
+            assert!(engine.glyph_cache.len() <= GLYPH_CACHE_DEFAULT_MAX_ENTRIES);
+        }
+    }
+
+    #[test]
+    fn font_resolution_cache_and_fallback_consistency() {
+        let Some(ttf) = find_system_ttf() else {
+            return;
+        };
+        let mut engine = TextSubtitleEngine::new();
+        engine.add_font_data(ttf);
+        if let Some(alt) = find_arabic_or_hebrew_ttf() {
+            engine.add_font_data(alt);
+        }
+        engine.ensure_family_index();
+
+        let mut resolver = FontResolver::new(
+            &engine.db,
+            &engine.family_index,
+            &mut engine.face_cache,
+            &[],
+        );
+
+        let fallbacks = vec!["Arial".to_string()];
+        // Missing family resolves via alias/fallback and caches deterministically.
+        let first = resolver.resolve_primary("NonExistentFontFamilyXYZ", 400, false, &fallbacks);
+        let second = resolver.resolve_primary("  nonexistentfontfamilyxyz ", 400, false, &fallbacks);
+        assert!(first.is_some());
+        assert_eq!(first, second);
+        assert!(resolver.primary_cache.len() == 1);
+
+        // Character fallback cache handles both covered ASCII and uncovered exotic codepoints cleanly.
+        let pref = first.unwrap();
+        let a1 = resolver.resolve_for_char('A', pref, 400, false, &fallbacks);
+        let a2 = resolver.resolve_for_char('A', pref, 400, false, &fallbacks);
+        assert_eq!(a1, a2);
+        let miss1 = resolver.resolve_for_char('\u{1F9E9}', pref, 400, false, &fallbacks);
+        let miss2 = resolver.resolve_for_char('\u{1F9E9}', pref, 400, false, &fallbacks);
+        assert_eq!(miss1, miss2);
+    }
+
+    #[test]
+    fn sweep_line_matches_point_in_time_rendering_for_overlapping_unsorted_events() {
+        let mut engine = TextSubtitleEngine::new();
+        let opts = TextRenderOptions {
+            screen_width: 640,
+            screen_height: 360,
+            ..Default::default()
+        };
+        let mut st = TextStyle::default();
+        st.outline_x = 0.0;
+        st.outline_y = 0.0;
+        st.shadow_x = 0.0;
+        st.shadow_y = 0.0;
+
+        // Deliberately unsorted events with overlaps, shared timestamps, layers, and a zero-duration event.
+        let mut e1 = make_drawing_event(1000, 3000, square_commands(40.0));
+        e1.pos = Some((40.0, 40.0));
+        e1.layer = 2;
+        e1.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 0, 0])];
+
+        let mut e2 = make_drawing_event(500, 2000, square_commands(40.0));
+        e2.pos = Some((120.0, 40.0));
+        e2.layer = 1;
+        e2.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 255, 0])];
+
+        let mut e3 = make_drawing_event(2000, 3500, square_commands(40.0));
+        e3.pos = Some((200.0, 40.0));
+        e3.layer = 0;
+        e3.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 0, 255])];
+
+        // Zero-duration event should be ignored by sweep-line.
+        let e_zero = make_drawing_event(1500, 1500, square_commands(40.0));
+
+        // Discrete karaoke event overlapping e1 and e3.
+        let mut e4 = make_drawing_event(1500, 2500, square_commands(40.0));
+        e4.pos = Some((280.0, 40.0));
+        e4.layer = 3;
+        e4.spans[0].karaoke = Some(KaraokeTiming {
+            kind: KaraokeKind::Instant,
+            start_offset_ms: 500,
+            duration_ms: 500,
+        });
+
+        let doc = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![st],
+            events: vec![e1, e_zero, e3, e2, e4],
+            embedded_fonts: Vec::new(),
+        };
+
+        let cues = engine.render_document(&doc, &opts).unwrap();
+        assert!(!cues.is_empty());
+
+        // Verify non-overlapping, strictly increasing timeline and exact pixel parity with render_event_at_time.
+        let mut prev_end = 0u32;
+        for cue in &cues {
+            assert!(cue.start_ms >= prev_end, "cues must be ordered and non-overlapping");
+            assert!(cue.end_ms > cue.start_ms);
+            let mid = cue.start_ms + (cue.end_ms - cue.start_ms) / 2;
+            let expected = engine.render_event_at_time(&doc, mid, &opts).unwrap();
+            assert_eq!(
+                cue.regions, expected,
+                "sweep-line cue [{}, {}) must exactly match render_event_at_time({})",
+                cue.start_ms, cue.end_ms, mid
+            );
+            prev_end = cue.end_ms;
+        }
+    }
+
+    #[test]
+    fn blur_and_be_accuracy_mass_conservation_and_symmetry() {
+        let mut scratch = BlurScratch::default();
+        let make_impulse = |size: usize| -> AlphaMask {
+            let mut data = vec![0u8; size * size];
+            for y in (size / 2 - 4)..(size / 2 + 4) {
+                for x in (size / 2 - 4)..(size / 2 + 4) {
+                    data[y * size + x] = 255;
+                }
+            }
+            AlphaMask {
+                left: 0,
+                top: 0,
+                width: size,
+                height: size,
+                data,
+            }
+        };
+
+        let src_sum: f64 = make_impulse(32).data.iter().map(|&v| v as f64).sum();
+
+        // Test small sigma (< 1.2 -> exact separable SIMD), medium sigma (2.5 -> 3-pass trapezoid),
+        // large sigma (6.5 -> 3-pass trapezoid), exact \be3, and large folded \be12.
+        for &(sigma, be) in &[(0.8f32, 0u8), (2.5, 0), (6.5, 0), (0.0, 3), (0.0, 12)] {
+            let blurred = apply_blur_and_be(make_impulse(32), sigma, be, &mut scratch);
+            assert!(blurred.width > 32 && blurred.height > 32);
+
+            // Total alpha mass must be conserved within small quantization error (< 3%).
+            let dst_sum: f64 = blurred.data.iter().map(|&v| v as f64).sum();
+            let rel_err = (dst_sum - src_sum).abs() / src_sum;
+            assert!(
+                rel_err < 0.03,
+                "sigma={sigma}, be={be}: mass error {rel_err:.4} (src={src_sum}, dst={dst_sum})"
+            );
+
+            // Output must remain symmetric across X and Y axes.
+            let w = blurred.width;
+            let h = blurred.height;
+            let mut max_asym = 0u8;
+            for y in 0..h {
+                for x in 0..w {
+                    let a = blurred.data[y * w + x];
+                    let b = blurred.data[y * w + (w - 1 - x)];
+                    let c = blurred.data[(h - 1 - y) * w + x];
+                    max_asym = max_asym.max(a.abs_diff(b)).max(a.abs_diff(c));
+                }
+            }
+            assert!(
+                max_asym <= 1,
+                "sigma={sigma}, be={be}: blur must be symmetric, max_asym={max_asym}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotated_text_and_vector_drawing_with_hole_preservation() {
+        let mut engine = TextSubtitleEngine::new();
+        let opts = TextRenderOptions {
+            screen_width: 640,
+            screen_height: 360,
+            ..Default::default()
+        };
+
+        // 1. Multi-contour \p1 vector drawing with opposite-winding cutout hole stays exact.
+        let mut st = TextStyle::default();
+        st.outline_x = 2.0;
+        st.outline_y = 2.0;
+        st.shadow_x = 0.0;
+        st.shadow_y = 0.0;
+        let hole_cmds = vec![
+            // Outer 100x100 CW
+            DrawingCommand::MoveTo(0.0, 0.0),
+            DrawingCommand::LineTo(100.0, 0.0),
+            DrawingCommand::LineTo(100.0, 100.0),
+            DrawingCommand::LineTo(0.0, 100.0),
+            // Inner 40x40 CCW cutout hole
+            DrawingCommand::MoveTo(30.0, 30.0),
+            DrawingCommand::LineTo(30.0, 70.0),
+            DrawingCommand::LineTo(70.0, 70.0),
+            DrawingCommand::LineTo(70.0, 30.0),
+        ];
+        let doc_hole = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![st.clone()],
+            events: vec![make_drawing_event(0, 1000, hole_cmds)],
+            embedded_fonts: Vec::new(),
+        };
+        let r_hole = &engine.render_event_at_time(&doc_hole, 100, &opts).unwrap()[0];
+        let PixelBuffer::Rgba(buf) = &r_hole.pixels else {
+            panic!("expected RGBA");
+        };
+        // Center pixel inside the hole must remain fully transparent!
+        let cx = r_hole.width as usize / 2;
+        let cy = r_hole.height as usize / 2;
+        assert_eq!(buf[(cy * r_hole.width as usize + cx) * 4 + 3], 0);
+
+        // 2. Rotated + sheared multi-glyph text (\frz15\frx20\fax0.2) renders per-glyph without clipping or collapsing.
+        if let Some(ttf) = find_system_ttf() {
+            engine.add_font_data(ttf);
+            let mut ev_rot = TimedTextEvent {
+                layer: 0,
+                start_ms: 0,
+                end_ms: 1000,
+                style_name: "Default".to_string(),
+                margin_l: 0.0,
+                margin_r: 0.0,
+                margin_v: 0.0,
+                effect: EventEffect::None,
+                alignment_override: Some(5),
+                pos: Some((320.0, 180.0)),
+                move_effect: None,
+                origin: None,
+                fade: None,
+                clip: None,
+                wrap_style_override: None,
+                spans: vec![StyledSpan {
+                    content: SpanContent::Text("Rotated 3D Text!".to_string()),
+                    overrides: vec![
+                        OverrideOp::RotateZ(15.0),
+                        OverrideOp::RotateX(20.0),
+                        OverrideOp::ShearX(0.2),
+                        OverrideOp::Border(3.0),
+                    ],
+                    transforms: Vec::new(),
+                    karaoke: None,
+                    reveal_offset_ms: None,
+                }],
+                forced: false,
+                vtt_box: None,
+            };
+            let doc_rot = ParsedTextDocument {
+                format: TextFormat::Ass,
+                script_info: ScriptInfo {
+                    play_res_x: Some(640.0),
+                    play_res_y: Some(360.0),
+                    ..Default::default()
+                },
+                styles: vec![st.clone()],
+                events: vec![ev_rot.clone()],
+                embedded_fonts: Vec::new(),
+            };
+            let r_rot = &engine.render_event_at_time(&doc_rot, 100, &opts).unwrap()[0];
+            assert!(r_rot.width > 120 && r_rot.height > 60, "rotated bbox {}x{}", r_rot.width, r_rot.height);
+            assert!(count_opaque_pixels(r_rot) > 1500);
+
+            // Compare against unrotated: rotated text must be significantly taller due to \frz15 tilt.
+            ev_rot.spans[0].overrides = vec![OverrideOp::Border(3.0)];
+            let doc_flat = ParsedTextDocument {
+                format: TextFormat::Ass,
+                script_info: ScriptInfo {
+                    play_res_x: Some(640.0),
+                    play_res_y: Some(360.0),
+                    ..Default::default()
+                },
+                styles: vec![st],
+                events: vec![ev_rot],
+                embedded_fonts: Vec::new(),
+            };
+            let r_flat = &engine.render_event_at_time(&doc_flat, 100, &opts).unwrap()[0];
+            assert!(
+                r_rot.height > r_flat.height + 20,
+                "rotated height {} should exceed flat height {}",
+                r_rot.height,
+                r_flat.height
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_add_font_data_invalidates_family_index_and_switches_font_cleanly() {
+        let Some(sans_bytes) = find_system_ttf() else {
+            return;
+        };
+        let second_candidates = [
+            (
+                "Liberation Mono",
+                "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+            ),
+            (
+                "Liberation Serif",
+                "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+            ),
+            ("DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+            (
+                "DejaVu Sans Mono",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            ),
+        ];
+        let Some((second_family, second_bytes)) = second_candidates
+            .iter()
+            .find_map(|&(fam, path)| std::fs::read(path).ok().map(|b| (fam, b)))
+        else {
+            return;
+        };
+
+        let mut engine = TextSubtitleEngine::new();
+        assert!(engine.add_font_data(sans_bytes) >= 1);
+
+        let mut style = TextStyle::default();
+        style.font_name = second_family.to_string();
+        style.font_size = 48.0;
+        let opts = TextRenderOptions {
+            screen_width: 800,
+            screen_height: 360,
+            default_style: style,
+            ..Default::default()
+        };
+        let cue = vec![PlainTextCue {
+            start_ms: 0,
+            end_ms: 1000,
+            text: "iii WWW mmm 0123".to_string(),
+            style: None,
+            forced: false,
+        }];
+
+        // Step 1: Render before second font is loaded -> falls back to Sans and populates caches.
+        let before = engine.render_plain_cues(&cue, &opts).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(engine.glyph_cache.len() > 0);
+        let r_before = &before[0].regions[0];
+
+        // Step 2: Dynamically add the requested second font after rendering!
+        assert!(engine.add_font_data(second_bytes) >= 1);
+        assert!(engine.family_index_dirty);
+
+        // Step 3: Render the exact same cue -> FamilyIndex must rebuild and immediately use new font!
+        let after = engine.render_plain_cues(&cue, &opts).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(!engine.family_index_dirty);
+        let r_after = &after[0].regions[0];
+
+        assert_ne!(
+            r_before.pixels, r_after.pixels,
+            "dynamically added font `{second_family}` must replace fallback glyphs immediately"
+        );
+    }
+
+    #[test]
+    fn overlapping_glyphs_negative_fsp_heavy_border_and_semi_transparent_alpha() {
+        let Some(ttf) = find_system_ttf() else {
+            return;
+        };
+        let mut engine = TextSubtitleEngine::new();
+        engine.add_font_data(ttf);
+        let opts = TextRenderOptions {
+            screen_width: 800,
+            screen_height: 360,
+            ..Default::default()
+        };
+
+        // 1. Strongly overlapping glyphs (\fsp-8, italic, heavy \bord8) with semi-transparent fill
+        //    (\1a=128) and semi-transparent outline (\3a=128), zero shadow:
+        //    Per-glyph max() compositing into a unified span mask must NEVER double-darken overlaps!
+        let mut st = TextStyle::default();
+        st.font_size = 64.0;
+        st.primary_color = AssColor::rgba(255, 0, 0, 128);
+        st.outline_color = AssColor::rgba(0, 255, 0, 128);
+        st.outline_x = 8.0;
+        st.outline_y = 8.0;
+        st.shadow_x = 0.0;
+        st.shadow_y = 0.0;
+        st.spacing = -8.0;
+        st.italic = true;
+
+        let ev = TimedTextEvent {
+            layer: 0,
+            start_ms: 0,
+            end_ms: 1000,
+            style_name: "Default".to_string(),
+            margin_l: 0.0,
+            margin_r: 0.0,
+            margin_v: 0.0,
+            effect: EventEffect::None,
+            alignment_override: Some(5),
+            pos: None,
+            move_effect: None,
+            origin: None,
+            fade: None,
+            clip: None,
+            wrap_style_override: None,
+            spans: vec![StyledSpan::text("AVAWfiMM")],
+            forced: false,
+            vtt_box: None,
+        };
+        let doc = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(800.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![st.clone()],
+            events: vec![ev],
+            embedded_fonts: Vec::new(),
+        };
+
+        let regs = engine.render_event_at_time(&doc, 100, &opts).unwrap();
+        assert_eq!(regs.len(), 1);
+        let r = &regs[0];
+        let PixelBuffer::Rgba(buf) = &r.pixels else {
+            panic!("expected RGBA");
+        };
+        // Both fill (red) and outline (green) must be present.
+        assert!(count_color_pixels(r, |p| p[3] >= 100 && p[0] > 200 && p[1] < 30) > 200);
+        assert!(count_color_pixels(r, |p| p[3] >= 100 && p[1] > 200 && p[0] < 30) > 200);
+        // CRITICAL: Since outline is subtracted under semi-transparent fill and overlapping strokes
+        // are merged via max() BEFORE alpha blitting, NO pixel may exceed ~128 alpha (double-darkening would hit ~192!).
+        let max_alpha = buf.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+        assert!(
+            max_alpha <= 132,
+            "overlapping semi-transparent glyphs/borders must never double-darken (max_alpha={max_alpha})"
+        );
+
+        // 2. Also verify negative \fsp + \bord6 + \shad3 + \blur1.5 + \be2 + underline/strikeout renders cleanly.
+        let mut ev2 = doc.events[0].clone();
+        ev2.spans[0].overrides = vec![
+            OverrideOp::Spacing(-6.0),
+            OverrideOp::Border(6.0),
+            OverrideOp::Shadow(3.0),
+            OverrideOp::Blur(1.5),
+            OverrideOp::BlurEdges(2),
+            OverrideOp::Underline(true),
+            OverrideOp::StrikeOut(true),
+        ];
+        let doc2 = ParsedTextDocument {
+            events: vec![ev2],
+            ..doc
+        };
+        let regs2 = engine.render_event_at_time(&doc2, 100, &opts).unwrap();
+        assert_eq!(regs2.len(), 1);
+        assert!(count_opaque_pixels(&regs2[0]) > 1500);
+    }
+
+    #[test]
+    fn sweep_line_edge_cases_zero_duration_reversed_same_start_layers_and_animations() {
+        let mut engine = TextSubtitleEngine::new();
+        let mut st = TextStyle::default();
+        st.outline_x = 0.0;
+        st.outline_y = 0.0;
+        st.shadow_x = 0.0;
+        st.shadow_y = 0.0;
+
+        // Identical start_ms=1000 with different layers AND out-of-order placement in doc.events.
+        let mut same_start_hi = make_drawing_event(1000, 2000, square_commands(40.0));
+        same_start_hi.pos = Some((100.0, 100.0));
+        same_start_hi.layer = 5;
+        same_start_hi.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 0, 255])];
+
+        let mut same_start_lo = make_drawing_event(1000, 2500, square_commands(40.0));
+        same_start_lo.pos = Some((100.0, 100.0));
+        same_start_lo.layer = 1;
+        same_start_lo.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 0, 0])];
+
+        // Same start_ms=1000, same layer=1 -> document order tie-breaker preserved!
+        let mut same_start_lo_second = make_drawing_event(1000, 1500, square_commands(40.0));
+        same_start_lo_second.pos = Some((200.0, 100.0));
+        same_start_lo_second.layer = 1;
+        same_start_lo_second.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 255, 0])];
+
+        // Zero-duration & reversed-timestamp events (must be cleanly skipped).
+        let zero_dur = make_drawing_event(1200, 1200, square_commands(30.0));
+        let reversed_dur = make_drawing_event(1800, 1200, square_commands(30.0));
+
+        // Animated \move + \t + \kf + \fad overlapping event.
+        let mut anim = make_drawing_event(2500, 3500, square_commands(50.0));
+        anim.pos = None;
+        anim.move_effect = Some(MoveEffect {
+            x1: 50.0,
+            y1: 50.0,
+            x2: 200.0,
+            y2: 120.0,
+            t1: Some(0),
+            t2: Some(1000),
+        });
+        anim.fade = Some(FadeEffect::Simple {
+            fade_in_ms: 200,
+            fade_out_ms: 200,
+        });
+        anim.spans[0].karaoke = Some(KaraokeTiming {
+            kind: KaraokeKind::Fill,
+            start_offset_ms: 0,
+            duration_ms: 1000,
+        });
+        anim.spans[0].transforms.push(AnimatedTransform {
+            t1_ms: Some(0),
+            t2_ms: Some(1000),
+            accel: 1.0,
+            ops: vec![OverrideOp::PrimaryColor([255, 255, 0])],
+        });
+
+        // Standalone \fad event for optimize_simple_fade fast-path.
+        let mut fad_only = make_drawing_event(4000, 5000, square_commands(40.0));
+        fad_only.fade = Some(FadeEffect::Simple {
+            fade_in_ms: 250,
+            fade_out_ms: 250,
+        });
+
+        let doc = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![st],
+            events: vec![
+                fad_only,
+                same_start_hi,
+                reversed_dur,
+                same_start_lo,
+                zero_dur,
+                anim,
+                same_start_lo_second,
+            ],
+            embedded_fonts: Vec::new(),
+        };
+
+        let opts = TextRenderOptions {
+            screen_width: 640,
+            screen_height: 360,
+            animation_fps: Some(10.0),
+            optimize_simple_fade: true,
+            ..Default::default()
+        };
+
+        let cues = engine.render_document(&doc, &opts).unwrap();
+        assert!(!cues.is_empty());
+
+        // Check exact layer & doc-order parity against render_event_at_time for every non-fade-hint cue.
+        let mut prev_end = 0u32;
+        let mut saw_fad_hint = false;
+        for cue in &cues {
+            assert!(cue.start_ms >= prev_end);
+            assert!(cue.end_ms > cue.start_ms);
+            prev_end = cue.end_ms;
+            if cue.fade.is_some() {
+                saw_fad_hint = true;
+                assert_eq!((cue.start_ms, cue.end_ms), (4000, 5000));
+                continue;
+            }
+            let mid = cue.start_ms + (cue.end_ms - cue.start_ms) / 2;
+            let expected = engine.render_event_at_time(&doc, mid, &opts).unwrap();
+            assert_eq!(
+                cue.regions, expected,
+                "sweep-line mismatch on [{}, {}) at mid={}",
+                cue.start_ms, cue.end_ms, mid
+            );
+        }
+        assert!(saw_fad_hint, "standalone \\fad event should preserve FadeSpec hint");
+
+        // Specifically verify z-ordering at t=1200ms: layer 1 red, then layer 1 green (doc order), then layer 5 blue!
+        let regs_1200 = engine.render_event_at_time(&doc, 1200, &opts).unwrap();
+        assert_eq!(regs_1200.len(), 3);
+        assert!(count_color_pixels(&regs_1200[0], |p| p[3] > 200 && p[0] > 200 && p[1] < 50) > 1000);
+        assert!(count_color_pixels(&regs_1200[1], |p| p[3] > 200 && p[1] > 200 && p[0] < 50) > 1000);
+        assert!(count_color_pixels(&regs_1200[2], |p| p[3] > 200 && p[2] > 200 && p[0] < 50) > 1000);
+    }
+
+    #[test]
+    fn blur_edge_cases_continuity_tiny_huge_1x1_and_scratch_bounds() {
+        let mut scratch = BlurScratch::default();
+
+        // 1. 1x1 mask across zero, tiny, threshold, large, huge, NaN, and Infinity sigmas + \be.
+        let one_by_one = || AlphaMask {
+            left: 10,
+            top: 20,
+            width: 1,
+            height: 1,
+            data: vec![255],
+        };
+        for &(sigma, be) in &[
+            (0.0f32, 0u8),
+            (0.1, 0),
+            (0.5, 0),
+            (1.19, 0),
+            (1.2, 0),
+            (1.21, 0),
+            (25.5, 0),  // \blur30
+            (250.0, 0), // beyond 128 clamp
+            (f32::NAN, 0),
+            (f32::INFINITY, 0),
+            (0.0, 1),
+            (0.0, 6),
+            (0.0, 7),
+            (0.0, 20),
+        ] {
+            let out = apply_blur_and_be(one_by_one(), sigma, be, &mut scratch);
+            assert!(out.width >= 1 && out.height >= 1);
+            assert_eq!(out.data.len(), out.width * out.height);
+            assert!(out.data.iter().any(|&v| v > 0) || sigma > 20.0);
+        }
+
+        // 2. Smooth continuity across the sigma = 1.2 dispatch boundary (exact SIMD -> 3-pass trapezoid).
+        let make_block = || {
+            let size = 40usize;
+            let mut data = vec![0u8; size * size];
+            for y in 12..28 {
+                for x in 12..28 {
+                    data[y * size + x] = 255;
+                }
+            }
+            AlphaMask {
+                left: 0,
+                top: 0,
+                width: size,
+                height: size,
+                data,
+            }
+        };
+        let b_119 = apply_blur_and_be(make_block(), 1.19, 0, &mut scratch);
+        let b_120 = apply_blur_and_be(make_block(), 1.20, 0, &mut scratch);
+        let b_121 = apply_blur_and_be(make_block(), 1.21, 0, &mut scratch);
+        assert_eq!((b_119.width, b_119.height), (b_120.width, b_120.height));
+        assert_eq!((b_120.width, b_120.height), (b_121.width, b_121.height));
+
+        let mut max_diff_119_120 = 0u8;
+        let mut sum_diff_119_120 = 0u64;
+        for (&a, &b) in b_119.data.iter().zip(b_120.data.iter()) {
+            let d = a.abs_diff(b);
+            max_diff_119_120 = max_diff_119_120.max(d);
+            sum_diff_119_120 += d as u64;
+        }
+        let mean_diff = sum_diff_119_120 as f64 / b_119.data.len() as f64;
+        assert!(
+            max_diff_119_120 <= 4 && mean_diff < 0.25,
+            "sigma 1.19 -> 1.20 transition must be smooth: max_diff={max_diff_119_120}, mean_diff={mean_diff:.4}"
+        );
+
+        let mut max_diff_120_121 = 0u8;
+        for (&a, &b) in b_120.data.iter().zip(b_121.data.iter()) {
+            max_diff_120_121 = max_diff_120_121.max(a.abs_diff(b));
+        }
+        assert!(
+            max_diff_120_121 <= 3,
+            "sigma 1.20 -> 1.21 must be continuous: max_diff={max_diff_120_121}"
+        );
+
+        // 3. Smooth continuity across \be 6 -> 7 fold boundary (exact binomial -> variance-folded Gaussian)
+        //    AND direct accuracy check of folded \be7 against exact 7-pass binomial filter!
+        let be6 = apply_blur_and_be(make_block(), 0.0, 6, &mut scratch);
+        let be7 = apply_blur_and_be(make_block(), 0.0, 7, &mut scratch);
+        assert_eq!((be6.width, be6.height), (be7.width, be7.height));
+        let max_be_diff = be6
+            .data
+            .iter()
+            .zip(be7.data.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_be_diff <= 10,
+            "\\be6 -> \\be7 transition must be smooth: max_diff={max_be_diff}"
+        );
+        // Compare folded \be7 directly against exact 7-pass binomial on the same padded canvas.
+        let mut ref_a = vec![0.0f32; be7.width * be7.height];
+        let mut ref_b = vec![0.0f32; be7.width * be7.height];
+        let pad = (be7.width - 40) / 2;
+        let src_block = make_block();
+        for y in 0..40 {
+            for x in 0..40 {
+                ref_a[(y + pad) * be7.width + (x + pad)] = src_block.data[y * 40 + x] as f32;
+            }
+        }
+        apply_binomial_be_passes(&mut ref_a, &mut ref_b, be7.width, be7.height, 7);
+        let max_fold_err = ref_a
+            .iter()
+            .zip(be7.data.iter())
+            .map(|(&exact_f, &got)| ((exact_f.clamp(0.0, 255.0) + 0.5) as u8).abs_diff(got))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_fold_err <= 3,
+            "folded \\be7 must match exact 7-pass binomial closely: max_fold_err={max_fold_err}"
+        );
+
+        // 4. BlurScratch trims oversized capacities cleanly.
+        scratch.buf_a = Vec::with_capacity(5 * 1024 * 1024);
+        scratch.buf_b = Vec::with_capacity(5 * 1024 * 1024);
+        scratch.col_sum = Vec::with_capacity(100_000);
+        scratch.trim_if_excessive();
+        assert_eq!(scratch.buf_a.capacity(), 0);
+        assert_eq!(scratch.buf_b.capacity(), 0);
+        assert_eq!(scratch.col_sum.capacity(), 0);
     }
 }

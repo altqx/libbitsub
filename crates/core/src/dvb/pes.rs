@@ -1,5 +1,7 @@
 //! PES / ES framing and `"DV"` PTS-framed dump parsing.
 
+use memchr::memchr;
+
 use super::segment::{STUFFING, SYNC_BYTE, Segment};
 
 /// libbitsub DVB dump magic: `"DV"`.
@@ -11,6 +13,14 @@ pub struct TimedPayload {
     pub pts_ms: u32,
     /// PES data field or raw segment bytes.
     pub payload: Vec<u8>,
+}
+
+/// Zero-copy slice reference to a timed payload within a stream buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimedPayloadSpan {
+    pub pts_ms: u32,
+    pub start: usize,
+    pub end: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,18 +99,20 @@ fn looks_like_mpeg_pes_dvb(data: &[u8]) -> bool {
         return false;
     }
     let limit = data.len().saturating_sub(9).min(65_536);
+    let search_end = (limit + 4).min(data.len());
     let mut index = 0usize;
 
     while index <= limit {
-        if data[index] == 0x00
-            && data.get(index + 1) == Some(&0x00)
-            && data.get(index + 2) == Some(&0x01)
-            && data.get(index + 3) == Some(&0xBD)
-        {
-            if let Some(payload) = extract_pes_payload(&data[index..]) {
-                if looks_like_dvb_payload(payload) {
-                    return true;
-                }
+        let Some(rel) = find_pes_start(&data[index..search_end]) else {
+            break;
+        };
+        index += rel;
+        if index > limit {
+            break;
+        }
+        if let Some(payload) = extract_pes_payload(&data[index..]) {
+            if looks_like_dvb_payload(payload) {
+                return true;
             }
         }
         index += 1;
@@ -112,25 +124,63 @@ fn looks_like_mpeg_pes_dvb(data: &[u8]) -> bool {
 /// Parse as many complete timed units as possible from `data`.
 /// Returns `(units, bytes_consumed)`.
 pub fn parse_timed_stream(data: &[u8]) -> (Vec<TimedPayload>, usize) {
+    let (spans, consumed) = scan_timed_stream_spans(data, false);
+    let units = spans
+        .into_iter()
+        .map(|span| TimedPayload {
+            pts_ms: span.pts_ms,
+            payload: data[span.start..span.end].to_vec(),
+        })
+        .collect();
+    (units, consumed)
+}
+
+/// Zero-copy scan for complete timed units in `data`.
+///
+/// When `discard_trailing_noise` is true (used by streaming `DvbParser::feed()`),
+/// non-PES/non-DV junk bytes are consumed up to `data.len().saturating_sub(3)`,
+/// preserving only the trailing 3 bytes that could split a 4-byte `00 00 01 BD`
+/// PES start code across incoming chunk boundaries.
+pub(crate) fn scan_timed_stream_spans(
+    data: &[u8],
+    discard_trailing_noise: bool,
+) -> (Vec<TimedPayloadSpan>, usize) {
     if data.is_empty() {
         return (Vec::new(), 0);
     }
 
     if data.len() >= 2 && data[0] == DV_MAGIC[0] && data[1] == DV_MAGIC[1] {
-        return parse_dv_framed(data);
+        // When streaming with noise draining enabled, reject impossible DV frame
+        // lengths (> 32 MiB) so random noise containing "DV" cannot pin `pending`
+        // until the pending limit is exceeded.
+        let bogus_dv_in_noise = discard_trailing_noise
+            && data.len() >= 10
+            && u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize > 32 * 1024 * 1024;
+        if !bogus_dv_in_noise {
+            return scan_dv_framed_spans(data);
+        }
+    }
+
+    // Preserve a lone leading 'D' in case the next chunk completes a "DV" header.
+    if data.len() == 1 && data[0] == DV_MAGIC[0] {
+        return (Vec::new(), 0);
     }
 
     if let Some(pes_start) = find_pes_start(data) {
-        let (units, consumed) = parse_mpeg_pes_stream(&data[pes_start..]);
-        return (units, pes_start + consumed);
+        let (spans, consumed) = scan_mpeg_pes_spans(data, pes_start, discard_trailing_noise);
+        return (spans, consumed);
+    }
+
+    if discard_trailing_noise {
+        return (Vec::new(), data.len().saturating_sub(3));
     }
 
     // Raw ES without timestamps cannot form cues.
     (Vec::new(), 0)
 }
 
-fn parse_dv_framed(data: &[u8]) -> (Vec<TimedPayload>, usize) {
-    let mut units = Vec::new();
+fn scan_dv_framed_spans(data: &[u8]) -> (Vec<TimedPayloadSpan>, usize) {
+    let mut spans = Vec::new();
     let mut offset = 0usize;
 
     while offset + 10 <= data.len() {
@@ -161,20 +211,24 @@ fn parse_dv_framed(data: &[u8]) -> (Vec<TimedPayload>, usize) {
             break;
         }
 
-        let payload = data[offset + 10..frame_end].to_vec();
-        units.push(TimedPayload {
+        spans.push(TimedPayloadSpan {
             pts_ms: pts_90k_to_ms(u64::from(pts_90k)),
-            payload,
+            start: offset + 10,
+            end: frame_end,
         });
         offset = frame_end;
     }
 
-    (units, offset)
+    (spans, offset)
 }
 
-fn parse_mpeg_pes_stream(data: &[u8]) -> (Vec<TimedPayload>, usize) {
-    let mut units = Vec::new();
-    let mut offset = 0usize;
+fn scan_mpeg_pes_spans(
+    data: &[u8],
+    pes_start: usize,
+    discard_trailing_noise: bool,
+) -> (Vec<TimedPayloadSpan>, usize) {
+    let mut spans = Vec::new();
+    let mut offset = pes_start;
 
     while offset + 9 <= data.len() {
         if !(data[offset] == 0x00
@@ -182,10 +236,13 @@ fn parse_mpeg_pes_stream(data: &[u8]) -> (Vec<TimedPayload>, usize) {
             && data[offset + 2] == 0x01
             && data[offset + 3] == 0xBD)
         {
-            // Resync
+            // Resync via SIMD-accelerated memchr search.
             if let Some(rel) = find_pes_start(&data[offset..]) {
                 offset += rel;
                 continue;
+            }
+            if discard_trailing_noise {
+                offset = data.len().saturating_sub(3);
             }
             break;
         }
@@ -197,11 +254,12 @@ fn parse_mpeg_pes_stream(data: &[u8]) -> (Vec<TimedPayload>, usize) {
         }
 
         let packet = &data[offset..offset + total];
-        if let Some((pts_90k, payload)) = parse_pes_packet(packet) {
-            if looks_like_dvb_payload(payload) {
-                units.push(TimedPayload {
+        if let Some((pts_90k, payload_start, payload_end)) = parse_pes_packet_range(packet) {
+            if looks_like_dvb_payload(&packet[payload_start..payload_end]) {
+                spans.push(TimedPayloadSpan {
                     pts_ms: pts_90k_to_ms(pts_90k),
-                    payload: payload.to_vec(),
+                    start: offset + payload_start,
+                    end: offset + payload_end,
                 });
             }
         }
@@ -209,20 +267,47 @@ fn parse_mpeg_pes_stream(data: &[u8]) -> (Vec<TimedPayload>, usize) {
         offset += total;
     }
 
-    (units, offset)
+    // Drain any 4..=8 trailing non-PES bytes after the last parsed packet so
+    // streaming feed() never accumulates trailing noise.
+    if discard_trailing_noise
+        && offset + 4 <= data.len()
+        && !(data[offset] == 0x00
+            && data[offset + 1] == 0x00
+            && data[offset + 2] == 0x01
+            && data[offset + 3] == 0xBD)
+    {
+        if let Some(rel) = find_pes_start(&data[offset..]) {
+            offset += rel;
+        } else {
+            offset = data.len().saturating_sub(3);
+        }
+    }
+
+    (spans, offset)
 }
 
+#[inline]
 fn find_pes_start(data: &[u8]) -> Option<usize> {
-    data.windows(4)
-        .position(|window| window == [0x00, 0x00, 0x01, 0xBD])
+    if data.len() < 4 {
+        return None;
+    }
+    let mut offset = 3usize;
+    while let Some(rel) = memchr(0xBD, &data[offset..]) {
+        let bd_pos = offset + rel;
+        if data[bd_pos - 3] == 0x00 && data[bd_pos - 2] == 0x00 && data[bd_pos - 1] == 0x01 {
+            return Some(bd_pos - 3);
+        }
+        offset = bd_pos + 1;
+    }
+    None
 }
 
 fn extract_pes_payload(packet: &[u8]) -> Option<&[u8]> {
     parse_pes_packet(packet).map(|(_, payload)| payload)
 }
 
-/// Parse one PES packet starting with `00 00 01 BD`.
-fn parse_pes_packet(packet: &[u8]) -> Option<(u64, &[u8])> {
+/// Parse one PES packet starting with `00 00 01 BD`, returning `(pts_90k, payload_start, payload_end)`.
+fn parse_pes_packet_range(packet: &[u8]) -> Option<(u64, usize, usize)> {
     if packet.len() < 9 {
         return None;
     }
@@ -251,8 +336,13 @@ fn parse_pes_packet(packet: &[u8]) -> Option<(u64, &[u8])> {
         return None;
     };
 
-    let payload = &packet[header_end..packet_end];
-    Some((pts_90k, payload))
+    Some((pts_90k, header_end, packet_end))
+}
+
+/// Parse one PES packet starting with `00 00 01 BD`.
+fn parse_pes_packet(packet: &[u8]) -> Option<(u64, &[u8])> {
+    let (pts_90k, start, end) = parse_pes_packet_range(packet)?;
+    Some((pts_90k, &packet[start..end]))
 }
 
 fn read_pes_pts(data: &[u8]) -> Option<u64> {
@@ -459,5 +549,22 @@ mod tests {
 
         assert!(!looks_like_dvb(&packet));
         assert!(parse_pes_packet(&packet).is_none());
+    }
+
+    #[test]
+    fn scan_timed_stream_spans_discards_trailing_noise_and_preserves_split_marker() {
+        let mut noise = vec![0x47u8; 1024];
+        noise[1021] = 0x00;
+        noise[1022] = 0x00;
+        noise[1023] = 0x01;
+        let (spans, consumed) = scan_timed_stream_spans(&noise, true);
+        assert!(spans.is_empty());
+        assert_eq!(consumed, 1021);
+        assert_eq!(&noise[consumed..], &[0x00, 0x00, 0x01]);
+
+        // Lone 'D' must be preserved in case 'V' arrives in the next chunk.
+        let (spans_d, consumed_d) = scan_timed_stream_spans(b"D", true);
+        assert!(spans_d.is_empty());
+        assert_eq!(consumed_d, 0);
     }
 }

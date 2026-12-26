@@ -19,6 +19,7 @@ const WASM_OPT = 'node_modules/.bin/wasm-opt'
 
 await $`wasm-pack build --release --no-opt --target web --out-dir ${OUT_DIR}`.env({
   ...process.env,
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 'z',
   CARGO_TARGET_DIR: 'target/compat',
   RUSTFLAGS: '-C target-cpu=mvp -C link-arg=--features= -C link-arg=--no-check-features'
 })

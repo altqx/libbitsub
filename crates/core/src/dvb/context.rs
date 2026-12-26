@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::clut::Clut;
-use super::pes::iter_segments;
+use super::pes::normalize_es_payload;
 use super::rle::{ObjectField, decode_object_field};
 use super::segment::{
     CLUT_DEFINITION, DISPLAY_DEFINITION, DisplayDefinition, END_OF_DISPLAY_SET, OBJECT_DATA,
     PAGE_COMPOSITION, PAGE_STATE_ACQUISITION, PAGE_STATE_MODE_CHANGE, PageComposition,
-    REGION_COMPOSITION, RegionComposition,
+    REGION_COMPOSITION, RegionComposition, STUFFING, Segment,
 };
 use super::{DEFAULT_SCREEN_HEIGHT, DEFAULT_SCREEN_WIDTH, MAX_DVB_BITMAP_PIXELS};
 
@@ -17,6 +17,14 @@ use super::{DEFAULT_SCREEN_HEIGHT, DEFAULT_SCREEN_WIDTH, MAX_DVB_BITMAP_PIXELS};
 const MAX_REGION_OBJECTS: usize = 256;
 /// Placements decoded per object across all regions.
 const MAX_OBJECT_PLACEMENTS: usize = 256;
+/// Maximum number of region pixel buffers retained in the scratch pool.
+const MAX_SCRATCH_BUFFERS: usize = 4;
+/// Maximum capacity (in bytes) of an individual recycled region buffer.
+const MAX_SCRATCH_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum total pixels composed in a single output frame.
+pub(crate) const MAX_FRAME_PIXELS: usize = 16_777_216;
+/// Maximum number of region compositions emitted in a single output frame.
+pub(crate) const MAX_FRAME_COMPOSITIONS: usize = 256;
 
 #[derive(Debug, Clone)]
 struct Region {
@@ -26,7 +34,8 @@ struct Region {
     depth: u8,
     clut_id: u8,
     bgcolor: u8,
-    /// Shared with cue snapshots; copied on write.
+    /// Shared with cue snapshots; copied on write when snapshot-shared,
+    /// or mutated in place with zero copy during lazy context replay.
     pixels: Arc<Vec<u8>>,
     objects: Vec<(u16, u16, u16)>, // object_id, x, y
 }
@@ -64,6 +73,36 @@ struct RegionSnapshot {
     palette: Vec<u32>,
 }
 
+/// Expand indexed pixel bytes into packed RGBA bytes using a 256-entry stack LUT
+/// (eliminating per-pixel bounds checks).
+#[inline]
+fn expand_indexed_to_rgba(pixels: &[u8], palette: &[u32]) -> Vec<u8> {
+    let mut lut = [0u32; 256];
+    let copy_len = palette.len().min(256);
+    lut[..copy_len].copy_from_slice(&palette[..copy_len]);
+
+    let mut rgba = vec![0u8; pixels.len() * 4];
+    let mut dst_chunks = rgba.chunks_exact_mut(16);
+    let mut src_chunks = pixels.chunks_exact(4);
+
+    for (dst, src) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+        dst[0..4].copy_from_slice(&lut[src[0] as usize].to_le_bytes());
+        dst[4..8].copy_from_slice(&lut[src[1] as usize].to_le_bytes());
+        dst[8..12].copy_from_slice(&lut[src[2] as usize].to_le_bytes());
+        dst[12..16].copy_from_slice(&lut[src[3] as usize].to_le_bytes());
+    }
+
+    for (dst, &code) in dst_chunks
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(src_chunks.remainder())
+    {
+        dst.copy_from_slice(&lut[code as usize].to_le_bytes());
+    }
+
+    rgba
+}
+
 /// Indexed snapshot of the page at a cue. Region planes are shared with the
 /// context and other cues until modified; RGBA is produced on demand.
 #[derive(Debug, Clone)]
@@ -83,11 +122,7 @@ impl CueSnapshot {
             .regions
             .iter()
             .map(|region| {
-                let mut rgba = vec![0u8; region.pixels.len() * 4];
-                for (dest, &code) in rgba.chunks_exact_mut(4).zip(region.pixels.iter()) {
-                    let color = region.palette.get(code as usize).copied().unwrap_or(0);
-                    dest.copy_from_slice(&color.to_le_bytes());
-                }
+                let rgba = expand_indexed_to_rgba(&region.pixels, &region.palette);
                 DvbComposition {
                     x: region.x,
                     y: region.y,
@@ -103,46 +138,6 @@ impl CueSnapshot {
             height: self.height,
             compositions,
         }
-    }
-
-    /// Return pre-indexed regions and their RGBA palettes without expanding to 32-bit RGBA.
-    #[cfg(feature = "encode")]
-    pub(crate) fn compose_indexed(&self) -> Vec<crate::encode::EncodeRegion> {
-        self.regions
-            .iter()
-            .filter_map(|region| {
-                let pixel_count = (region.width as usize).checked_mul(region.height as usize)?;
-                if pixel_count == 0 || region.pixels.len() < pixel_count || region.palette.is_empty()
-                {
-                    return None;
-                }
-                let pal_len = region.palette.len();
-                let palette: Vec<[u8; 4]> =
-                    region.palette.iter().map(|&c| c.to_le_bytes()).collect();
-                let src = &region.pixels[..pixel_count];
-                // Ensure every index is in-bounds for `palette` (matching `compose()` fallback).
-                let indices = if pal_len >= 256 {
-                    src.to_vec()
-                } else {
-                    let max_valid = (pal_len - 1) as u8;
-                    if src.iter().all(|&i| i <= max_valid) {
-                        src.to_vec()
-                    } else {
-                        src.iter()
-                            .map(|&i| if i <= max_valid { i } else { 0 })
-                            .collect()
-                    }
-                };
-                Some(crate::encode::EncodeRegion::from_indexed(
-                    region.x,
-                    region.y,
-                    region.width,
-                    region.height,
-                    indices,
-                    palette,
-                ))
-            })
-            .collect()
     }
 }
 
@@ -167,6 +162,7 @@ pub struct DvbContext {
     object_placements: HashMap<u16, Vec<ObjectPlacement>>,
     page: Option<PageComposition>,
     display_definition: Option<DisplayDefinition>,
+    scratch_buffers: Vec<Vec<u8>>,
 }
 
 impl DvbContext {
@@ -177,6 +173,7 @@ impl DvbContext {
             object_placements: HashMap::new(),
             page: None,
             display_definition: None,
+            scratch_buffers: Vec::new(),
         }
     }
 
@@ -186,6 +183,58 @@ impl DvbContext {
         self.object_placements.clear();
         self.page = None;
         self.display_definition = None;
+        self.scratch_buffers.clear();
+    }
+
+    /// Reset composition state while keeping recycled pixel buffers for the
+    /// next epoch replay (avoids repeated heap allocations across seeks).
+    pub(crate) fn reset_keeping_scratch(&mut self) {
+        self.recycle_regions();
+        self.cluts.clear();
+        self.object_placements.clear();
+        self.page = None;
+        self.display_definition = None;
+    }
+
+    pub(crate) fn set_display_definition(&mut self, dds: Option<DisplayDefinition>) {
+        self.display_definition = dds;
+    }
+
+    fn recycle_regions(&mut self) {
+        for (_, region) in self.regions.drain() {
+            Self::push_scratch_buffer(&mut self.scratch_buffers, region.pixels);
+        }
+    }
+
+    fn push_scratch_buffer(scratch: &mut Vec<Vec<u8>>, pixels: Arc<Vec<u8>>) {
+        if scratch.len() >= MAX_SCRATCH_BUFFERS {
+            return;
+        }
+        if let Ok(mut buf) = Arc::try_unwrap(pixels) {
+            if buf.capacity() <= MAX_SCRATCH_BUFFER_BYTES {
+                buf.clear();
+                scratch.push(buf);
+            }
+        }
+    }
+
+    fn recycle_pixel_arc(&mut self, pixels: Arc<Vec<u8>>) {
+        Self::push_scratch_buffer(&mut self.scratch_buffers, pixels);
+    }
+
+    fn alloc_pixel_buffer(&mut self, pixels_needed: usize, bgcolor: u8) -> Arc<Vec<u8>> {
+        if let Some(pos) = self
+            .scratch_buffers
+            .iter()
+            .position(|buf| buf.capacity() >= pixels_needed)
+            .or_else(|| (!self.scratch_buffers.is_empty()).then_some(0))
+        {
+            let mut buf = self.scratch_buffers.swap_remove(pos);
+            buf.clear();
+            buf.resize(pixels_needed, bgcolor);
+            return Arc::new(buf);
+        }
+        Arc::new(vec![bgcolor; pixels_needed])
     }
 
     pub fn screen_size(&self) -> (u16, u16) {
@@ -197,15 +246,32 @@ impl DvbContext {
 
     /// Apply one timed ES/PES payload and snapshot only a complete display set.
     pub fn apply_payload(&mut self, pts_ms: u32, payload: &[u8]) -> Option<DisplayCue> {
-        let segments = iter_segments(payload);
+        let saw_eds = self.apply_payload_segments(payload);
+        saw_eds.then(|| self.compose_cue(pts_ms))
+    }
+
+    /// Apply all segments of a single ES/PES payload up to EDS or end without
+    /// building a `CueSnapshot`. Returns `true` if `END_OF_DISPLAY_SET` was seen.
+    pub(crate) fn apply_payload_segments(&mut self, payload: &[u8]) -> bool {
+        let data = normalize_es_payload(payload);
+        let mut offset = 0usize;
         let mut saw_eds = false;
 
-        for segment in segments {
+        while offset < data.len() {
+            if data[offset] == STUFFING {
+                break;
+            }
+
+            let Some((segment, consumed)) = Segment::parse(&data[offset..]) else {
+                break;
+            };
+            offset += consumed;
+
             match segment.segment_type {
                 PAGE_COMPOSITION => {
                     if let Some(page) = PageComposition::parse(segment.data) {
                         if matches!(page.state, PAGE_STATE_ACQUISITION | PAGE_STATE_MODE_CHANGE) {
-                            self.regions.clear();
+                            self.recycle_regions();
                             self.cluts.clear();
                             self.object_placements.clear();
                         }
@@ -238,12 +304,157 @@ impl DvbContext {
                 }
                 END_OF_DISPLAY_SET => {
                     saw_eds = true;
+                    break;
                 }
                 _ => {}
             }
         }
 
-        saw_eds.then(|| self.compose_cue(pts_ms))
+        saw_eds
+    }
+
+    /// Compose the current page directly into an RGBA `DvbFrame` without
+    /// cloning region planes or palettes.
+    pub(crate) fn compose_frame(&self) -> Option<DvbFrame> {
+        let page = self.page.as_ref()?;
+        if page.regions.is_empty() {
+            return None;
+        }
+
+        let (screen_width, screen_height) = self.screen_size();
+        let (window_x, window_y) = self
+            .display_definition
+            .as_ref()
+            .map(|dds| (dds.window_x, dds.window_y))
+            .unwrap_or((0, 0));
+
+        let mut compositions = Vec::with_capacity(page.regions.len().min(MAX_FRAME_COMPOSITIONS));
+        let mut total_pixels = 0usize;
+
+        for region_ref in &page.regions {
+            if compositions.len() >= MAX_FRAME_COMPOSITIONS {
+                break;
+            }
+            let Some(region) = self.regions.get(&region_ref.region_id) else {
+                continue;
+            };
+
+            let Some(pixel_count) = (region.width as usize).checked_mul(region.height as usize)
+            else {
+                continue;
+            };
+            if pixel_count == 0 || region.pixels.len() < pixel_count {
+                continue;
+            }
+            total_pixels = match total_pixels.checked_add(pixel_count) {
+                Some(total) if total <= MAX_FRAME_PIXELS => total,
+                _ => break,
+            };
+
+            let palette = match self.cluts.get(&region.clut_id) {
+                Some(clut) => clut.entries_for_depth(region.depth),
+                None => Clut::default_entries_for_depth(region.depth),
+            };
+
+            let rgba = expand_indexed_to_rgba(&region.pixels[..pixel_count], palette);
+
+            compositions.push(DvbComposition {
+                x: region_ref.x.saturating_add(window_x),
+                y: region_ref.y.saturating_add(window_y),
+                width: region.width,
+                height: region.height,
+                rgba,
+            });
+        }
+
+        if compositions.is_empty() {
+            None
+        } else {
+            Some(DvbFrame {
+                width: screen_width,
+                height: screen_height,
+                compositions,
+            })
+        }
+    }
+
+    /// Compose the current page directly into pre-indexed `EncodeRegion`s without
+    /// expanding pixels to 32-bit RGBA.
+    #[cfg(feature = "encode")]
+    pub(crate) fn compose_indexed(&self) -> Option<Vec<crate::encode::EncodeRegion>> {
+        let page = self.page.as_ref()?;
+        if page.regions.is_empty() {
+            return None;
+        }
+
+        let (window_x, window_y) = self
+            .display_definition
+            .as_ref()
+            .map(|dds| (dds.window_x, dds.window_y))
+            .unwrap_or((0, 0));
+
+        let mut regions = Vec::with_capacity(page.regions.len().min(MAX_FRAME_COMPOSITIONS));
+        let mut total_pixels = 0usize;
+
+        for region_ref in &page.regions {
+            if regions.len() >= MAX_FRAME_COMPOSITIONS {
+                break;
+            }
+            let Some(region) = self.regions.get(&region_ref.region_id) else {
+                continue;
+            };
+
+            let Some(pixel_count) = (region.width as usize).checked_mul(region.height as usize)
+            else {
+                continue;
+            };
+            if pixel_count == 0 || region.pixels.len() < pixel_count {
+                continue;
+            }
+            total_pixels = match total_pixels.checked_add(pixel_count) {
+                Some(total) if total <= MAX_FRAME_PIXELS => total,
+                _ => break,
+            };
+
+            let clut_entries = match self.cluts.get(&region.clut_id) {
+                Some(clut) => clut.entries_for_depth(region.depth),
+                None => Clut::default_entries_for_depth(region.depth),
+            };
+            if clut_entries.is_empty() {
+                continue;
+            }
+            let pal_len = clut_entries.len();
+            let palette: Vec<[u8; 4]> = clut_entries.iter().map(|&c| c.to_le_bytes()).collect();
+            let src = &region.pixels[..pixel_count];
+            // Ensure every index is in-bounds for `palette` (matching `compose_frame()` fallback).
+            let indices = if pal_len >= 256 {
+                src.to_vec()
+            } else {
+                let max_valid = (pal_len - 1) as u8;
+                if src.iter().all(|&i| i <= max_valid) {
+                    src.to_vec()
+                } else {
+                    src.iter()
+                        .map(|&i| if i <= max_valid { i } else { 0 })
+                        .collect()
+                }
+            };
+
+            regions.push(crate::encode::EncodeRegion::from_indexed(
+                region_ref.x.saturating_add(window_x),
+                region_ref.y.saturating_add(window_y),
+                region.width,
+                region.height,
+                indices,
+                palette,
+            ));
+        }
+
+        if regions.is_empty() {
+            None
+        } else {
+            Some(regions)
+        }
     }
 
     fn apply_region(&mut self, rcs: RegionComposition) {
@@ -269,18 +480,39 @@ impl DvbContext {
             3 => 8,
             other => other,
         };
+        let bgcolor = rcs.bgcolor();
 
-        let entry = self.regions.entry(rcs.region_id);
-        let region = entry.or_insert_with(|| Region {
-            version: -1,
-            width: rcs.width,
-            height: rcs.height,
-            depth,
-            clut_id: rcs.clut_id,
-            bgcolor: rcs.bgcolor(),
-            pixels: Arc::new(vec![rcs.bgcolor(); pixels_needed]),
-            objects: Vec::new(),
-        });
+        let is_new = !self.regions.contains_key(&rcs.region_id);
+        if is_new {
+            let pixels = self.alloc_pixel_buffer(pixels_needed, bgcolor);
+            self.regions.insert(
+                rcs.region_id,
+                Region {
+                    version: -1,
+                    width: rcs.width,
+                    height: rcs.height,
+                    depth,
+                    clut_id: rcs.clut_id,
+                    bgcolor,
+                    pixels,
+                    objects: Vec::new(),
+                },
+            );
+        }
+
+        let needs_new_buf = !is_new && {
+            let region = self.regions.get(&rcs.region_id).unwrap();
+            region.width != rcs.width
+                || region.height != rcs.height
+                || region.pixels.len() != pixels_needed
+        };
+        let replacement_buf = if needs_new_buf {
+            Some(self.alloc_pixel_buffer(pixels_needed, bgcolor))
+        } else {
+            None
+        };
+
+        let region = self.regions.get_mut(&rcs.region_id).unwrap();
 
         // Drop old object placements for this region.
         for (object_id, _, _) in &region.objects {
@@ -290,19 +522,21 @@ impl DvbContext {
         }
 
         let version = rcs.version as i8;
-        let size_changed = region.width != rcs.width || region.height != rcs.height;
-        if size_changed || region.pixels.len() != pixels_needed {
+        let old_pixels = if let Some(new_pixels) = replacement_buf {
             region.width = rcs.width;
             region.height = rcs.height;
-            region.pixels = Arc::new(vec![rcs.bgcolor(); pixels_needed]);
-        } else if rcs.fill_flag {
-            Arc::make_mut(&mut region.pixels).fill(rcs.bgcolor());
-        }
+            Some(std::mem::replace(&mut region.pixels, new_pixels))
+        } else {
+            if !is_new && rcs.fill_flag {
+                Arc::make_mut(&mut region.pixels).fill(bgcolor);
+            }
+            None
+        };
 
         region.version = version;
         region.depth = depth;
         region.clut_id = rcs.clut_id;
-        region.bgcolor = rcs.bgcolor();
+        region.bgcolor = bgcolor;
         region.objects.clear();
 
         for object in rcs.objects {
@@ -322,6 +556,10 @@ impl DvbContext {
                     y: object.y,
                 });
             }
+        }
+
+        if let Some(old) = old_pixels {
+            self.recycle_pixel_arc(old);
         }
     }
 
@@ -426,8 +664,6 @@ impl DvbContext {
             };
         }
 
-        const MAX_FRAME_PIXELS: usize = 16_777_216;
-        const MAX_FRAME_COMPOSITIONS: usize = 256;
         let mut regions = Vec::new();
         let mut total_pixels = 0usize;
         let mut retained_bytes = size_of::<DisplayCue>();
@@ -441,9 +677,7 @@ impl DvbContext {
 
             let palette = match self.cluts.get(&region.clut_id) {
                 Some(clut) => clut.entries_for_depth(region.depth).to_vec(),
-                None => Clut::default_clut(region.clut_id)
-                    .entries_for_depth(region.depth)
-                    .to_vec(),
+                None => Clut::default_entries_for_depth(region.depth).to_vec(),
             };
 
             let Some(pixel_count) = (region.width as usize).checked_mul(region.height as usize)

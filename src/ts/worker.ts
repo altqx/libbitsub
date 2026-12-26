@@ -221,25 +221,36 @@ async function initWasm(wasmUrl, glueUrl) {
 }
 
 function convertFrame(frame, isVobSub) {
-    const compositions = [];
-    if (isVobSub) {
-        const rgba = frame.getRgba();
-        if (frame.width > 0 && frame.height > 0 && rgba.length === frame.width * frame.height * 4) {
-            compositions.push({ rgba, x: frame.x, y: frame.y, width: frame.width, height: frame.height });
+    try {
+        const compositions = [];
+        if (isVobSub) {
+            const rgba = frame.getRgba();
+            if (frame.width > 0 && frame.height > 0 && rgba.length === frame.width * frame.height * 4) {
+                compositions.push({ rgba, x: frame.x, y: frame.y, width: frame.width, height: frame.height });
+            }
+            return { width: frame.screenWidth, height: frame.screenHeight, compositions };
         }
-        return { width: frame.screenWidth, height: frame.screenHeight, compositions };
-    }
 
-    for (let i = 0; i < frame.compositionCount; i++) {
-        const comp = frame.getComposition(i);
-        if (!comp) continue;
-        const rgba = comp.getRgba();
-        if (comp.width > 0 && comp.height > 0 && rgba.length === comp.width * comp.height * 4) {
-            compositions.push({ rgba, x: comp.x, y: comp.y, width: comp.width, height: comp.height });
+        const count = frame.getCompositionCount();
+        for (let i = 0; i < count; i++) {
+            const width = frame.getCompositionWidth(i);
+            const height = frame.getCompositionHeight(i);
+            const rgba = frame.getCompositionRgba(i);
+            if (width > 0 && height > 0 && rgba.length === width * height * 4) {
+                compositions.push({
+                    rgba,
+                    x: frame.getCompositionX(i),
+                    y: frame.getCompositionY(i),
+                    width,
+                    height
+                });
+            }
         }
-    }
 
-    return { width: frame.width, height: frame.height, compositions };
+        return { width: frame.width, height: frame.height, compositions };
+    } finally {
+        frame.free?.();
+    }
 }
 
 function postResponse(response, transfer, id) {
@@ -543,20 +554,33 @@ self.onmessage = async function(event) {
             }
             case 'getPgsTimestamps': {
                 const parser = pgsParsers.get(request.sessionId);
-                postResponse({ type: 'pgsTimestamps', timestamps: parser ? parser.getTimestamps() : new Float64Array(0) }, [], _id);
+                const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
+                postResponse({ type: 'pgsTimestamps', timestamps }, [timestamps.buffer], _id);
                 break;
             }
             case 'getDvbTimestamps': {
                 const parser = dvbParsers.get(request.sessionId);
-                postResponse({ type: 'dvbTimestamps', timestamps: parser ? parser.getTimestamps() : new Float64Array(0) }, [], _id);
+                const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
+                postResponse({ type: 'dvbTimestamps', timestamps }, [timestamps.buffer], _id);
                 break;
             }
             case 'getVobSubTimestamps': {
                 const parser = vobSubParsers.get(request.sessionId);
                 const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
-                const endTimestamps = new Float64Array(timestamps.length);
-                for (let i = 0; i < timestamps.length; i++) endTimestamps[i] = parser.getCueEndTime(i);
-                postResponse({ type: 'vobSubTimestamps', timestamps, endTimestamps }, [], _id);
+                const endTimestamps = parser
+                    ? (typeof parser.getCueEndTimes === 'function'
+                        ? parser.getCueEndTimes()
+                        : (() => {
+                            const ends = new Float64Array(timestamps.length);
+                            for (let i = 0; i < timestamps.length; i++) ends[i] = parser.getCueEndTime(i);
+                            return ends;
+                        })())
+                    : new Float64Array(0);
+                postResponse(
+                    { type: 'vobSubTimestamps', timestamps, endTimestamps },
+                    [timestamps.buffer, endTimestamps.buffer],
+                    _id
+                );
                 break;
             }
             case 'clearPgsCache': {
