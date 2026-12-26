@@ -232,6 +232,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libbitsub-encode-wasm"
+version = "1.13.3"
+dependencies = [
+ "console_error_panic_hook",
+ "dlmalloc",
+ "js-sys",
+ "libbitsub-core",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.178"
 source = "registry+https://github.com/rust-lang/crates.io-index"

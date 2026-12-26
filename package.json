@@ -39,6 +39,17 @@
       "import": "./pkg/libbitsub.js",
       "default": "./pkg/libbitsub.js"
     },
+    "./encode": {
+      "types": "./dist/encode/index.d.ts",
+      "import": "./dist/encode/index.js",
+      "require": "./dist/encode/index.js",
+      "default": "./dist/encode/index.js"
+    },
+    "./pkg-encode": {
+      "types": "./pkg-encode/libbitsub_encode.d.ts",
+      "import": "./pkg-encode/libbitsub_encode.js",
+      "default": "./pkg-encode/libbitsub_encode.js"
+    },
     "./videojs": {
       "types": "./dist/integrations/videojs.d.ts",
       "import": "./dist/integrations/videojs.js",
@@ -69,6 +80,7 @@
     "dist",
     "pkg",
     "pkg-compat",
+    "pkg-encode",
     "src/wrapper.ts",
     "src/integrations",
     "examples"
@@ -77,15 +89,16 @@
     "build:wasm": "wasm-pack build --target web --out-dir pkg",
     "build:wasm:release": "wasm-pack build --release --target web --out-dir pkg",
     "build:wasm:compat": "bun scripts/build-wasm-compat.ts",
+    "build:wasm:encode": "PATH=\"$PWD/node_modules/.bin:$PATH\" wasm-pack build crates/encode-wasm --release --target web --out-dir ../../pkg-encode --out-name libbitsub_encode",
     "build:wasm:bundler": "wasm-pack build --target bundler --out-dir pkg-bundler",
     "build:ts": "tsc",
-    "build": "bun run build:wasm:release && bun run build:wasm:compat && bun run build:ts",
+    "build": "bun run build:wasm:release && bun run build:wasm:compat && bun run build:wasm:encode && bun run build:ts",
     "demo:build": "bun demo/build.ts",
     "demo:dev": "bun run demo:build && wrangler dev --config demo/wrangler.jsonc",
     "demo:deploy": "bun run demo:build && wrangler deploy --config demo/wrangler.jsonc",
-    "clean": "rm -rf pkg pkg-compat pkg-bundler dist target",
+    "clean": "rm -rf pkg pkg-compat pkg-encode pkg-bundler dist target",
     "test": "cargo test --workspace",
-    "test:ts": "bun test src/ts",
+    "test:ts": "bun test src/ts src/encode",
     "test:visual": "bun tests/visual/run.mjs",
     "test:all": "bun run test && bun run test:ts && bun run test:visual",
     "test:wasm": "wasm-pack test --headless --chrome",

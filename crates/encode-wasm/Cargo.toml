@@ -1,0 +1,28 @@
+[package]
+name = "libbitsub-encode-wasm"
+version = "1.13.3"
+edition = "2024"
+rust-version = "1.85"
+authors = ["altqx"]
+license = "MIT"
+description = "Modern WASM graphical subtitle encoder and text/ASS rasterizer for libbitsub"
+repository = "https://github.com/altqx/libbitsub"
+keywords = ["pgs", "vobsub", "mks", "dvb", "subtitle", "encode", "ass", "wasm"]
+categories = ["multimedia::video", "wasm"]
+
+[lib]
+name = "libbitsub_encode"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["console_error_panic_hook"]
+
+[dependencies]
+wasm-bindgen = "0.2.122"
+js-sys = "0.3.99"
+console_error_panic_hook = { version = "0.1.7", optional = true }
+dlmalloc = { version = "0.2.14", features = ["global"] }
+libbitsub-core = { version = "1.13.3", path = "../core", default-features = false, features = ["encode", "text"] }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O4", "--enable-simd"]
