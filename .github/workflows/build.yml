@@ -133,6 +133,7 @@ jobs:
             dist/
             pkg/
             pkg-compat/
+            pkg-encode/
 
   publish:
     needs: [check-version, build]

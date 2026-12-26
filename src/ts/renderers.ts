@@ -185,6 +185,8 @@ export interface SubtitleRendererStats {
   syncMode: SubtitleSynchronizationMode
 }
 
+const RENDER_TIME_WINDOW = 60
+
 /**
  * Base class for video-integrated subtitle renderers.
  * Handles canvas overlay, video sync, and subtitle fetching.
@@ -229,7 +231,7 @@ abstract class BaseVideoSubtitleRenderer {
   protected maxSubtitleBytes?: number
   private hasEmittedLoaded = false
   /** Aborted on dispose to cancel in-flight subtitle downloads. */
-  protected readonly lifecycle = new AbortController()
+  protected readonly lifecycle: AbortController = new AbortController()
   protected onEvent?: (event: SubtitleRendererEvent) => void
   protected onWarning?: (warning: SubtitleDiagnosticWarning) => void
   protected currentRendererBackend: SubtitleRendererBackend | null = null
@@ -259,7 +261,6 @@ abstract class BaseVideoSubtitleRenderer {
   protected useWebGL2: boolean = false
   protected onWebGL2Fallback?: () => void
 
-  private static readonly RENDER_TIME_WINDOW = 60
   private static readonly OFFSCREEN_METADATA_CACHE_LIMIT = 256
   private static readonly PREFETCH_BATCH_SIZE = 4
 
@@ -285,14 +286,24 @@ abstract class BaseVideoSubtitleRenderer {
   private lastPresentedFrames: number | null = null
 
   // Performance tracking
-  protected perfStats = {
+  protected perfStats: {
+    framesRendered: number
+    framesDropped: number
+    renderTimes: Float64Array
+    renderTimeCount: number
+    renderTimeHead: number
+    lastRenderTime: number
+    fpsTimestamps: number[]
+    fpsHead: number
+    lastFrameTime: number
+  } = {
     framesRendered: 0,
     framesDropped: 0,
-    renderTimes: new Float64Array(BaseVideoSubtitleRenderer.RENDER_TIME_WINDOW),
+    renderTimes: new Float64Array(RENDER_TIME_WINDOW),
     renderTimeCount: 0,
     renderTimeHead: 0,
     lastRenderTime: 0,
-    fpsTimestamps: [] as number[],
+    fpsTimestamps: [],
     fpsHead: 0,
     lastFrameTime: 0
   }
@@ -1732,7 +1743,7 @@ abstract class BaseVideoSubtitleRenderer {
 
   private recordRenderPerformance(renderTime: number, capturedAt: number, countAsDropped = true): void {
     this.perfStats.lastRenderTime = renderTime
-    const windowSize = BaseVideoSubtitleRenderer.RENDER_TIME_WINDOW
+    const windowSize = RENDER_TIME_WINDOW
     this.perfStats.renderTimes[this.perfStats.renderTimeHead] = renderTime
     this.perfStats.renderTimeHead = (this.perfStats.renderTimeHead + 1) % windowSize
     if (this.perfStats.renderTimeCount < windowSize) {

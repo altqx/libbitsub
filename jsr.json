@@ -4,6 +4,7 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
+    "./encode": "./src/encode/index.ts",
     "./videojs": "./src/integrations/videojs.ts",
     "./shaka": "./src/integrations/shaka.ts",
     "./hlsjs": "./src/integrations/hlsjs.ts",
@@ -14,8 +15,10 @@
     "exclude": [
       "!./pkg",
       "!./pkg-compat",
+      "!./pkg-encode",
       "src/testfiles/",
       "src/**/*.rs",
+      "crates/",
       "target/",
       "node_modules/",
       "dist/",
