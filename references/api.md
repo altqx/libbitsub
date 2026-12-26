@@ -581,3 +581,299 @@ interface SubtitleRendererStats {
 ```
 
 `getLastRenderInfo()` returns `null` until a render attempt has been recorded in `debug` mode.
+
+---
+
+## Creating & Encoding (`libbitsub/encode`)
+
+Subpath export for creating graphical subtitles (PGS, VobSub, Matroska `.mks` `S_VOBSUB`, DVB-SUB), rasterizing SRT / WebVTT / full ASS/SSA / plain text, and cross-format transcoding.
+
+- Root `libbitsub` (`pkg/` and `pkg-compat/`) remains strictly decode-only with zero bundle overhead.
+- `libbitsub/encode` uses a dedicated modern-only WASM build (`pkg-encode/`, WebAssembly reference types & multi-value; no `pkg-compat/` fallback).
+
+### Exports
+
+| Export                       | Signature / Kind                                                                                  | Notes                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `initEncodeWasm`             | `(wasmSource?: string \| URL \| Uint8Array \| ArrayBuffer) => Promise<void>`                      | Initializes `pkg-encode/` WASM. Called automatically by async helpers; safe to call once. |
+| `isEncodeWasmInitialized`    | `() => boolean`                                                                                   | Reports whether the encode WASM module is ready.                                          |
+| `getEncodeWasm`              | `() => EncodeWasmModule`                                                                          | Returns the initialized `pkg-encode/` WASM bindings object.                               |
+| `getEncodeWasmUrl`           | `() => string`                                                                                    | Resolved URL to `pkg-encode/libbitsub_encode_bg.wasm`.                                    |
+| `getEncodeWasmGlueUrl`       | `() => string`                                                                                    | Resolved URL to `pkg-encode/libbitsub_encode.js`.                                         |
+| `PgsEncoder`                 | `class`                                                                                           | Stateful / incremental Blu-ray PGS (`.sup`) encoder.                                      |
+| `VobSubEncoder`              | `class`                                                                                           | Stateful VobSub (`.idx` + `.sub`) and raw `S_VOBSUB` track encoder.                       |
+| `MksEncoder`                 | `class`                                                                                           | Stateful single- and multi-track Matroska `.mks` (`S_VOBSUB`) container writer.           |
+| `DvbEncoder`                 | `class`                                                                                           | Stateful / incremental ETSI EN 300 743 DVB-SUB encoder.                                   |
+| `TextSubtitleEngine`         | `class`                                                                                           | Pure-Rust text shaping & SRT / WebVTT / ASS / plain-cue rasterization engine.             |
+| `encodePgs`                  | `(cues, options?) => Promise<Uint8Array>`                                                         | One-shot Blu-ray PGS (`.sup`) encoder (`PgsEncodeOptions & EncodeExecutionOptions`).      |
+| `encodeVobSub`               | `(cues, options?) => Promise<EncodedVobSub>`                                                      | One-shot VobSub `.idx` + `.sub` encoder (`VobSubEncodeOptions & EncodeExecutionOptions`). |
+| `encodeVobSubRawTrack`       | `(cues, options?) => Promise<RawVobSubTrack>`                                                     | One-shot stripped `CodecPrivate` + raw SPU packets (`S_VOBSUB`).                          |
+| `encodeVobSubMks`            | `(cues, options?) => Promise<Uint8Array>`                                                         | One-shot single-track `.mks` (`S_VOBSUB`) writer.                                         |
+| `encodeVobSubMksMulti`       | `(tracks, options?) => Promise<Uint8Array>`                                                       | One-shot multi-track `.mks` (`S_VOBSUB`) writer with interleaved clusters.                |
+| `encodeDvb`                  | `(cues, options?) => Promise<Uint8Array>`                                                         | One-shot DVB-SUB encoder (`pes`, `dv`, or `raw` framing).                                 |
+| `encodeDvbRawPackets`        | `(cues, options?) => Promise<DvbRawCuePacket[]>`                                                  | One-shot timed DVB-SUB PES data-field packets (with `segmentsOnly` for `S_DVBSUB`).       |
+| `encodeTextToPgs`            | `(input, options?) => Promise<Uint8Array>`                                                        | Parse SRT / WebVTT / ASS, rasterize, and encode to PGS (`.sup`).                          |
+| `encodeTextToVobSub`         | `(input, options?) => Promise<EncodedVobSub>`                                                     | Parse SRT / WebVTT / ASS, rasterize, and encode to VobSub (`.idx` + `.sub`).              |
+| `encodeTextToMks`            | `(input, options?) => Promise<Uint8Array>`                                                        | Parse SRT / WebVTT / ASS, rasterize, and encode to Matroska `.mks` (`S_VOBSUB`).          |
+| `encodeTextToDvb`            | `(input, options?) => Promise<Uint8Array>`                                                        | Parse SRT / WebVTT / ASS, rasterize, and encode to DVB-SUB.                               |
+| `transcodeSubtitles`         | `(source: TranscodeSource, target: 'pgs' \| 'vobsub' \| 'mks' \| 'dvb', options?) => Promise<...>` | Cross-format transcoder between PGS, VobSub, `.mks`, and DVB-SUB.                         |
+| `SubtitleEncoderWorker`      | `class`                                                                                           | Reusable Web Worker client for off-main-thread encoding with progress & `AbortSignal`.    |
+| `isEncodeWorkerAvailable`    | `() => boolean`                                                                                   | Reports whether browser Web Worker offloading is supported in the current runtime.        |
+| `getSharedEncodeWorker`      | `() => SubtitleEncoderWorker`                                                                     | Returns the lazily created shared `SubtitleEncoderWorker` instance.                       |
+| `disposeSharedEncodeWorker`  | `() => void`                                                                                      | Terminates and releases the shared `SubtitleEncoderWorker` instance.                      |
+
+Subpath exports in `package.json`: `"./encode"` and `"./pkg-encode"` (pointing to `pkg-encode/libbitsub_encode.js`).
+
+### Stateful encoders
+
+Call `await initEncodeWasm()` before instantiating stateful encoder classes directly (one-shot async functions initialize automatically). Always call `dispose()` if discarding an encoder without calling `finish()`.
+
+#### `PgsEncoder`
+
+```ts
+const encoder = new PgsEncoder(options?: PgsEncodeOptions)
+encoder.addCue(cue: EncodeCueInput): void
+encoder.encodeCue(cue: EncodeCueInput): Uint8Array // incremental Display Set(s) + clear
+encoder.finish(): Uint8Array
+encoder.dispose(): void
+```
+
+#### `VobSubEncoder`
+
+```ts
+const encoder = new VobSubEncoder(options?: VobSubEncodeOptions)
+encoder.addCue(cue: EncodeCueInput): void
+encoder.finish(): EncodedVobSub
+encoder.finishRawTrack(): RawVobSubTrack
+encoder.dispose(): void
+```
+
+#### `MksEncoder`
+
+```ts
+const encoder = new MksEncoder(options?: MksEncodeOptions)
+encoder.addTrack(track: MksTrackInput): void
+encoder.finish(): Uint8Array
+encoder.dispose(): void
+```
+
+#### `DvbEncoder`
+
+```ts
+const encoder = new DvbEncoder(options?: DvbEncodeOptions)
+encoder.addCue(cue: EncodeCueInput): void
+encoder.encodeCue(cue: EncodeCueInput): Uint8Array // incremental Display Set + clear
+encoder.finish(): Uint8Array
+encoder.finishRawPackets(): DvbRawCuePacket[]
+encoder.dispose(): void
+```
+
+#### `TextSubtitleEngine`
+
+```ts
+const engine = new TextSubtitleEngine()
+engine.addFontData(fontData: Uint8Array | ArrayBuffer): number // returns loaded face count
+engine.fontCount: number
+engine.renderText(input: string, format?: TextFormat, renderOptions?: TextRenderOptions): RenderedTextCue[]
+engine.renderPlainCues(cues: PlainTextCueInput[], renderOptions?: TextRenderOptions): RenderedTextCue[]
+engine.encodeTextToPgs(input: string, format?: TextFormat, renderOptions?: TextRenderOptions, formatOptions?: PgsEncodeOptions): Uint8Array
+engine.encodeTextToVobSub(input: string, format?: TextFormat, renderOptions?: TextRenderOptions, formatOptions?: VobSubEncodeOptions): EncodedVobSub
+engine.encodeTextToMks(input: string, format?: TextFormat, renderOptions?: TextRenderOptions, formatOptions?: VobSubEncodeOptions): Uint8Array
+engine.encodeTextToDvb(input: string, format?: TextFormat, renderOptions?: TextRenderOptions, formatOptions?: DvbEncodeOptions): Uint8Array
+engine.encodePlainCuesToPgs(cues: PlainTextCueInput[], renderOptions?: TextRenderOptions, formatOptions?: PgsEncodeOptions): Uint8Array
+engine.encodePlainCuesToVobSub(cues: PlainTextCueInput[], renderOptions?: TextRenderOptions, formatOptions?: VobSubEncodeOptions): EncodedVobSub
+engine.encodePlainCuesToMks(cues: PlainTextCueInput[], renderOptions?: TextRenderOptions, formatOptions?: VobSubEncodeOptions): Uint8Array
+engine.encodePlainCuesToDvb(cues: PlainTextCueInput[], renderOptions?: TextRenderOptions, formatOptions?: DvbEncodeOptions): Uint8Array
+engine.dispose(): void
+```
+
+In browsers and WASM runtimes, supply at least one TTF/OTF/TTC font via `addFontData()` before rendering text. Pure ASS `\p` vector drawing scripts render without any loaded fonts.
+
+### One-shot text & transcoding options
+
+- `encodeTextToPgs(input, { format?, fonts?, render?, pgs?, useWorker?, onProgress?, signal? })`
+- `encodeTextToVobSub(input, { format?, fonts?, render?, vobsub?, useWorker?, onProgress?, signal? })`
+- `encodeTextToMks(input, { format?, fonts?, render?, vobsub?, mks?, useWorker?, onProgress?, signal? })`
+- `encodeTextToDvb(input, { format?, fonts?, render?, dvb?, useWorker?, onProgress?, signal? })`
+- `transcodeSubtitles(source: TranscodeSource, target: 'pgs' | 'vobsub' | 'mks' | 'dvb', options?)`
+
+```ts
+type TranscodeSource =
+  | { format: 'pgs' | 'mks' | 'dvb'; data: Uint8Array | ArrayBuffer }
+  | { format: 'vobsub'; idxContent: string; subData: Uint8Array | ArrayBuffer }
+  | OpenedSubtitles
+```
+
+### Worker offloading (`SubtitleEncoderWorker`)
+
+One-shot async helpers accept `EncodeExecutionOptions` merged into their options object:
+
+```ts
+interface EncodeProgressEvent {
+  phase: 'init' | 'render' | 'encode' | 'mux' | 'transcode' | 'done'
+  completed: number
+  total: number
+  ratio: number
+}
+
+interface EncodeExecutionOptions {
+  useWorker?: boolean // offload to Web Worker when available; falls back to main thread in Node/Bun/SSR
+  onProgress?: (event: EncodeProgressEvent) => void
+  signal?: AbortSignal // cancels pending/in-flight work with an AbortError
+}
+```
+
+For repeated jobs in a browser, reuse a worker via `getSharedEncodeWorker()` (released with `disposeSharedEncodeWorker()`) or instantiate `new SubtitleEncoderWorker()` and call `worker.dispose()` when finished.
+
+### Option and data types
+
+```ts
+type ColorMatrix = 'auto' | 'bt709-limited' | 'bt601-limited' | 'bt601-full'
+type DitherMode = 'none' | 'floyd-steinberg'
+type TimelineMode = 'flatten-overlaps' | 'reject-overlaps'
+type PgsFrameRate = '23.976' | '24' | '25' | '29.97' | '50' | '59.94' | '60'
+type DvbBitDepth = 2 | 4 | 8
+type DvbFraming = 'pes' | 'dv' | 'raw'
+type MksCompression = 'zlib' | 'none'
+type TextFormat = 'plain' | 'srt' | 'vtt' | 'ass'
+
+type BitmapSource =
+  | Uint8Array
+  | Uint8ClampedArray
+  | ImageData
+  | HTMLCanvasElement
+  | OffscreenCanvas
+
+type EncodeRegionInput =
+  | { x: number; y: number; width?: number; height?: number; rgba: BitmapSource }
+  | { x: number; y: number; width: number; height: number; indices: Uint8Array; palette: Uint8Array }
+
+interface FadeSpec {
+  fadeInMs: number
+  fadeOutMs: number
+}
+
+interface EncodeCueInput {
+  startMs: number
+  endMs: number
+  regions?: EncodeRegionInput[]
+  subtitleData?: SubtitleData // optional direct input from libbitsub decoders
+  forced?: boolean
+  fade?: FadeSpec
+}
+
+interface PgsEncodeOptions {
+  screenWidth?: number // default 1920
+  screenHeight?: number // default 1080
+  frameRate?: PgsFrameRate // default '23.976'
+  colorMatrix?: ColorMatrix // default 'auto' (BT.709 limited for >576p, BT.601 limited for <=576p)
+  dither?: DitherMode // default 'none'
+  timelineMode?: TimelineMode // default 'flatten-overlaps'
+  strictBluray?: boolean // default true
+  paletteFadeFps?: number // defaults to frameRate
+}
+
+interface VobSubEncodeOptions {
+  screenWidth?: number // default 720
+  screenHeight?: number // default 480
+  language?: string // ISO 639-1, default 'en'
+  trackIndex?: number // 0..31, default 0
+  palette?: Uint8Array // optional 48-byte RGB palette (16 * 3)
+  dither?: DitherMode // default 'none'
+  timelineMode?: TimelineMode // default 'flatten-overlaps'
+  allowChgColcon?: boolean // default true
+  evenHeight?: boolean // default true
+  maxSpuBytes?: number // default 65526 (use 53220 for strict DVD-Video)
+}
+
+interface MksEncodeOptions {
+  muxingApp?: string
+  writingApp?: string
+  defaultCompression?: MksCompression // default 'zlib'
+}
+
+interface MksTrackInput {
+  cues: EncodeCueInput[]
+  options?: VobSubEncodeOptions
+  trackName?: string
+  languageBcp47?: string
+  isDefault?: boolean
+  isForced?: boolean
+  compression?: MksCompression // default 'zlib'
+}
+
+interface DvbEncodeOptions {
+  screenWidth?: number // default 1920
+  screenHeight?: number // default 1080
+  bitDepth?: DvbBitDepth // default 8
+  framing?: DvbFraming // default 'pes'
+  pageId?: number // default 1
+  emitDds?: boolean // auto-emits when screen != 720x576 if omitted
+  colorMatrix?: ColorMatrix // default 'auto' (BT.601 limited)
+  dither?: DitherMode // default 'none'
+  timelineMode?: TimelineMode // default 'flatten-overlaps'
+  evenHeight?: boolean // default true
+}
+
+interface EncodedVobSub {
+  idx: string
+  sub: Uint8Array
+  palette: Uint8Array // 48 bytes (16 * RGB)
+}
+
+interface RawVobSubPacket {
+  startMs: number
+  durationMs: number
+  spu: Uint8Array
+  forced: boolean
+}
+
+interface RawVobSubTrack {
+  codecPrivate: string
+  palette: Uint8Array
+  language: string
+  packets: RawVobSubPacket[]
+}
+
+interface DvbRawCuePacket {
+  ptsMs: number
+  payload: Uint8Array // PES data field (0x20 0x00 ... 0xFF)
+  segmentsOnly: Uint8Array // raw ETSI segments starting at 0x0F (for S_DVBSUB)
+}
+
+interface TextStyleOptions {
+  fontName?: string
+  fontSize?: number
+  primaryColor?: [number, number, number, number]
+  secondaryColor?: [number, number, number, number]
+  outlineColor?: [number, number, number, number]
+  backColor?: [number, number, number, number]
+  bold?: number | boolean
+  italic?: boolean
+  underline?: boolean
+  strikeout?: boolean
+  outline?: number
+  shadow?: number
+  alignment?: number // ASS numpad 1..9 (default 2)
+  marginL?: number
+  marginR?: number
+  marginV?: number
+}
+
+interface TextRenderOptions {
+  screenWidth?: number // default 1920
+  screenHeight?: number // default 1080
+  animationFps?: number // default 23.976 (0 = static midpoint)
+  optimizeSimpleFade?: boolean // default true for PGS
+  defaultStyle?: TextStyleOptions
+  fallbackFontFamilies?: string[]
+}
+
+interface PlainTextCueInput {
+  startMs: number
+  endMs: number
+  text: string
+  style?: TextStyleOptions
+  forced?: boolean
+}
+```
