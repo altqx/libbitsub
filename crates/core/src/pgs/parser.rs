@@ -513,6 +513,112 @@ impl PgsParser {
         })
     }
 
+    /// Render subtitle at the given index returning pre-indexed bitmaps and their 256-entry
+    /// RGBA palettes without expanding pixels to 32-bit RGBA. Used by `cues_from_pgs` so
+    /// PGS→DVB and PGS→VobSub transcoding can bypass redundant RGBA expansion & re-quantization.
+    #[cfg(feature = "encode")]
+    pub(crate) fn render_indexed_at_index(
+        &mut self,
+        index: usize,
+    ) -> Option<Vec<crate::encode::EncodeRegion>> {
+        self.last_render_issue = None;
+
+        if index >= self.display_sets.len() {
+            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+            return None;
+        }
+
+        let boundary_index = self.find_boundary_index(index);
+        self.ensure_context_for_index(boundary_index, index);
+
+        let display_sets = &self.display_sets;
+        let owned_buffer = &self.owned_buffer;
+
+        let ds = &display_sets[index];
+        let composition = ds.composition.as_ref()?;
+        if composition.composition_objects.is_empty() {
+            return None;
+        }
+
+        let context = self.cached_context.as_ref()?;
+        let (pal_ds_index, pal_index) = context.palettes[composition.palette_id as usize]?;
+        let palette = &display_sets[pal_ds_index].palettes[pal_index];
+
+        // Convert the 256-entry packed u32 palette to `[u8; 4]` once for all objects in this cue.
+        let palette_rgba: Vec<[u8; 4]> = palette.rgba.iter().map(|&c| c.to_le_bytes()).collect();
+
+        let indexed_cache = &mut self.indexed_cache;
+        let indexed_cache_bytes = &mut self.indexed_cache_bytes;
+
+        let mut out = Vec::with_capacity(composition.composition_objects.len());
+        let mut total_pixels = 0usize;
+
+        for comp_obj in &composition.composition_objects {
+            if out.len() >= MAX_FRAME_COMPOSITIONS {
+                break;
+            }
+            let Some(obj) = context.objects.get(&comp_obj.object_id) else {
+                continue;
+            };
+            let Some(pixel_count) = Self::bitmap_pixel_count(obj.width, obj.height) else {
+                continue;
+            };
+            total_pixels = match total_pixels.checked_add(pixel_count) {
+                Some(total) if total <= MAX_PGS_BITMAP_PIXELS => total,
+                _ => break,
+            };
+
+            let cache_key = (obj.source_ds_index, obj.id, obj.version);
+            let (width, height, indices) = if let Some(decoded) = indexed_cache
+                .get(&cache_key)
+                .filter(|d| d.width == obj.width && d.height == obj.height)
+            {
+                (decoded.width, decoded.height, decoded.indexed.clone())
+            } else {
+                let rle_data = obj.data_slice(display_sets, owned_buffer);
+                let mut indexed = vec![0u8; pixel_count];
+                decode_rle_to_indexed(rle_data, &mut indexed);
+
+                let should_cache = composition.is_palette_update_only()
+                    || Self::is_object_reused_in_epoch(display_sets, index, comp_obj.object_id);
+                if should_cache && pixel_count <= MAX_INDEXED_CACHE_BYTES {
+                    if *indexed_cache_bytes + pixel_count > MAX_INDEXED_CACHE_BYTES {
+                        indexed_cache.clear();
+                        *indexed_cache_bytes = 0;
+                    }
+                    *indexed_cache_bytes += pixel_count;
+                    indexed_cache.insert(
+                        cache_key,
+                        DecodedBitmap {
+                            indexed: indexed.clone(),
+                            width: obj.width,
+                            height: obj.height,
+                        },
+                    );
+                }
+                (obj.width, obj.height, indexed)
+            };
+
+            if width == 0 || height == 0 || indices.is_empty() {
+                continue;
+            }
+            out.push(crate::encode::EncodeRegion::from_indexed(
+                comp_obj.x,
+                comp_obj.y,
+                width,
+                height,
+                indices,
+                palette_rgba.clone(),
+            ));
+        }
+
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
     /// Get the last non-fatal render issue for diagnostics.
     pub fn last_render_issue(&self) -> String {
         self.last_render_issue.clone().unwrap_or_default()

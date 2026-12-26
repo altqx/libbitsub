@@ -92,6 +92,104 @@ pub fn decode_vobsub_rle(
     rgba
 }
 
+/// Decode VobSub 2-bit interlaced RLE directly into 1-byte-per-pixel palette indices (`0..=3`).
+/// Used by indexed transcoding when debanding is disabled and no `CHG_COLCON` overrides exist.
+#[cfg(feature = "encode")]
+pub(crate) fn decode_vobsub_rle_indexed(packet: &SubtitlePacket, sub_data: &[u8]) -> Vec<u8> {
+    let width = packet.width as usize;
+    let height = packet.height as usize;
+
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+
+    let Some(pixel_count) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if pixel_count > MAX_VOBSUB_IMAGE_PIXELS {
+        return Vec::new();
+    }
+
+    let mut indices = vec![0u8; pixel_count];
+    decode_field_indexed(
+        packet.even_field_data(sub_data),
+        &mut indices,
+        width,
+        height,
+        0,
+    );
+    decode_field_indexed(
+        packet.odd_field_data(sub_data),
+        &mut indices,
+        width,
+        height,
+        1,
+    );
+    indices
+}
+
+#[cfg(feature = "encode")]
+fn decode_field_indexed(
+    field_data: &[u8],
+    indices: &mut [u8],
+    width: usize,
+    height: usize,
+    start_line: usize,
+) {
+    let mut byte_pos = 0;
+    let mut nibble_pos = 0;
+    let mut y = start_line;
+
+    while y < height {
+        let mut x = 0;
+        if nibble_pos != 0 {
+            byte_pos += 1;
+            nibble_pos = 0;
+        }
+        let row = &mut indices[y * width..(y + 1) * width];
+
+        if byte_pos >= field_data.len() {
+            row.fill(0);
+            y += 2;
+            continue;
+        }
+
+        while x < width && byte_pos < field_data.len() {
+            let prev_byte_pos = byte_pos;
+            let prev_nibble_pos = nibble_pos;
+
+            let (color_idx, run_length, new_byte_pos, new_nibble_pos) =
+                read_rle_code(field_data, byte_pos, nibble_pos);
+
+            byte_pos = new_byte_pos;
+            nibble_pos = new_nibble_pos;
+
+            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
+                byte_pos += 1;
+                nibble_pos = 0;
+                row[x..].fill(0);
+                break;
+            }
+
+            if run_length == 0 {
+                row[x..].fill(color_idx as u8);
+                x = width;
+                break;
+            }
+
+            let end_x = (x + run_length).min(width);
+            row[x..end_x].fill(color_idx as u8);
+            x = end_x;
+        }
+
+        if x < width {
+            row[x..].fill(0);
+        }
+
+        y += 2;
+    }
+}
+
 /// Decode a single field (even or odd lines).
 fn decode_field(
     field_data: &[u8],

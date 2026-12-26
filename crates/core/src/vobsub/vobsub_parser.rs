@@ -555,6 +555,42 @@ impl VobSubParser {
         Some(self.render_packet(packet, backing_data, &idx_data.palette, &idx_data.metadata))
     }
 
+    /// Render a VobSub cue as a 4-color pre-indexed region when debanding is disabled and the
+    /// packet has no `CHG_COLCON` overrides; returns `None` to signal RGBA fallback otherwise.
+    #[cfg(feature = "encode")]
+    pub(crate) fn render_indexed_at_index(
+        &mut self,
+        index: usize,
+    ) -> Option<crate::encode::EncodeRegion> {
+        if self.deband_config.enabled || index >= self.timestamps_ms.len() {
+            return None;
+        }
+        self.ensure_packet_cached(index)?;
+        let idx_data = self.idx_data.as_ref()?;
+        let backing_data = self
+            .sub_data
+            .as_deref()
+            .or_else(|| self.mks_source.as_ref().map(|mks| mks.data.as_slice()))?;
+        let packet = self.cached_packet(index)?;
+        if !packet.colcon_bands().is_empty() || packet.width == 0 || packet.height == 0 {
+            return None;
+        }
+
+        let indices = super::rle::decode_vobsub_rle_indexed(packet, backing_data);
+        if indices.is_empty() {
+            return None;
+        }
+        let lut = build_vobsub_lut4(packet.color_indices, packet.alpha_values, &idx_data.palette);
+        Some(crate::encode::EncodeRegion::from_indexed(
+            packet.x,
+            packet.y,
+            packet.width,
+            packet.height,
+            indices,
+            lut.to_vec(),
+        ))
+    }
+
     /// Render a packet to a frame.
     fn render_packet(
         &self,

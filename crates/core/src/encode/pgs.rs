@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use super::{
     ColorMatrix, DitherMode, EncodeCue, EncodeError, EncodeRegion, FadeSpec, PixelBuffer,
-    TimelineMode, composite_region_refs_to_rgba, flatten_timeline, map_rgba_to_palette,
-    quantize_rgba,
+    TimelineMode, composite_region_refs_to_rgba, flatten_timeline_cow, flatten_timeline_owned,
+    map_rgba_to_palette, quantize_rgba,
 };
 
 const PGS_MAGIC: [u8; 2] = *b"PG";
@@ -434,17 +434,26 @@ impl PgsEncoder {
         Ok(out)
     }
 
-    /// Flatten all queued cues via `flatten_timeline` and emit the complete `.sup` byte stream.
+    /// Flatten all queued cues via `flatten_timeline_owned` and emit the complete `.sup` byte stream.
     pub fn finish(mut self) -> Result<Vec<u8>, EncodeError> {
-        let flattened = flatten_timeline(
-            &self.cues,
+        let cues = std::mem::take(&mut self.cues);
+        let flattened = flatten_timeline_owned(
+            cues,
             self.options.screen_width,
             self.options.screen_height,
             self.options.timeline_mode,
         )?;
+        self.encode_flattened_cues(flattened.iter())
+    }
 
-        let mut prepared_cues = Vec::with_capacity(flattened.len());
-        for cue in &flattened {
+    fn encode_flattened_cues<'a>(
+        &mut self,
+        cues: impl Iterator<Item = &'a EncodeCue>,
+    ) -> Result<Vec<u8>, EncodeError> {
+        let mut prepared_cues = Vec::new();
+        for cue in cues {
+            ms_to_pts90k(cue.start_ms)?;
+            ms_to_pts90k(cue.end_ms)?;
             if let Some(prepared) = self.prepare_cue(cue)? {
                 prepared_cues.push(prepared);
             }
@@ -929,10 +938,13 @@ fn merge_regions_to_bluray_windows<'a>(
 /// Encode a slice of cues into a complete Blu-ray PGS (`.sup`) byte stream.
 pub fn encode_pgs(cues: &[EncodeCue], options: PgsEncodeOptions) -> Result<Vec<u8>, EncodeError> {
     let mut encoder = PgsEncoder::new(options)?;
-    for cue in cues {
-        encoder.add_cue(cue.clone())?;
-    }
-    encoder.finish()
+    let flattened = flatten_timeline_cow(
+        cues,
+        encoder.options.screen_width,
+        encoder.options.screen_height,
+        encoder.options.timeline_mode,
+    )?;
+    encoder.encode_flattened_cues(flattened.iter().map(|c| c.as_ref()))
 }
 
 /// Encode an indexed pixel buffer (`width * height` bytes) into a PGS RLE stream.
@@ -950,47 +962,33 @@ pub fn encode_pgs_rle(indexed: &[u8], width: u16, height: u16) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity((w * h / 4).max(h * 4));
+    let full_rows = indexed.len() >= w.saturating_mul(h);
 
     for y in 0..h {
         let row_start = y * w;
-        let mut x = 0usize;
-
-        while x < w {
-            let color = indexed.get(row_start + x).copied().unwrap_or(0);
-            let mut run = 1usize;
-            while x + run < w && indexed.get(row_start + x + run).copied().unwrap_or(0) == color {
-                run += 1;
-            }
-            x += run;
-
-            while run > 0 {
-                let chunk = run.min(MAX_RLE_RUN);
-                run -= chunk;
-
-                if color == 0 {
-                    if chunk <= 63 {
-                        out.push(0x00);
-                        out.push(chunk as u8);
-                    } else {
-                        out.push(0x00);
-                        out.push(0x40 | ((chunk >> 8) as u8));
-                        out.push((chunk & 0xFF) as u8);
-                    }
-                } else if chunk == 1 {
-                    out.push(color);
-                } else if chunk == 2 {
-                    out.push(color);
-                    out.push(color);
-                } else if chunk <= 63 {
-                    out.push(0x00);
-                    out.push(0x80 | (chunk as u8));
-                    out.push(color);
-                } else {
-                    out.push(0x00);
-                    out.push(0xC0 | ((chunk >> 8) as u8));
-                    out.push((chunk & 0xFF) as u8);
-                    out.push(color);
+        if full_rows {
+            let row = &indexed[row_start..row_start + w];
+            let mut x = 0usize;
+            while x < w {
+                let color = row[x];
+                let mut run = 1usize;
+                while x + run < w && row[x + run] == color {
+                    run += 1;
                 }
+                x += run;
+                emit_pgs_rle_run(&mut out, color, run);
+            }
+        } else {
+            let mut x = 0usize;
+            while x < w {
+                let color = indexed.get(row_start + x).copied().unwrap_or(0);
+                let mut run = 1usize;
+                while x + run < w && indexed.get(row_start + x + run).copied().unwrap_or(0) == color
+                {
+                    run += 1;
+                }
+                x += run;
+                emit_pgs_rle_run(&mut out, color, run);
             }
         }
 
@@ -1000,6 +998,39 @@ pub fn encode_pgs_rle(indexed: &[u8], width: u16, height: u16) -> Vec<u8> {
     }
 
     out
+}
+
+#[inline]
+fn emit_pgs_rle_run(out: &mut Vec<u8>, color: u8, mut run: usize) {
+    while run > 0 {
+        let chunk = run.min(MAX_RLE_RUN);
+        run -= chunk;
+
+        if color == 0 {
+            if chunk <= 63 {
+                out.push(0x00);
+                out.push(chunk as u8);
+            } else {
+                out.push(0x00);
+                out.push(0x40 | ((chunk >> 8) as u8));
+                out.push((chunk & 0xFF) as u8);
+            }
+        } else if chunk == 1 {
+            out.push(color);
+        } else if chunk == 2 {
+            out.push(color);
+            out.push(color);
+        } else if chunk <= 63 {
+            out.push(0x00);
+            out.push(0x80 | (chunk as u8));
+            out.push(color);
+        } else {
+            out.push(0x00);
+            out.push(0xC0 | ((chunk >> 8) as u8));
+            out.push((chunk & 0xFF) as u8);
+            out.push(color);
+        }
+    }
 }
 
 #[inline]
@@ -1014,10 +1045,10 @@ fn ms_to_pts90k(ms: u32) -> Result<u32, EncodeError> {
 
 /// Build a shared PGS palette (index 0 = transparent `[0, 0, 0, 0]`, max 254 visible colors at
 /// `1..=254`, index `0xFF` omitted) and per-region indexed pixel buffers.
-fn build_pgs_palette_and_indices(
-    regions: &[&EncodeRegion],
+fn build_pgs_palette_and_indices<'a>(
+    regions: &[&'a EncodeRegion],
     dither: DitherMode,
-) -> (Vec<[u8; 4]>, Vec<Vec<u8>>) {
+) -> (Vec<[u8; 4]>, Vec<Cow<'a, [u8]>>) {
     // Fast lossless path for a single pre-indexed region.
     if regions.len() == 1 {
         match &regions[0].pixels {
@@ -1033,7 +1064,7 @@ fn build_pgs_palette_and_indices(
                     MAX_PGS_PALETTE_ENTRIES,
                     dither,
                 );
-                return (q.palette, vec![q.indices]);
+                return (q.palette, vec![Cow::Owned(q.indices)]);
             }
             PixelBuffer::Rgba(rgba) => {
                 let q = quantize_rgba(
@@ -1043,7 +1074,7 @@ fn build_pgs_palette_and_indices(
                     MAX_PGS_PALETTE_ENTRIES,
                     dither,
                 );
-                return (q.palette, vec![q.indices]);
+                return (q.palette, vec![Cow::Owned(q.indices)]);
             }
         }
     }
@@ -1054,8 +1085,8 @@ fn build_pgs_palette_and_indices(
         .iter()
         .all(|r| matches!(r.pixels, PixelBuffer::Indexed { .. }))
     {
-        if let Some(result) = try_merge_indexed_regions(regions) {
-            return result;
+        if let Some((pal, mapped)) = try_merge_indexed_regions(regions) {
+            return (pal, mapped.into_iter().map(Cow::Owned).collect());
         }
     }
 
@@ -1091,7 +1122,7 @@ fn build_pgs_palette_and_indices(
         let mut offset = 0usize;
         for r in regions {
             let len = r.width as usize * r.height as usize;
-            mapped.push(shared.indices[offset..offset + len].to_vec());
+            mapped.push(Cow::Owned(shared.indices[offset..offset + len].to_vec()));
             offset += len;
         }
         return (shared.palette, mapped);
@@ -1099,17 +1130,17 @@ fn build_pgs_palette_and_indices(
 
     // Dithering enabled: map each region independently so error diffusion never bleeds across
     // distinct regions.
-    let mapped: Vec<Vec<u8>> = regions
+    let mapped: Vec<Cow<'a, [u8]>> = regions
         .iter()
         .map(|r| {
             let rgba = r.pixels.as_rgba_cow();
-            map_rgba_to_palette(
+            Cow::Owned(map_rgba_to_palette(
                 &rgba,
                 r.width as usize,
                 r.height as usize,
                 &shared.palette,
                 dither,
-            )
+            ))
         })
         .collect();
 
@@ -1123,10 +1154,10 @@ fn build_pgs_palette_and_indices(
 ///
 /// Returns `None` if more than 254 distinct visible colors are actually referenced, signaling
 /// the caller to fall back to RGBA quantization.
-fn try_remap_single_indexed(
-    indices: &[u8],
+fn try_remap_single_indexed<'a>(
+    indices: &'a [u8],
     palette: &[[u8; 4]],
-) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
+) -> Option<(Vec<[u8; 4]>, Cow<'a, [u8]>)> {
     // Check if the caller's palette already satisfies PGS layout (palette.len() <= 255 and
     // index 0 is transparent) so we can preserve original visible indices directly.
     let direct_compatible = palette.len() <= MAX_PGS_PALETTE_ENTRIES
@@ -1136,12 +1167,25 @@ fn try_remap_single_indexed(
         let mut out_pal = palette.to_vec();
         out_pal[0] = [0, 0, 0, 0];
 
+        let mut identity = true;
         let mut remap = [0u8; 256];
         for (i, c) in palette.iter().enumerate() {
-            remap[i] = if c[3] == 0 { 0 } else { i as u8 };
+            let target = if c[3] == 0 { 0 } else { i as u8 };
+            remap[i] = target;
+            if target != i as u8 {
+                identity = false;
+            }
+        }
+        if identity && palette.len() == MAX_PGS_PALETTE_ENTRIES {
+            // Only safe to borrow directly if no pixel >= palette.len() exists.
+            if indices.iter().all(|&i| (i as usize) < palette.len()) {
+                return Some((out_pal, Cow::Borrowed(indices)));
+            }
+        } else if identity && indices.iter().all(|&i| (i as usize) < palette.len()) {
+            return Some((out_pal, Cow::Borrowed(indices)));
         }
         let out_indices: Vec<u8> = indices.iter().map(|&i| remap[i as usize]).collect();
-        return Some((out_pal, out_indices));
+        return Some((out_pal, Cow::Owned(out_indices)));
     }
 
     // General lossless compaction: assign unique used visible colors to slots 1..=254.
@@ -1174,7 +1218,7 @@ fn try_remap_single_indexed(
     }
 
     let out_indices: Vec<u8> = indices.iter().map(|&i| remap[i as usize]).collect();
-    Some((out_pal, out_indices))
+    Some((out_pal, Cow::Owned(out_indices)))
 }
 
 fn try_merge_indexed_regions(regions: &[&EncodeRegion]) -> Option<(Vec<[u8; 4]>, Vec<Vec<u8>>)> {
@@ -2298,8 +2342,8 @@ mod tests {
         // Independently map each region via map_rgba_to_palette and verify bit-for-bit equality.
         let ref1 = map_rgba_to_palette(&r1.pixels.to_rgba(), 32, 16, &palette, DitherMode::None);
         let ref2 = map_rgba_to_palette(&r2.pixels.to_rgba(), 32, 16, &palette, DitherMode::None);
-        assert_eq!(mapped[0], ref1);
-        assert_eq!(mapped[1], ref2);
+        assert_eq!(mapped[0].as_ref(), ref1.as_slice());
+        assert_eq!(mapped[1].as_ref(), ref2.as_slice());
     }
 
     #[test]

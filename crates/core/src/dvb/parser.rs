@@ -525,6 +525,22 @@ impl DvbParser {
         self.cached_context.as_ref()?.compose_frame()
     }
 
+    /// Return pre-indexed regions for the cue at `index` without expanding to 32-bit RGBA.
+    #[cfg(feature = "encode")]
+    pub(crate) fn render_indexed_at_index(
+        &mut self,
+        index: usize,
+    ) -> Option<Vec<crate::encode::EncodeRegion>> {
+        self.last_render_issue = None;
+        let &cue = self.cues.get(index)?;
+        if cue.composition_count == 0 {
+            return None;
+        }
+        let boundary_index = self.find_boundary_index(index);
+        self.ensure_context_for_index(boundary_index, index);
+        self.cached_context.as_ref()?.compose_indexed()
+    }
+
     pub fn render_at_timestamp(&mut self, time_seconds: f64) -> Option<DvbFrame> {
         let index = self.find_index_at_timestamp(time_seconds * 1000.0);
         if index < 0 {

@@ -378,6 +378,85 @@ impl DvbContext {
         }
     }
 
+    /// Compose the current page directly into pre-indexed `EncodeRegion`s without
+    /// expanding pixels to 32-bit RGBA.
+    #[cfg(feature = "encode")]
+    pub(crate) fn compose_indexed(&self) -> Option<Vec<crate::encode::EncodeRegion>> {
+        let page = self.page.as_ref()?;
+        if page.regions.is_empty() {
+            return None;
+        }
+
+        let (window_x, window_y) = self
+            .display_definition
+            .as_ref()
+            .map(|dds| (dds.window_x, dds.window_y))
+            .unwrap_or((0, 0));
+
+        let mut regions = Vec::with_capacity(page.regions.len().min(MAX_FRAME_COMPOSITIONS));
+        let mut total_pixels = 0usize;
+
+        for region_ref in &page.regions {
+            if regions.len() >= MAX_FRAME_COMPOSITIONS {
+                break;
+            }
+            let Some(region) = self.regions.get(&region_ref.region_id) else {
+                continue;
+            };
+
+            let Some(pixel_count) = (region.width as usize).checked_mul(region.height as usize)
+            else {
+                continue;
+            };
+            if pixel_count == 0 || region.pixels.len() < pixel_count {
+                continue;
+            }
+            total_pixels = match total_pixels.checked_add(pixel_count) {
+                Some(total) if total <= MAX_FRAME_PIXELS => total,
+                _ => break,
+            };
+
+            let clut_entries = match self.cluts.get(&region.clut_id) {
+                Some(clut) => clut.entries_for_depth(region.depth),
+                None => Clut::default_entries_for_depth(region.depth),
+            };
+            if clut_entries.is_empty() {
+                continue;
+            }
+            let pal_len = clut_entries.len();
+            let palette: Vec<[u8; 4]> = clut_entries.iter().map(|&c| c.to_le_bytes()).collect();
+            let src = &region.pixels[..pixel_count];
+            // Ensure every index is in-bounds for `palette` (matching `compose_frame()` fallback).
+            let indices = if pal_len >= 256 {
+                src.to_vec()
+            } else {
+                let max_valid = (pal_len - 1) as u8;
+                if src.iter().all(|&i| i <= max_valid) {
+                    src.to_vec()
+                } else {
+                    src.iter()
+                        .map(|&i| if i <= max_valid { i } else { 0 })
+                        .collect()
+                }
+            };
+
+            regions.push(crate::encode::EncodeRegion::from_indexed(
+                region_ref.x.saturating_add(window_x),
+                region_ref.y.saturating_add(window_y),
+                region.width,
+                region.height,
+                indices,
+                palette,
+            ));
+        }
+
+        if regions.is_empty() {
+            None
+        } else {
+            Some(regions)
+        }
+    }
+
     fn apply_region(&mut self, rcs: RegionComposition) {
         let pixels_needed = (rcs.width as usize).saturating_mul(rcs.height as usize);
         if pixels_needed == 0 || pixels_needed > MAX_DVB_BITMAP_PIXELS {

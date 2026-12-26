@@ -10,7 +10,8 @@ use std::fmt::Write;
 
 use super::{
     ColconBand, DitherMode, EncodeCue, EncodeError, EncodeRegion, PixelBuffer, TimelineMode,
-    build_global_vobsub_palette, composite_regions_to_rgba, flatten_timeline, quantize_vobsub_cue,
+    build_global_vobsub_palette_iter, composite_regions_to_rgba, flatten_timeline_cow,
+    flatten_timeline_owned, quantize_vobsub_cue,
 };
 
 /// Default maximum SPU payload size (`u16::MAX - 9 = 65,526` bytes) for safe
@@ -131,7 +132,7 @@ impl VobSubEncoder {
 
     /// Encode all queued cues into a container-ready `RawVobSubTrack` (`S_VOBSUB`).
     pub fn finish_raw_track(self) -> Result<RawVobSubTrack, EncodeError> {
-        encode_vobsub_raw_track(&self.cues, self.options)
+        encode_vobsub_raw_track_owned(self.cues, self.options)
     }
 }
 
@@ -152,7 +153,7 @@ pub fn encode_vobsub_raw_track(
 ) -> Result<RawVobSubTrack, EncodeError> {
     validate_options(&options)?;
 
-    let normalized = flatten_timeline(
+    let normalized = flatten_timeline_cow(
         cues,
         options.screen_width,
         options.screen_height,
@@ -161,10 +162,38 @@ pub fn encode_vobsub_raw_track(
 
     let palette = options
         .palette
-        .unwrap_or_else(|| build_global_vobsub_palette(&normalized));
+        .unwrap_or_else(|| build_global_vobsub_palette_iter(normalized.iter().map(|c| c.as_ref())));
 
-    let mut packets = Vec::with_capacity(normalized.len());
-    for cue in &normalized {
+    encode_normalized_vobsub_cues(normalized.iter().map(|c| c.as_ref()), palette, &options)
+}
+
+fn encode_vobsub_raw_track_owned(
+    cues: Vec<EncodeCue>,
+    options: VobSubEncodeOptions,
+) -> Result<RawVobSubTrack, EncodeError> {
+    validate_options(&options)?;
+
+    let normalized = flatten_timeline_owned(
+        cues,
+        options.screen_width,
+        options.screen_height,
+        options.timeline_mode,
+    )?;
+
+    let palette = options
+        .palette
+        .unwrap_or_else(|| build_global_vobsub_palette_iter(normalized.iter()));
+
+    encode_normalized_vobsub_cues(normalized.iter(), palette, &options)
+}
+
+fn encode_normalized_vobsub_cues<'a>(
+    cues: impl ExactSizeIterator<Item = &'a EncodeCue>,
+    palette: [[u8; 3]; 16],
+    options: &VobSubEncodeOptions,
+) -> Result<RawVobSubTrack, EncodeError> {
+    let mut packets = Vec::with_capacity(cues.len());
+    for cue in cues {
         let Some((x, y, width, height, rgba)) = (if cue.regions.len() == 1 {
             prepare_single_region_bitmap(
                 &cue.regions[0],
@@ -410,7 +439,7 @@ fn prepare_cue_bitmap(
     let mut height = region.height;
     let mut rgba = match region.pixels {
         PixelBuffer::Rgba(buf) => buf,
-        PixelBuffer::Indexed { .. } => region.pixels.to_rgba(),
+        other => other.to_rgba(),
     };
 
     if even_height && (height == 1 || height % 2 == 1) {
