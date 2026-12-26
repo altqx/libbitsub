@@ -112,12 +112,18 @@ export class PgsParser {
   feed(data: Uint8Array): number {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
+      const previousCount = this.timestamps.length
       const added = this.parser.feed(data)
-      if (added > 0 || this.timestamps.length !== this.parser.count) {
+      if (added > 0 || previousCount !== this.parser.count) {
         // Fetch only the new entries; refetching the full history per chunk is quadratic.
-        const base = Math.min(this.timestamps.length, this.parser.count)
+        const base = Math.min(previousCount, this.parser.count)
         this.timestamps = spliceTimestamps(this.timestamps, base, this.parser.getTimestampsFrom(base))
-        this.cueMetadataCache.clear()
+        if (this.parser.count < previousCount) {
+          this.cueMetadataCache.clear()
+        } else if (previousCount > 0) {
+          // Only the previous last cue can have its endTime updated by newly appended cues.
+          this.cueMetadataCache.delete(previousCount - 1)
+        }
       }
       return added
     } catch (error) {
@@ -128,8 +134,14 @@ export class PgsParser {
   finishFeed(): number {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
+      const previousCount = this.timestamps.length
       const count = this.parser.finishFeed()
       this.timestamps = this.parser.getTimestamps()
+      if (count < previousCount) {
+        this.cueMetadataCache.clear()
+      } else if (count > previousCount && previousCount > 0) {
+        this.cueMetadataCache.delete(previousCount - 1)
+      }
       return count
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'pgs' })
@@ -377,13 +389,18 @@ export class DvbParser {
   feed(data: Uint8Array): number {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
+      const previousCount = this.timestamps.length
       const added = this.parser.feed(data)
-      if (added > 0 || this.timestamps.length !== this.parser.count) {
+      if (added > 0 || previousCount !== this.parser.count) {
         // A new cue can shorten the previous cue's end time, so refresh from there.
-        const base = Math.max(0, Math.min(this.timestamps.length, this.parser.count) - 1)
+        const base = Math.max(0, Math.min(previousCount, this.parser.count) - 1)
         this.timestamps = spliceTimestamps(this.timestamps, base, this.parser.getTimestampsFrom(base))
         this.endTimestamps = spliceTimestamps(this.endTimestamps, base, this.parser.getEndTimestampsFrom(base))
-        this.cueMetadataCache.clear()
+        if (this.parser.count < previousCount) {
+          this.cueMetadataCache.clear()
+        } else if (previousCount > 0) {
+          this.cueMetadataCache.delete(previousCount - 1)
+        }
       }
       return added
     } catch (error) {
@@ -398,7 +415,11 @@ export class DvbParser {
       const count = this.parser.finishFeed()
       this.timestamps = this.parser.getTimestamps()
       this.endTimestamps = this.parser.getEndTimestamps()
-      if (count !== previousCount) this.cueMetadataCache.clear()
+      if (count < previousCount) {
+        this.cueMetadataCache.clear()
+      } else if (count > previousCount && previousCount > 0) {
+        this.cueMetadataCache.delete(previousCount - 1)
+      }
       return count
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'dvb' })
