@@ -16,11 +16,7 @@ pub fn init() {
 }
 
 fn timestamps_to_array(timestamps: Vec<f64>) -> Float64Array {
-    let arr = Float64Array::new_with_length(timestamps.len() as u32);
-    for (index, timestamp) in timestamps.into_iter().enumerate() {
-        arr.set_index(index as u32, timestamp);
-    }
-    arr
+    Float64Array::from(timestamps.as_slice())
 }
 
 /// PGS subtitle parser and renderer exposed to JavaScript.
@@ -38,8 +34,8 @@ impl PgsParser {
         }
     }
 
-    pub fn parse(&mut self, data: &[u8]) -> usize {
-        self.inner.parse(data)
+    pub fn parse(&mut self, data: Vec<u8>) -> usize {
+        self.inner.parse_owned(data)
     }
 
     pub fn reset(&mut self) {
@@ -196,6 +192,39 @@ impl SubtitleFrame {
     #[wasm_bindgen(getter, js_name = compositionCount)]
     pub fn composition_count(&self) -> usize {
         self.inner.composition_count()
+    }
+
+    #[wasm_bindgen(js_name = getCompositionCount)]
+    pub fn get_composition_count(&self) -> usize {
+        self.inner.compositions.len()
+    }
+
+    #[wasm_bindgen(js_name = getCompositionX)]
+    pub fn get_composition_x(&self, index: usize) -> u16 {
+        self.inner.compositions.get(index).map_or(0, |c| c.x)
+    }
+
+    #[wasm_bindgen(js_name = getCompositionY)]
+    pub fn get_composition_y(&self, index: usize) -> u16 {
+        self.inner.compositions.get(index).map_or(0, |c| c.y)
+    }
+
+    #[wasm_bindgen(js_name = getCompositionWidth)]
+    pub fn get_composition_width(&self, index: usize) -> u16 {
+        self.inner.compositions.get(index).map_or(0, |c| c.width)
+    }
+
+    #[wasm_bindgen(js_name = getCompositionHeight)]
+    pub fn get_composition_height(&self, index: usize) -> u16 {
+        self.inner.compositions.get(index).map_or(0, |c| c.height)
+    }
+
+    #[wasm_bindgen(js_name = getCompositionRgba)]
+    pub fn get_composition_rgba(&self, index: usize) -> Uint8Array {
+        self.inner.compositions.get(index).map_or_else(
+            || Uint8Array::new_with_length(0),
+            |c| Uint8Array::from(&c.rgba[..]),
+        )
     }
 
     #[wasm_bindgen(js_name = getComposition)]
@@ -575,10 +604,10 @@ impl SubtitleRenderer {
     }
 
     #[wasm_bindgen(js_name = loadPgs)]
-    pub fn load_pgs(&mut self, data: &[u8]) -> usize {
+    pub fn load_pgs(&mut self, data: Vec<u8>) -> usize {
         self.dispose();
         let mut parser = core::PgsParser::new();
-        let count = parser.parse(data);
+        let count = parser.parse_owned(data);
         self.pgs_parser = Some(parser);
         self.format = Some(SubtitleFormat::Pgs);
         count
