@@ -317,6 +317,272 @@ pub(crate) fn apply_deband_reference(
     output
 }
 
+/// Apply the debanding filter to a tightly cropped RGBA sub-rectangle while
+/// producing bit-exact results with full-frame `apply_deband`.
+///
+/// Uses original full-frame coordinates `(crop_x + cx, crop_y + cy)` for the
+/// deterministic offset hash and clamping, and returns `outside_color` for any
+/// reference sample that falls outside the tight opaque bounding box (valid
+/// whenever all transparent pixels outside the tight box share `outside_color`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_deband_cropped(
+    rgba: &[u8],
+    crop_w: usize,
+    crop_h: usize,
+    full_w: usize,
+    full_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    outside_color: [u8; 4],
+    config: &DebandConfig,
+) -> Vec<u8> {
+    if !config.enabled || crop_w == 0 || crop_h == 0 || full_w == 0 || full_h == 0 {
+        return rgba.to_vec();
+    }
+
+    let Some(pixel_count) = crop_w.checked_mul(crop_h) else {
+        return rgba.to_vec();
+    };
+    let Some(expected_len) = pixel_count.checked_mul(4) else {
+        return rgba.to_vec();
+    };
+    if rgba.len() < expected_len {
+        return rgba.to_vec();
+    }
+
+    let threshold = config.threshold;
+    if threshold.is_nan() || threshold <= 0.0 {
+        return apply_deband_cropped_reference(
+            rgba,
+            crop_w,
+            crop_h,
+            full_w,
+            full_h,
+            crop_x,
+            crop_y,
+            outside_color,
+            config,
+        );
+    }
+
+    let rgba = &rgba[..expected_len];
+    let mut output = rgba.to_vec();
+
+    let range = config.range as i32;
+    let span = range.saturating_mul(2).saturating_add(1).max(1) as u32;
+    let barrett_m: u64 = if span <= 65_536 {
+        (1u64 << 32).div_ceil(span as u64)
+    } else {
+        0
+    };
+
+    let t2 = threshold * 0.75;
+    let thresh_ceil: i32 = if threshold >= 256.0 {
+        256
+    } else {
+        threshold.ceil() as i32
+    };
+    let mid_thresh_2x_ceil: i32 = if t2 * 2.0 >= 512.0 {
+        512
+    } else {
+        (t2 * 2.0).ceil() as i32
+    };
+    let fast_full_blend_max: i32 = (threshold * 0.49).floor() as i32;
+
+    let seed_term = config.seed.wrapping_mul(0x9E37_79B9);
+    let max_fx = full_w - 1;
+    let max_fy = full_h - 1;
+    let crop_x_end = crop_x + crop_w;
+    let crop_y_end = crop_y + crop_h;
+    let row_bytes = crop_w * 4;
+    let outside_u = u32::from_le_bytes(outside_color);
+
+    let sample_u32 = |nx: usize, ny: usize| -> u32 {
+        if nx >= crop_x && nx < crop_x_end && ny >= crop_y && ny < crop_y_end {
+            read_u32_le(rgba, (ny - crop_y) * row_bytes + (nx - crop_x) * 4)
+        } else {
+            outside_u
+        }
+    };
+
+    for (cy, (src_row, out_row)) in rgba
+        .chunks_exact(row_bytes)
+        .zip(output.chunks_exact_mut(row_bytes))
+        .enumerate()
+    {
+        let orig_y = crop_y + cy;
+        let row_hash = seed_term
+            .wrapping_add((orig_y as u32).wrapping_mul(0xC2B2_AE35))
+            .wrapping_add((crop_x as u32).wrapping_mul(0x85EB_CA6B));
+        let mut x_hash = row_hash;
+
+        for (cx, (src_px, out_px)) in src_row
+            .chunks_exact(4)
+            .zip(out_row.chunks_exact_mut(4))
+            .enumerate()
+        {
+            let hash = x_hash;
+            x_hash = x_hash.wrapping_add(0x85EB_CA6B);
+
+            if src_px[3] == 0 {
+                continue;
+            }
+
+            let orig_x = crop_x + cx;
+            let ox = (mod_u16(hash & 0xFFFF, span, barrett_m) - range).max(1) as usize;
+            let oy = (mod_u16(hash >> 16, span, barrett_m) - range).max(1) as usize;
+
+            let up_y = orig_y.saturating_sub(oy);
+            let dn_y = (orig_y + oy).min(max_fy);
+            let lt_x = orig_x.saturating_sub(ox);
+            let rt_x = (orig_x + ox).min(max_fx);
+
+            let src_u = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
+            let r0_u = sample_u32(orig_x, up_y);
+            let r1_u = sample_u32(orig_x, dn_y);
+            let r2_u = sample_u32(lt_x, orig_y);
+            let r3_u = sample_u32(rt_x, orig_y);
+
+            if ((r0_u ^ src_u) | (r1_u ^ src_u) | (r2_u ^ src_u) | (r3_u ^ src_u)) & 0x00FF_FFFF
+                == 0
+            {
+                continue;
+            }
+
+            let src_b = src_u.to_le_bytes();
+            let r0_b = r0_u.to_le_bytes();
+            let r1_b = r1_u.to_le_bytes();
+            let r2_b = r2_u.to_le_bytes();
+            let r3_b = r3_u.to_le_bytes();
+
+            for c in 0..3 {
+                let s = src_b[c] as i32;
+                let r0 = r0_b[c] as i32;
+                let r1 = r1_b[c] as i32;
+                let r2 = r2_b[c] as i32;
+                let r3 = r3_b[c] as i32;
+
+                let max_dif_i = (r0 - s)
+                    .abs()
+                    .max((r1 - s).abs())
+                    .max((r2 - s).abs())
+                    .max((r3 - s).abs());
+
+                if max_dif_i == 0 || max_dif_i >= thresh_ceil {
+                    continue;
+                }
+
+                let sum_v = r0 + r1;
+                let sum_h = r2 + r3;
+                let sum_all = sum_v + sum_h;
+
+                if sum_all == s * 4 {
+                    continue;
+                }
+
+                if max_dif_i <= fast_full_blend_max {
+                    out_px[c] = (sum_all >> 2) as u8;
+                    continue;
+                }
+
+                let mid_v_2x = (sum_v - s * 2).abs();
+                if mid_v_2x >= mid_thresh_2x_ceil {
+                    continue;
+                }
+                let mid_h_2x = (sum_h - s * 2).abs();
+                if mid_h_2x >= mid_thresh_2x_ceil {
+                    continue;
+                }
+
+                let s_f = s as f32;
+                let avg = (sum_all as f32) * 0.25;
+                let avg_dif = (avg - s_f).abs();
+                let max_dif = max_dif_i as f32;
+                let mid_v = (mid_v_2x as f32) * 0.5;
+                let mid_h = (mid_h_2x as f32) * 0.5;
+
+                let f1 = (3.0 * (1.0 - avg_dif / threshold)).clamp(0.0, 1.0);
+                let f2 = (3.0 * (1.0 - max_dif / threshold)).clamp(0.0, 1.0);
+                let f3 = (3.0 * (1.0 - mid_v / t2)).clamp(0.0, 1.0);
+                let f4 = (3.0 * (1.0 - mid_h / t2)).clamp(0.0, 1.0);
+
+                let prod = f1 * f2 * f3 * f4;
+                if prod <= 0.0 {
+                    continue;
+                }
+                if prod >= 1.0 {
+                    out_px[c] = (sum_all >> 2) as u8;
+                } else {
+                    let factor = prod.powf(0.1);
+                    let blended = s_f + (avg - s_f) * factor;
+                    out_px[c] = blended.clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_deband_cropped_reference(
+    rgba: &[u8],
+    crop_w: usize,
+    crop_h: usize,
+    full_w: usize,
+    full_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    outside_color: [u8; 4],
+    config: &DebandConfig,
+) -> Vec<u8> {
+    let mut output = vec![0u8; rgba.len()];
+    let range = config.range as i32;
+    let max_fx = full_w as i32 - 1;
+    let max_fy = full_h as i32 - 1;
+    let crop_x_end = crop_x + crop_w;
+    let crop_y_end = crop_y + crop_h;
+
+    let sample_at = |orig_x: usize, orig_y: usize, dx: i32, dy: i32| -> [u8; 4] {
+        let nx = (orig_x as i32 + dx).clamp(0, max_fx) as usize;
+        let ny = (orig_y as i32 + dy).clamp(0, max_fy) as usize;
+        if nx >= crop_x && nx < crop_x_end && ny >= crop_y && ny < crop_y_end {
+            let idx = ((ny - crop_y) * crop_w + (nx - crop_x)) * 4;
+            read_pixel(rgba, idx)
+        } else {
+            outside_color
+        }
+    };
+
+    for cy in 0..crop_h {
+        let orig_y = crop_y + cy;
+        let row_base = cy * crop_w;
+        for cx in 0..crop_w {
+            let idx = (row_base + cx) * 4;
+            let src = read_pixel(rgba, idx);
+
+            if src[3] == 0 {
+                write_pixel(&mut output, idx, src);
+                continue;
+            }
+
+            let orig_x = crop_x + cx;
+            let (ox, oy) = sample_offset(config.seed, orig_x as u32, orig_y as u32, range);
+
+            let refs = [
+                sample_at(orig_x, orig_y, 0, -oy), // up
+                sample_at(orig_x, orig_y, 0, oy),  // down
+                sample_at(orig_x, orig_y, -ox, 0), // left
+                sample_at(orig_x, orig_y, ox, 0),  // right
+            ];
+
+            let blended = blend_deband(src, refs, config.threshold);
+            write_pixel(&mut output, idx, blended);
+        }
+    }
+
+    output
+}
 #[inline]
 fn read_pixel(rgba: &[u8], idx: usize) -> [u8; 4] {
     [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]

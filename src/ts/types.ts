@@ -425,6 +425,8 @@ export interface FrameData {
   width: number
   height: number
   compositions: CompositionData[]
+  /** True when WASM already cropped transparent margins from every composition. */
+  preTrimmed?: boolean
 }
 
 /** Metadata describing a worker OffscreenCanvas session. */

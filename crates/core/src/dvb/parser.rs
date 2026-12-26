@@ -541,6 +541,26 @@ impl DvbParser {
         self.cached_context.as_ref()?.compose_indexed()
     }
 
+    /// Render subtitle at the given index with tight transparent-margin cropping
+    /// performed directly on the indexed region planes before RGBA expansion.
+    pub fn render_cropped_at_index(&mut self, index: usize) -> Option<DvbFrame> {
+        self.last_render_issue = None;
+
+        let Some(&cue) = self.cues.get(index) else {
+            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+            return None;
+        };
+
+        if cue.composition_count == 0 {
+            return None;
+        }
+
+        let boundary_index = self.find_boundary_index(index);
+        self.ensure_context_for_index(boundary_index, index);
+
+        self.cached_context.as_ref()?.compose_frame_cropped()
+    }
+
     pub fn render_at_timestamp(&mut self, time_seconds: f64) -> Option<DvbFrame> {
         let index = self.find_index_at_timestamp(time_seconds * 1000.0);
         if index < 0 {
@@ -1914,5 +1934,27 @@ mod tests {
 
         assert_eq!(parser.feed(&valid_pes), 1);
         assert!(parser.render_at_index(0).is_some());
+    }
+
+    #[test]
+    fn lazy_dvb_render_cropped_trims_transparent_margins_and_matches_full() {
+        let payload = build_simple_display_set();
+        let framed = encode_dv_frame(180_000, &payload);
+
+        let mut parser = DvbParser::new();
+        assert_eq!(parser.parse(&framed), 1);
+
+        let full = parser.render_at_index(0).expect("full frame");
+        let cropped = parser.render_cropped_at_index(0).expect("cropped frame");
+        assert_eq!((cropped.width, cropped.height), (full.width, full.height));
+        assert_eq!(cropped.compositions.len(), 1);
+        // Region is 4x2 at (10, 20); only the first 2 columns (indices 1, 2) are non-transparent.
+        let c = &cropped.compositions[0];
+        assert_eq!((c.x, c.y, c.width, c.height), (10, 20, 2, 2));
+        for row in 0..2usize {
+            let full_row = &full.compositions[0].rgba[row * 4 * 4..row * 4 * 4 + 2 * 4];
+            let crop_row = &c.rgba[row * 2 * 4..(row + 1) * 2 * 4];
+            assert_eq!(crop_row, full_row);
+        }
     }
 }

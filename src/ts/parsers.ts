@@ -33,13 +33,16 @@ import {
 import { renderFrameData } from './frame-export'
 import { initWasm } from './wasm'
 import { getWasm } from './wasm'
-import {
-  detectSubtitleFormat,
-  getSubtitleBounds,
-  isMksSource,
-  spliceTimestamps,
-  trimTransparentImageData
-} from './utils'
+import { detectSubtitleFormat, getSubtitleBounds, isMksSource, spliceTimestamps } from './utils'
+
+function rgbaToImageData(rgba: Uint8Array, width: number, height: number): ImageData {
+  if (rgba.buffer instanceof ArrayBuffer) {
+    return new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength), width, height)
+  }
+  const copy = new Uint8ClampedArray(rgba.byteLength)
+  copy.set(rgba)
+  return new ImageData(copy, width, height)
+}
 
 const CUE_METADATA_CACHE_LIMIT = 256
 
@@ -304,7 +307,7 @@ export class PgsParser {
   private convertFrame(frame: SubtitleFrame): SubtitleData {
     try {
       const compositionData: SubtitleCompositionData[] = []
-      const count = frame.getCompositionCount()
+      const count = typeof frame.getCompositionCount === 'function' ? frame.getCompositionCount() : frame.compositionCount
 
       for (let i = 0; i < count; i++) {
         const width = frame.getCompositionWidth(i)
@@ -332,16 +335,10 @@ export class PgsParser {
           continue
         }
 
-        const trimmed = trimTransparentImageData(rgba, width, height)
-
-        if (!trimmed) {
-          continue
-        }
-
         compositionData.push({
-          pixelData: trimmed.pixelData,
-          x: frame.getCompositionX(i) + trimmed.offsetX,
-          y: frame.getCompositionY(i) + trimmed.offsetY
+          pixelData: rgbaToImageData(rgba, width, height),
+          x: frame.getCompositionX(i),
+          y: frame.getCompositionY(i)
         })
       }
 
@@ -560,7 +557,7 @@ export class DvbParser {
   private convertFrame(frame: SubtitleFrame): SubtitleData {
     try {
       const compositionData: SubtitleCompositionData[] = []
-      const count = frame.getCompositionCount()
+      const count = typeof frame.getCompositionCount === 'function' ? frame.getCompositionCount() : frame.compositionCount
 
       for (let i = 0; i < count; i++) {
         const width = frame.getCompositionWidth(i)
@@ -587,13 +584,10 @@ export class DvbParser {
           continue
         }
 
-        const trimmed = trimTransparentImageData(rgba, width, height)
-        if (!trimmed) continue
-
         compositionData.push({
-          pixelData: trimmed.pixelData,
-          x: frame.getCompositionX(i) + trimmed.offsetX,
-          y: frame.getCompositionY(i) + trimmed.offsetY
+          pixelData: rgbaToImageData(rgba, width, height),
+          x: frame.getCompositionX(i),
+          y: frame.getCompositionY(i)
         })
       }
 
@@ -844,11 +838,25 @@ export class VobSubParserLowLevel {
    */
   private convertFrame(frame: VobSubFrame): SubtitleData {
     try {
+      const screenWidth = frame.screenWidth
+      const screenHeight = frame.screenHeight
+      const width = frame.width
+      const height = frame.height
+
+      // Clean empty frame when WASM cropped a fully transparent subtitle.
+      if (width === 0 && height === 0 && (typeof frame.getRgbaLen === 'function' ? frame.getRgbaLen() === 0 : true)) {
+        return {
+          width: screenWidth,
+          height: screenHeight,
+          compositionData: []
+        }
+      }
+
       const rgba = frame.getRgba()
-      const expectedLength = frame.width * frame.height * 4
+      const expectedLength = width * height * 4
 
       // Validate buffer size
-      if (rgba.length !== expectedLength || frame.width === 0 || frame.height === 0) {
+      if (rgba.length !== expectedLength || width === 0 || height === 0) {
         this.emitWarning(
           createSubtitleWarning(
             'INVALID_FRAME_DATA',
@@ -858,37 +866,27 @@ export class VobSubParserLowLevel {
               details: {
                 expectedLength,
                 actualLength: rgba.length,
-                width: frame.width,
-                height: frame.height
+                width,
+                height
               }
             }
           )
         )
         return {
-          width: frame.screenWidth,
-          height: frame.screenHeight,
-          compositionData: []
-        }
-      }
-
-      const trimmed = trimTransparentImageData(rgba, frame.width, frame.height)
-
-      if (!trimmed) {
-        return {
-          width: frame.screenWidth,
-          height: frame.screenHeight,
+          width: screenWidth,
+          height: screenHeight,
           compositionData: []
         }
       }
 
       return {
-        width: frame.screenWidth,
-        height: frame.screenHeight,
+        width: screenWidth,
+        height: screenHeight,
         compositionData: [
           {
-            pixelData: trimmed.pixelData,
-            x: frame.x + trimmed.offsetX,
-            y: frame.y + trimmed.offsetY
+            pixelData: rgbaToImageData(rgba, width, height),
+            x: frame.x,
+            y: frame.y
           }
         ]
       }
@@ -1244,16 +1242,10 @@ export class UnifiedSubtitleParser {
         const expectedLength = width * height * 4
 
         if (width > 0 && height > 0 && rgba.length === expectedLength) {
-          const trimmed = trimTransparentImageData(rgba, width, height)
-
-          if (!trimmed) {
-            continue
-          }
-
           compositionData.push({
-            pixelData: trimmed.pixelData,
-            x: result.getCompositionX(i) + trimmed.offsetX,
-            y: result.getCompositionY(i) + trimmed.offsetY
+            pixelData: rgbaToImageData(rgba, width, height),
+            x: result.getCompositionX(i),
+            y: result.getCompositionY(i)
           })
         } else if (width > 0 && height > 0) {
           this.emitWarning(

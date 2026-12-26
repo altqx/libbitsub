@@ -367,6 +367,18 @@ export function binarySearchTimestamp(timestamps: Float64Array, timeMs: number):
 /** Convert worker frame data to SubtitleData. */
 export function convertFrameData(frame: FrameData): SubtitleData {
   const compositionData: SubtitleCompositionData[] = frame.compositions.flatMap((comp) => {
+    if (frame.preTrimmed) {
+      const clampedPixels = toClampedView(comp.rgba)
+      if (comp.width <= 0 || comp.height <= 0 || clampedPixels.length !== comp.width * comp.height * 4) {
+        return []
+      }
+      return {
+        pixelData: new ImageData(clampedPixels as Uint8ClampedArray<ArrayBuffer>, comp.width, comp.height),
+        x: comp.x,
+        y: comp.y
+      }
+    }
+
     const trimmed = trimTransparentImageData(comp.rgba, comp.width, comp.height)
 
     if (!trimmed) return []
