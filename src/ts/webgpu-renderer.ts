@@ -16,7 +16,8 @@ struct Uniforms {
 
 struct QuadData {
   destRect: vec4f,   // x, y, w, h in pixels
-  texSize: vec4f,    // texW, texH, 0, 0
+  uvScale: vec4f,    // activeW / capW, activeH / capH, 0, 0
+  uvBounds: vec4f,   // minU, minV, maxU, maxV
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -47,20 +48,27 @@ fn vertexMain(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
   clipPos.y = -clipPos.y;  // Flip Y for canvas coordinates
 
   output.position = vec4f(clipPos, 0.0, 1.0);
-  output.texCoord = quadPos;
+  output.texCoord = quadPos * quadData.uvScale.xy;
 
   return output;
 }
 `
 
-// WGSL Fragment Shader - sample RGBA texture directly
+// WGSL Fragment Shader - sample RGBA texture clamped to active sub-rect
 const FRAGMENT_SHADER = /* wgsl */ `
 struct Uniforms {
   resolution: vec2f,
   opacity: f32,
 }
 
+struct QuadData {
+  destRect: vec4f,
+  uvScale: vec4f,
+  uvBounds: vec4f,
+}
+
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var<storage, read> quadData: QuadData;
 @group(0) @binding(2) var texSampler: sampler;
 @group(0) @binding(3) var tex: texture_2d<f32>;
 
@@ -70,17 +78,89 @@ struct FragmentInput {
 
 @fragment
 fn fragmentMain(input: FragmentInput) -> @location(0) vec4f {
-  // Sample pre-multiplied alpha texture (premultiplied on CPU upload)
-  return textureSample(tex, texSampler, input.texCoord) * uniforms.opacity;
+  // Clamp to active sub-rect texel centers so linear filtering never bleeds stale texels.
+  let uv = clamp(input.texCoord, quadData.uvBounds.xy, quadData.uvBounds.zw);
+  return textureSample(tex, texSampler, uv) * uniforms.opacity;
 }
 `
+
+const MAX_POOLED_SLOTS = 8
+const SHRINK_MIN_PIXELS = 1024 * 1024 // 4 MiB RGBA threshold before reclaiming oversized pooled textures
+const SUBTITLE_TEXTURE_FORMAT: GPUTextureFormat = 'rgba8unorm'
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
+
+function nextPooledDim(needed: number, maxDim = Number.POSITIVE_INFINITY): number {
+  let target: number
+  if (needed <= 64) target = 64
+  else if (needed <= 2048) {
+    let dim = 64
+    while (dim < needed) dim <<= 1
+    target = dim
+  } else {
+    target = (needed + 63) & ~63
+  }
+  return maxDim > 0 && Number.isFinite(maxDim) ? Math.max(needed, Math.min(maxDim, target)) : target
+}
+
+function premultiplyRgbaInto(src: Uint8ClampedArray, dst: Uint8Array): void {
+  const len = src.length
+  if (IS_LITTLE_ENDIAN && (src.byteOffset & 3) === 0 && (dst.byteOffset & 3) === 0) {
+    const pixelCount = len >>> 2
+    const src32 = new Uint32Array(src.buffer, src.byteOffset, pixelCount)
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, pixelCount)
+    for (let i = 0; i < pixelCount; i++) {
+      const px = src32[i]
+      const a = px >>> 24
+      if (a === 255) {
+        dst32[i] = px
+      } else if (a === 0) {
+        dst32[i] = 0
+      } else {
+        const r = (px & 0xff) * a + 128
+        const g = ((px >>> 8) & 0xff) * a + 128
+        const b = ((px >>> 16) & 0xff) * a + 128
+        const pr = (r + (r >>> 8)) >>> 8
+        const pg = (g + (g >>> 8)) >>> 8
+        const pb = (b + (b >>> 8)) >>> 8
+        dst32[i] = (pr | (pg << 8) | (pb << 16) | (a << 24)) >>> 0
+      }
+    }
+    return
+  }
+
+  for (let j = 0; j < len; j += 4) {
+    const a = src[j + 3]
+    if (a === 255) {
+      dst[j] = src[j]
+      dst[j + 1] = src[j + 1]
+      dst[j + 2] = src[j + 2]
+      dst[j + 3] = 255
+    } else if (a === 0) {
+      dst[j] = 0
+      dst[j + 1] = 0
+      dst[j + 2] = 0
+      dst[j + 3] = 0
+    } else {
+      const r = src[j] * a + 128
+      const g = src[j + 1] * a + 128
+      const b = src[j + 2] * a + 128
+      dst[j] = (r + (r >>> 8)) >>> 8
+      dst[j + 1] = (g + (g >>> 8)) >>> 8
+      dst[j + 2] = (b + (b >>> 8)) >>> 8
+      dst[j + 3] = a
+    }
+  }
+}
 
 interface TextureInfo {
   texture: GPUTexture
   view: GPUTextureView
+  capacityWidth: number
+  capacityHeight: number
+  hasRenderAttachment: boolean
   width: number
   height: number
-  /** Reference to the last uploaded source pixel data – used to skip redundant premultiplication + re-upload. */
+  /** Reference to the last uploaded source pixel data – used to skip redundant upload. */
   sourceData: Uint8ClampedArray | null
   /** Cached bind group – valid as long as texture view and quad buffer haven't changed. */
   bindGroup: GPUBindGroup | null
@@ -107,14 +187,21 @@ export class WebGPURenderer {
   // Uniform buffer for resolution
   uniformBuffer: GPUBuffer | null = null
 
-  // Quad data buffers (one per composition)
-  quadDataBuffers: GPUBuffer[] = []
+  // Quad data buffers (one per pooled composition slot)
+  quadDataBuffers: (GPUBuffer | undefined)[] = []
 
-  // Textures for compositions
-  textures: TextureInfo[] = []
+  // Textures for compositions (pooled by slot)
+  textures: (TextureInfo | undefined)[] = []
   pendingDestroyTextures: GPUTexture[] = []
 
   format: GPUTextureFormat = 'bgra8unorm'
+
+  // Preallocated scratch buffers (zero per-frame JS TypedArray allocations)
+  private readonly uniformScratch = new Float32Array(4)
+  private readonly quadDataScratch = new Float32Array(12)
+  private premulScratch: Uint8Array | null = null
+  private _copyExternalImageSupported = false
+  private _maxTextureDimension2D = Number.POSITIVE_INFINITY
 
   private _canvas: HTMLCanvasElement | null = null
   private _initPromise: Promise<void> | null = null
@@ -161,8 +248,20 @@ export class WebGPURenderer {
       throw new Error('No WebGPU adapter found')
     }
 
-    this.device = await adapter.requestDevice()
+    const device = await adapter.requestDevice()
+    this.device = device
     this.format = navigator.gpu.getPreferredCanvasFormat()
+    this._copyExternalImageSupported = typeof device.queue?.copyExternalImageToTexture === 'function'
+    const maxDim = device.limits?.maxTextureDimension2D
+    this._maxTextureDimension2D =
+      typeof maxDim === 'number' && Number.isFinite(maxDim) && maxDim > 0 ? maxDim : Number.POSITIVE_INFINITY
+
+    if (device.lost && typeof device.lost.then === 'function') {
+      void device.lost.then(() => {
+        if (this.device !== device) return
+        this._resetDeviceResources()
+      })
+    }
 
     // Create shader modules
     const vertexModule = this.device.createShaderModule({
@@ -200,7 +299,7 @@ export class WebGPURenderer {
         },
         {
           binding: 1,
-          visibility: GPUShaderStage.VERTEX,
+          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
           buffer: { type: 'read-only-storage' }
         },
         {
@@ -293,7 +392,11 @@ export class WebGPURenderer {
     }
 
     // Update uniform buffer with resolution
-    this.device.queue.writeBuffer(this.uniformBuffer!, 0, new Float32Array([width, height, 1, 0]))
+    this.uniformScratch[0] = width
+    this.uniformScratch[1] = height
+    this.uniformScratch[2] = 1
+    this.uniformScratch[3] = 0
+    this.device.queue.writeBuffer(this.uniformBuffer!, 0, this.uniformScratch)
   }
 
   /**
@@ -308,24 +411,87 @@ export class WebGPURenderer {
     this._lastCanvasWidth = width
     this._lastCanvasHeight = height
 
-    this.device.queue.writeBuffer(this.uniformBuffer!, 0, new Float32Array([width, height, 1, 0]))
+    this.uniformScratch[0] = width
+    this.uniformScratch[1] = height
+    this.uniformScratch[2] = 1
+    this.uniformScratch[3] = 0
+    this.device.queue.writeBuffer(this.uniformBuffer!, 0, this.uniformScratch)
   }
 
-  private createTextureInfo(width: number, height: number): TextureInfo {
+  private createTextureInfo(capacityWidth: number, capacityHeight: number, forCopyExternalImage: boolean): TextureInfo {
+    // copyExternalImageToTexture requires RENDER_ATTACHMENT in the WebGPU spec;
+    // writeTexture-only sampled textures omit RENDER_ATTACHMENT.
+    const usage = forCopyExternalImage
+      ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
+      : GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+
     const texture = this.device!.createTexture({
-      size: [width, height],
-      format: this.format,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
+      size: [capacityWidth, capacityHeight],
+      format: SUBTITLE_TEXTURE_FORMAT,
+      usage
     })
 
     return {
       texture,
       view: texture.createView(),
-      width,
-      height,
+      capacityWidth,
+      capacityHeight,
+      hasRenderAttachment: forCopyExternalImage,
+      width: 0,
+      height: 0,
       sourceData: null,
       bindGroup: null
     }
+  }
+
+  private ensureTexture(index: number, width: number, height: number, wantCopyExternalImage: boolean): TextureInfo {
+    const existing = this.textures[index]
+    let shrink = false
+
+    if (existing) {
+      const fits =
+        existing.capacityWidth >= width &&
+        existing.capacityHeight >= height &&
+        (!wantCopyExternalImage || existing.hasRenderAttachment)
+      const existingPixels = existing.capacityWidth * existing.capacityHeight
+      const neededPixels = width * height
+      shrink = existingPixels > SHRINK_MIN_PIXELS && existingPixels > neededPixels * 4
+      if (fits && !shrink) {
+        return existing
+      }
+      this.pendingDestroyTextures.push(existing.texture)
+    }
+
+    // Grow monotonically on both axes so width/height fluctuations don't thrash reallocation.
+    const targetW = nextPooledDim(width, this._maxTextureDimension2D)
+    const targetH = nextPooledDim(height, this._maxTextureDimension2D)
+    const capacityWidth = existing && !shrink ? Math.max(existing.capacityWidth, targetW) : targetW
+    const capacityHeight = existing && !shrink ? Math.max(existing.capacityHeight, targetH) : targetH
+
+    const next = this.createTextureInfo(capacityWidth, capacityHeight, wantCopyExternalImage)
+    this.textures[index] = next
+    return next
+  }
+
+  private ensureQuadBuffer(index: number): GPUBuffer {
+    let buffer = this.quadDataBuffers[index]
+    if (!buffer) {
+      buffer = this.device!.createBuffer({
+        size: 48, // 3 x vec4f (destRect, uvScale, uvBounds)
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      })
+      this.quadDataBuffers[index] = buffer
+    }
+    return buffer
+  }
+
+  private getPremulScratch(byteLength: number): Uint8Array {
+    if (!this.premulScratch || this.premulScratch.byteLength < byteLength) {
+      this.premulScratch = new Uint8Array(byteLength)
+    }
+    return this.premulScratch.byteLength === byteLength
+      ? this.premulScratch
+      : this.premulScratch.subarray(0, byteLength)
   }
 
   /**
@@ -352,11 +518,11 @@ export class WebGPURenderer {
       return
     }
 
-    this.device.queue.writeBuffer(
-      this.uniformBuffer!,
-      0,
-      new Float32Array([this._canvas!.width, this._canvas!.height, opacity, 0])
-    )
+    this.uniformScratch[0] = this._canvas.width
+    this.uniformScratch[1] = this._canvas.height
+    this.uniformScratch[2] = opacity
+    this.uniformScratch[3] = 0
+    this.device.queue.writeBuffer(this.uniformBuffer!, 0, this.uniformScratch)
 
     const commandEncoder = this.device.createCommandEncoder()
 
@@ -374,19 +540,6 @@ export class WebGPURenderer {
 
     renderPass.setPipeline(this.pipeline)
 
-    // Grow buffers if needed
-    while (this.textures.length < compositions.length) {
-      this.textures.push(this.createTextureInfo(64, 64))
-    }
-    while (this.quadDataBuffers.length < compositions.length) {
-      this.quadDataBuffers.push(
-        this.device.createBuffer({
-          size: 32, // 2 x vec4f
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-        })
-      )
-    }
-
     // Render each composition
     for (let i = 0; i < compositions.length; i++) {
       const comp = compositions[i]
@@ -395,44 +548,48 @@ export class WebGPURenderer {
 
       if (width <= 0 || height <= 0) continue
 
-      let texInfo = this.textures[i]!
+      const colorSpace = (pixelData as { colorSpace?: string }).colorSpace
+      const isSrgbImageData = !colorSpace || colorSpace === 'srgb'
+      const canCopyExternal =
+        this._copyExternalImageSupported &&
+        isSrgbImageData &&
+        typeof ImageData !== 'undefined' &&
+        pixelData instanceof ImageData
 
-      // Recreate texture if size changed; clear cached bind group and source reference
-      if (texInfo.width !== width || texInfo.height !== height) {
-        this.pendingDestroyTextures.push(texInfo.texture)
-        texInfo = this.createTextureInfo(width, height)
-        this.textures[i] = texInfo
-      }
+      const texInfo = this.ensureTexture(i, width, height, canCopyExternal)
+      const quadBuffer = this.ensureQuadBuffer(i)
 
-      // Only premultiply and re-upload when the source ImageData buffer has changed
-      if (texInfo.sourceData !== data) {
-        const uploadData = new Uint8Array(data.length)
-        if (this.format === 'bgra8unorm') {
-          for (let j = 0; j < data.length; j += 4) {
-            const a = data[j + 3]
-            const af = a / 255
-            uploadData[j] = (data[j + 2] * af + 0.5) | 0 // B <- R * a
-            uploadData[j + 1] = (data[j + 1] * af + 0.5) | 0 // G
-            uploadData[j + 2] = (data[j] * af + 0.5) | 0 // R <- B * a
-            uploadData[j + 3] = a
-          }
-        } else {
-          for (let j = 0; j < data.length; j += 4) {
-            const a = data[j + 3]
-            const af = a / 255
-            uploadData[j] = (data[j] * af + 0.5) | 0
-            uploadData[j + 1] = (data[j + 1] * af + 0.5) | 0
-            uploadData[j + 2] = (data[j + 2] * af + 0.5) | 0
-            uploadData[j + 3] = a
+      // Only upload when the source ImageData buffer or dimensions changed
+      if (texInfo.sourceData !== data || texInfo.width !== width || texInfo.height !== height) {
+        let uploadedViaExternal = false
+        if (canCopyExternal) {
+          try {
+            this.device.queue.copyExternalImageToTexture(
+              { source: pixelData },
+              { texture: texInfo.texture, premultipliedAlpha: true },
+              { width, height }
+            )
+            uploadedViaExternal = true
+          } catch {
+            // Browser does not support ImageData in copyExternalImageToTexture; fall back permanently.
+            this._copyExternalImageSupported = false
           }
         }
-        this.device.queue.writeTexture(
-          { texture: texInfo.texture },
-          uploadData,
-          { bytesPerRow: width * 4 },
-          { width, height }
-        )
+
+        if (!uploadedViaExternal) {
+          const uploadData = this.getPremulScratch(data.length)
+          premultiplyRgbaInto(data, uploadData)
+          this.device.queue.writeTexture(
+            { texture: texInfo.texture },
+            uploadData as Uint8Array<ArrayBuffer>,
+            { bytesPerRow: width * 4 },
+            { width, height }
+          )
+        }
+
         texInfo.sourceData = data
+        texInfo.width = width
+        texInfo.height = height
       }
 
       // Calculate scaled position and size
@@ -441,24 +598,31 @@ export class WebGPURenderer {
       const adjustedX = x * scaleX + shiftX
       const adjustedY = y * scaleY + shiftY
 
-      // Update quad data buffer
-      const quadData = new Float32Array([
-        // destRect
-        adjustedX,
-        adjustedY,
-        scaledWidth,
-        scaledHeight,
-        // texSize
-        width,
-        height,
-        0,
-        0
-      ])
+      const invCapW = 1 / texInfo.capacityWidth
+      const invCapH = 1 / texInfo.capacityHeight
+      const minU = 0.5 * invCapW
+      const minV = 0.5 * invCapH
+      const maxU = Math.max(minU, (width - 0.5) * invCapW)
+      const maxV = Math.max(minV, (height - 0.5) * invCapH)
 
-      const quadBuffer = this.quadDataBuffers[i]!
+      // Update quad data buffer using reusable scratch array
+      const quadData = this.quadDataScratch
+      quadData[0] = adjustedX
+      quadData[1] = adjustedY
+      quadData[2] = scaledWidth
+      quadData[3] = scaledHeight
+      quadData[4] = width * invCapW
+      quadData[5] = height * invCapH
+      quadData[6] = 0
+      quadData[7] = 0
+      quadData[8] = minU
+      quadData[9] = minV
+      quadData[10] = maxU
+      quadData[11] = maxV
+
       this.device.queue.writeBuffer(quadBuffer, 0, quadData)
 
-      // Reuse cached bind group; it is only invalidated when the texture is recreated (size change)
+      // Reuse cached bind group; only invalidated when the pooled texture is reallocated
       if (!texInfo.bindGroup) {
         texInfo.bindGroup = this.device.createBindGroup({
           layout: this.bindGroupLayout!,
@@ -484,18 +648,19 @@ export class WebGPURenderer {
     }
     this.pendingDestroyTextures = []
 
-    // Free GPU resources in slots beyond the current composition count
-    if (this.textures.length > compositions.length) {
-      for (let i = compositions.length; i < this.textures.length; i++) {
-        this.textures[i].texture.destroy()
+    // Retain up to MAX_POOLED_SLOTS textures/buffers across 2<->1 composition oscillations
+    const keepSlots = Math.max(compositions.length, MAX_POOLED_SLOTS)
+    if (this.textures.length > keepSlots) {
+      for (let i = keepSlots; i < this.textures.length; i++) {
+        this.textures[i]?.texture.destroy()
       }
-      this.textures.length = compositions.length
+      this.textures.length = keepSlots
     }
-    if (this.quadDataBuffers.length > compositions.length) {
-      for (let i = compositions.length; i < this.quadDataBuffers.length; i++) {
-        this.quadDataBuffers[i].destroy()
+    if (this.quadDataBuffers.length > keepSlots) {
+      for (let i = keepSlots; i < this.quadDataBuffers.length; i++) {
+        this.quadDataBuffers[i]?.destroy()
       }
-      this.quadDataBuffers.length = compositions.length
+      this.quadDataBuffers.length = keepSlots
     }
   }
 
@@ -554,11 +719,7 @@ export class WebGPURenderer {
       // Must copy in the same turn as the draw; awaiting first would present the swapchain.
       const sourceTexture = this.context.getCurrentTexture()
       const encoder = this.device.createCommandEncoder()
-      encoder.copyTextureToBuffer(
-        { texture: sourceTexture },
-        { buffer: readBuffer, bytesPerRow },
-        { width, height }
-      )
+      encoder.copyTextureToBuffer({ texture: sourceTexture }, { buffer: readBuffer, bytesPerRow }, { width, height })
       this.device.queue.submit([encoder.finish()])
       // mapAsync is safe after the copy has been encoded/submitted.
       await readBuffer.mapAsync(GPUMapMode.READ)
@@ -612,33 +773,43 @@ export class WebGPURenderer {
     return this._initialized
   }
 
+  private _resetDeviceResources(): void {
+    this.textures = []
+    this.pendingDestroyTextures = []
+    this.quadDataBuffers = []
+    this.uniformBuffer = null
+    this.pipeline = null
+    this.sampler = null
+    this.bindGroupLayout = null
+    this.premulScratch = null
+    this.device = null
+    this.context = null
+    this._initialized = false
+    this._initPromise = null
+    this._copyExternalImageSupported = false
+    this._maxTextureDimension2D = Number.POSITIVE_INFINITY
+  }
+
   /**
    * Destroy all resources.
    */
   destroy(): void {
     for (const tex of this.textures) {
-      tex.texture.destroy()
+      tex?.texture.destroy()
     }
-    this.textures = []
-
     for (const tex of this.pendingDestroyTextures) {
       tex.destroy()
     }
-    this.pendingDestroyTextures = []
-
     this.uniformBuffer?.destroy()
     for (const buf of this.quadDataBuffers) {
-      buf.destroy()
+      buf?.destroy()
     }
-    this.quadDataBuffers = []
 
-    this.device?.destroy()
-    this.device = null
-    this.context = null
+    const device = this.device
+    this._resetDeviceResources()
     this._canvas = null
-    this._initialized = false
-    this._initPromise = null
     this._lastCanvasWidth = 0
     this._lastCanvasHeight = 0
+    device?.destroy()
   }
 }

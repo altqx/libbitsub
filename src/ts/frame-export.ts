@@ -157,6 +157,7 @@ function normalizeRenderedFrame(
 
 /** Default output area limit, matching the per-frame limit of the parsers. */
 const DEFAULT_MAX_EXPORT_PIXELS = 16_777_216
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
 
 /** Compose a subtitle frame into RGBA pixels. */
 export function renderFrameData(
@@ -185,6 +186,13 @@ export function renderFrameData(
     throw new RangeError(`Subtitle frame export of ${targetWidth}x${targetHeight} exceeds the ${maxPixels} pixel limit`)
   }
   const output = new Uint8ClampedArray(targetWidth * targetHeight * 4)
+  const dst32 = IS_LITTLE_ENDIAN ? new Uint32Array(output.buffer, output.byteOffset, targetWidth * targetHeight) : null
+
+  let drawnMinX = targetWidth
+  let drawnMinY = targetHeight
+  let drawnMaxX = 0
+  let drawnMaxY = 0
+  let hasDrawn = false
 
   for (const composition of frame.compositionData) {
     const src = composition.pixelData.data
@@ -202,16 +210,96 @@ export function renderFrameData(
 
     if (startX >= endX || startY >= endY) continue
 
-    for (let y = startY; y < endY; y += 1) {
-      const srcY = y - dstY
+    const rowWidth = endX - startX
+    const disjointFromDrawn =
+      !hasDrawn || endX <= drawnMinX || startX >= drawnMaxX || endY <= drawnMinY || startY >= drawnMaxY
 
-      for (let x = startX; x < endX; x += 1) {
-        const srcX = x - dstX
-        const srcIndex = (srcY * srcWidth + srcX) * 4
-        const dstIndex = (y * targetWidth + x) * 4
-        blendSourceOver(output, dstIndex, src, srcIndex)
+    if (dst32 && (src.byteOffset & 3) === 0 && src.byteLength >= srcWidth * srcHeight * 4) {
+      const src32 = new Uint32Array(src.buffer, src.byteOffset, srcWidth * srcHeight)
+
+      if (disjointFromDrawn) {
+        // Fast path into empty destination: copy non-transparent 32-bit pixels directly
+        // while keeping transparent pixels zeroed to match blendSourceOver bit-for-bit.
+        if (startX === 0 && endX === targetWidth && dstX === 0 && srcWidth === targetWidth) {
+          let s = (startY - dstY) * srcWidth
+          let d = startY * targetWidth
+          const dEnd = endY * targetWidth
+          for (; d < dEnd; d += 1, s += 1) {
+            const spx = src32[s]
+            if (spx >= 0x01000000) dst32[d] = spx
+          }
+        } else {
+          for (let y = startY; y < endY; y += 1) {
+            let s = (y - dstY) * srcWidth + (startX - dstX)
+            let d = y * targetWidth + startX
+            const dEnd = d + rowWidth
+            for (; d < dEnd; d += 1, s += 1) {
+              const spx = src32[s]
+              if (spx >= 0x01000000) dst32[d] = spx
+            }
+          }
+        }
+      } else {
+        for (let y = startY; y < endY; y += 1) {
+          let s = (y - dstY) * srcWidth + (startX - dstX)
+          let d = y * targetWidth + startX
+          const dEnd = d + rowWidth
+          for (; d < dEnd; d += 1, s += 1) {
+            const spx = src32[s]
+            if (spx < 0x01000000) continue
+            if (spx >= 0xff000000) {
+              dst32[d] = spx
+              continue
+            }
+            const dpx = dst32[d]
+            if (dpx < 0x01000000) {
+              dst32[d] = spx
+              continue
+            }
+
+            const srcAlpha = spx >>> 24
+            const dstAlpha = dpx >>> 24
+            const srcAlphaNorm = srcAlpha / 255
+            const dstAlphaNorm = dstAlpha / 255
+            const invSrcAlpha = 1 - srcAlphaNorm
+            const outAlphaNorm = srcAlphaNorm + dstAlphaNorm * invSrcAlpha
+
+            if (outAlphaNorm <= 0) {
+              dst32[d] = 0
+              continue
+            }
+
+            const dstWeight = dstAlphaNorm * invSrcAlpha
+            const outR = Math.round(((spx & 0xff) * srcAlphaNorm + (dpx & 0xff) * dstWeight) / outAlphaNorm)
+            const outG = Math.round(
+              (((spx >>> 8) & 0xff) * srcAlphaNorm + ((dpx >>> 8) & 0xff) * dstWeight) / outAlphaNorm
+            )
+            const outB = Math.round(
+              (((spx >>> 16) & 0xff) * srcAlphaNorm + ((dpx >>> 16) & 0xff) * dstWeight) / outAlphaNorm
+            )
+            const outA = Math.round(outAlphaNorm * 255)
+            dst32[d] = (outR | (outG << 8) | (outB << 16) | (outA << 24)) >>> 0
+          }
+        }
+      }
+    } else {
+      for (let y = startY; y < endY; y += 1) {
+        const srcY = y - dstY
+
+        for (let x = startX; x < endX; x += 1) {
+          const srcX = x - dstX
+          const srcIndex = (srcY * srcWidth + srcX) * 4
+          const dstIndex = (y * targetWidth + x) * 4
+          blendSourceOver(output, dstIndex, src, srcIndex)
+        }
       }
     }
+
+    hasDrawn = true
+    if (startX < drawnMinX) drawnMinX = startX
+    if (startY < drawnMinY) drawnMinY = startY
+    if (endX > drawnMaxX) drawnMaxX = endX
+    if (endY > drawnMaxY) drawnMaxY = endY
   }
 
   return {
