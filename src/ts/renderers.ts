@@ -546,9 +546,64 @@ abstract class BaseVideoSubtitleRenderer {
         })
         return
       }
+      if (!state.useWorker) {
+        // Worker already fell back to main-thread rendering: immediately transition
+        // pending worker-offscreen to Canvas2D so first cues paint before EOF.
+        void this.ensureWorkerOffscreenAttached()
+        if (!this.disposed) this.startRenderLoop()
+        return
+      }
+      return
     }
     if (!this.offscreenTransferPending) {
       this.startRenderLoop()
+    }
+  }
+
+  /**
+   * Clean up partial progressive presentation state before retrying with a full-buffer fallback.
+   * Recreates a transferred OffscreenCanvas element so the replacement session or main-thread
+   * Canvas2D fallback can present cleanly without touching a detached canvas.
+   */
+  protected resetProgressiveStateForFallback(workerFailed: boolean): void {
+    this.invalidatePresentation()
+    this.isLoaded = false
+    this.lastRenderedIndex = -1
+    this.lastRenderedTime = -1
+    this.lastRenderedData = null
+    this.offscreenFrameMetadata.clear()
+
+    if (!this.useWorkerOffscreen && !this.offscreenTransferPending) {
+      if (workerFailed && this.pendingWorkerOffscreen) {
+        this.pendingWorkerOffscreen = false
+        this.initCanvas2D()
+        this.updateCanvasSize()
+      }
+      return
+    }
+
+    const state = this.getWorkerRendererState()
+    if (state.sessionId) {
+      sendToWorker({ type: 'detachOffscreenCanvas', sessionId: state.sessionId }).catch(() => {})
+    }
+    this.useWorkerOffscreen = false
+    this.offscreenTransferPending = false
+    this.offscreenAttachPromise = null
+
+    if (this.disposed) return
+
+    if (workerFailed || !state.useWorker) {
+      this.pendingWorkerOffscreen = false
+      this.recreateCanvasForMainThreadFallback()
+    } else if (this.ownsCanvas) {
+      // A canvas transferred via transferControlToOffscreen() cannot be transferred twice;
+      // replace it with a fresh owned canvas so the replacement worker session can attach.
+      this.removeOwnedCanvas()
+      this.canvas = document.createElement('canvas')
+      this.ownsCanvas = true
+      this.mountOverlayCanvas(this.canvas)
+      this.pendingWorkerOffscreen = true
+      this.updateCanvasSize()
     }
   }
 
@@ -729,7 +784,7 @@ abstract class BaseVideoSubtitleRenderer {
         throw new Error('Worker OffscreenCanvas attach failed')
       }
       if (this.disposed) {
-        await sendToWorker({ type: 'detachOffscreenCanvas', sessionId })
+        await sendToWorker({ type: 'detachOffscreenCanvas', sessionId }).catch(() => {})
         return
       }
 
@@ -742,6 +797,7 @@ abstract class BaseVideoSubtitleRenderer {
         width: this.canvasPixelWidth,
         height: this.canvasPixelHeight
       })
+      if (this.disposed) return
     } catch (error) {
       this.offscreenTransferPending = false
       this.useWorkerOffscreen = false
@@ -1945,6 +2001,8 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     let lastProgressCues = -1
 
     const emitProgressDedup = (progress: AssetFetchProgress, indexedCues: number): void => {
+      // Keep progress monotonic even if a mid-stream validator change triggers a clean restart.
+      if (progress.loaded < lastProgressLoaded) return
       if (progress.loaded === lastProgressLoaded && indexedCues === lastProgressCues) return
       lastProgressLoaded = progress.loaded
       lastProgressCues = indexedCues
@@ -1961,8 +2019,11 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
           if (this.disposed) return
           this.emitWorkerState(true, false, this.state.sessionId)
           const begin = await sendToWorker({ type: 'beginPgs', sessionId: this.state.sessionId })
+          if (this.disposed) {
+            this.releaseWorkerSession(this.state)
+            return
+          }
           if (begin.type === 'error') throw new Error(begin.message)
-          if (this.disposed) return
           usedWorker = true
         } catch (workerError) {
           if (this.disposed) return
@@ -1996,7 +2057,31 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     try {
       const { byteLength, strategy, rangeSupported, total } = await fetchSubtitleAsset(
         url,
-        this.fetchOptions(this.rangeRequests, undefined, { assemble: false }),
+        this.fetchOptions(this.rangeRequests, undefined, {
+          assemble: false,
+          onReset: async () => {
+            if (this.disposed) return
+            await parserReadyPromise
+            if (this.disposed) return
+            indexedOnce = false
+            this.state.timestamps = new Float64Array(0)
+            this.state.frameCache.clear()
+            this.state.renderIssues.clear()
+            this.state.pendingRenders.clear()
+            this.clearOffscreenFrameMetadata()
+            this.lastRenderedIndex = -1
+            this.lastRenderedTime = -1
+            if (usedWorker && this.state.sessionId) {
+              const resetRes = await sendToWorker({ type: 'resetPgs', sessionId: this.state.sessionId })
+              if (resetRes.type === 'error') {
+                workerFailed = true
+                throw new Error(resetRes.message)
+              }
+            } else if (this.pgsParser) {
+              this.pgsParser.reset()
+            }
+          }
+        }),
         async (chunk, progress) => {
           if (chunk.byteLength === 0 || this.disposed) return
 
@@ -2107,15 +2192,25 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
       if (workerFailed && usedWorker) {
         this.state.useWorker = false
         this.emitWorkerState(false, false, this.state.sessionId, true)
+        this.resetProgressiveStateForFallback(true)
         this.releaseWorkerSession(this.state)
       } else if (usedWorker) {
-        // Keep healthy worker enabled; only release the partial streaming session before fallback.
+        // Keep healthy worker enabled; detach/reset any partial progressive session before fallback.
+        this.resetProgressiveStateForFallback(false)
         this.releaseWorkerSession(this.state)
+      } else {
+        this.resetProgressiveStateForFallback(false)
       }
       const isLimitError = error instanceof Error && /byte limit/.test(error.message)
       if (!workerFailed && (!this.rangeRequests || isLimitError)) {
         throw error
       }
+      this.state.timestamps = new Float64Array(0)
+      this.state.frameCache.clear()
+      this.state.renderIssues.clear()
+      this.state.pendingRenders.clear()
+      this.pgsParser?.dispose()
+      this.pgsParser = null
       this.emitWarning(
         createSubtitleWarning('RANGE_FALLBACK', 'Progressive PGS load failed; retrying with a full buffer fetch.', {
           format: 'pgs',
@@ -2123,7 +2218,13 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         })
       )
       const { data } = await fetchSubtitleAsset(url, this.fetchOptions(false, undefined, { assemble: true }))
+      if (this.disposed) return
       await this.loadPgsBuffer(data, false)
+      if (this.disposed) return
+      if (this.frameScheduler) {
+        await this.ensureWorkerOffscreenAttached()
+        if (!this.disposed) this.refreshStreamPresentation()
+      }
     }
   }
 
@@ -3352,6 +3453,8 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     let lastProgressCues = -1
 
     const emitProgressDedup = (progress: AssetFetchProgress, indexedCues: number): void => {
+      // Keep progress monotonic even if a mid-stream validator change triggers a clean restart.
+      if (progress.loaded < lastProgressLoaded) return
       if (progress.loaded === lastProgressLoaded && indexedCues === lastProgressCues) return
       lastProgressLoaded = progress.loaded
       lastProgressCues = indexedCues
@@ -3368,8 +3471,11 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
           if (this.disposed) return
           this.emitWorkerState(true, false, this.state.sessionId)
           const begin = await sendToWorker({ type: 'beginDvb', sessionId: this.state.sessionId })
+          if (this.disposed) {
+            this.releaseWorkerSession(this.state)
+            return
+          }
           if (begin.type === 'error') throw new Error(begin.message)
-          if (this.disposed) return
           usedWorker = true
         } catch (workerError) {
           if (this.disposed) return
@@ -3403,7 +3509,32 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     try {
       const { byteLength, strategy, rangeSupported, total } = await fetchSubtitleAsset(
         url,
-        this.fetchOptions(this.rangeRequests, undefined, { assemble: false }),
+        this.fetchOptions(this.rangeRequests, undefined, {
+          assemble: false,
+          onReset: async () => {
+            if (this.disposed) return
+            await parserReadyPromise
+            if (this.disposed) return
+            indexedOnce = false
+            this.state.timestamps = new Float64Array(0)
+            this.endTimestamps = new Float64Array(0)
+            this.state.frameCache.clear()
+            this.state.renderIssues.clear()
+            this.state.pendingRenders.clear()
+            this.clearOffscreenFrameMetadata()
+            this.lastRenderedIndex = -1
+            this.lastRenderedTime = -1
+            if (usedWorker && this.state.sessionId) {
+              const resetRes = await sendToWorker({ type: 'resetDvb', sessionId: this.state.sessionId })
+              if (resetRes.type === 'error') {
+                workerFailed = true
+                throw new Error(resetRes.message)
+              }
+            } else if (this.dvbParser) {
+              this.dvbParser.reset()
+            }
+          }
+        }),
         async (chunk, progress) => {
           if (chunk.byteLength === 0 || this.disposed) return
 
@@ -3522,15 +3653,26 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
       if (workerFailed && usedWorker) {
         this.state.useWorker = false
         this.emitWorkerState(false, false, this.state.sessionId, true)
+        this.resetProgressiveStateForFallback(true)
         this.releaseWorkerSession(this.state)
       } else if (usedWorker) {
-        // Keep healthy worker enabled; only release the partial streaming session before fallback.
+        // Keep healthy worker enabled; detach/reset any partial progressive session before fallback.
+        this.resetProgressiveStateForFallback(false)
         this.releaseWorkerSession(this.state)
+      } else {
+        this.resetProgressiveStateForFallback(false)
       }
       const isLimitError = error instanceof Error && /byte limit/.test(error.message)
       if (!workerFailed && (!this.rangeRequests || isLimitError)) {
         throw error
       }
+      this.state.timestamps = new Float64Array(0)
+      this.endTimestamps = new Float64Array(0)
+      this.state.frameCache.clear()
+      this.state.renderIssues.clear()
+      this.state.pendingRenders.clear()
+      this.dvbParser?.dispose()
+      this.dvbParser = null
       this.emitWarning(
         createSubtitleWarning('RANGE_FALLBACK', 'Progressive DVB load failed; retrying with a full buffer fetch.', {
           format: 'dvb',
@@ -3538,7 +3680,13 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         })
       )
       const { data } = await fetchSubtitleAsset(url, this.fetchOptions(false, undefined, { assemble: true }))
+      if (this.disposed) return
       await this.loadDvbBuffer(data, false)
+      if (this.disposed) return
+      if (this.frameScheduler) {
+        await this.ensureWorkerOffscreenAttached()
+        if (!this.disposed) this.refreshStreamPresentation()
+      }
     }
   }
 

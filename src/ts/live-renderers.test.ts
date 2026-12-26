@@ -754,4 +754,461 @@ describe('live PGS/DVB renderers', () => {
     expect(dvb.getCueMetadata(0)).toBe(dvb0AfterCue1)
     dvb.dispose()
   })
+
+  test('PgsRenderer cleanly resets parser on mid-stream ETag change without double-feeding cues', async () => {
+    const originalFetch = globalThis.fetch
+    const v1Cue1 = makeVisiblePgsCue(90_000) // t=1s
+    const v1Cue2 = pgsEndDisplaySet(180_000) // t=2s
+    const v2Cue1 = makeVisiblePgsCue(450_000) // t=5s
+    const v2Cue2 = pgsEndDisplaySet(540_000) // t=6s
+    const v2Full = new Uint8Array(v2Cue1.byteLength + v2Cue2.byteLength)
+    v2Full.set(v2Cue1, 0)
+    v2Full.set(v2Cue2, v2Cue1.byteLength)
+
+    let phase = 0
+    const progressLoaded: number[] = []
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get('Range')
+      if (phase === 0) {
+        phase = 1
+        let sent = false
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true
+              controller.enqueue(v1Cue1)
+              return
+            }
+            controller.error(new TypeError('drop after cue 1'))
+          }
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'Content-Length': String(v1Cue1.byteLength + v1Cue2.byteLength),
+            'Accept-Ranges': 'bytes',
+            ETag: '"v1"'
+          }
+        })
+      }
+      if (phase === 1 && range) {
+        phase = 2
+        return new Response(v2Cue2, {
+          status: 206,
+          headers: {
+            'Content-Range': `bytes ${v1Cue1.byteLength}-${v1Cue1.byteLength + v2Cue2.byteLength - 1}/${v2Full.byteLength}`,
+            ETag: '"v2"'
+          }
+        })
+      }
+      expect(range).toBeNull()
+      return new Response(v2Full, {
+        status: 200,
+        headers: { 'Content-Length': String(v2Full.byteLength), ETag: '"v2"' }
+      })
+    }) as typeof fetch
+
+    let loadedDone!: () => void
+    const loadedPromise = new Promise<void>((resolve) => {
+      loadedDone = resolve
+    })
+
+    const renderer = new renderers.PgsRenderer({
+      video: createVideo(),
+      subUrl: 'https://example.test/etag-swap.sup',
+      backend: 'canvas2d',
+      offscreenRender: false,
+      onEvent: (ev) => {
+        if (ev.type === 'load-progress') progressLoaded.push(ev.loadedBytes)
+      },
+      onLoaded: () => loadedDone()
+    })
+
+    try {
+      await loadedPromise
+      // Must contain ONLY v2's 2 cues (5000ms, 6000ms), NOT v1's 1000ms cue!
+      expect(renderer.getMetadata()?.cueCount).toBe(2)
+      expect(renderer.getCueMetadata(0)?.startTime).toBe(5000)
+      expect(renderer.getCueMetadata(1)?.startTime).toBe(6000)
+      for (let i = 1; i < progressLoaded.length; i++) {
+        expect(progressLoaded[i]).toBeGreaterThanOrEqual(progressLoaded[i - 1])
+      }
+    } finally {
+      renderer.dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('disposing mid-stream after progressive first cue aborts cleanly without errors', async () => {
+    const originalFetch = globalThis.fetch
+    const firstCue = makeVisiblePgsCue(90_000)
+    let streamSignal: AbortSignal | undefined
+    let firstPainted!: () => void
+    const firstPaintedPromise = new Promise<void>((resolve) => {
+      firstPainted = resolve
+    })
+
+    const origDraw = context2d.drawImage
+    context2d.drawImage = () => {
+      origDraw()
+      firstPainted()
+    }
+
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      streamSignal = init?.signal ?? undefined
+      let sent = false
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent) {
+            sent = true
+            controller.enqueue(firstCue)
+            return
+          }
+          return new Promise<void>((_resolve, reject) => {
+            streamSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+          })
+        }
+      })
+      return Promise.resolve(new Response(stream, { status: 200 }))
+    }) as typeof fetch
+
+    const errors: unknown[] = []
+    const video = createVideo()
+    video.currentTime = 1.5
+
+    const renderer = new renderers.PgsRenderer({
+      video,
+      subUrl: 'https://example.test/dispose-mid.sup',
+      backend: 'canvas2d',
+      offscreenRender: false,
+      onError: (e) => errors.push(e),
+      onEvent: (ev) => {
+        if (ev.type === 'error') errors.push(ev.error)
+      }
+    })
+
+    try {
+      await firstPaintedPromise
+      renderer.dispose()
+      await (renderer as any).initPromise
+      expect(streamSignal?.aborted).toBe(true)
+      expect(errors).toEqual([])
+      expect((renderer as any).canvas).toBeNull()
+      expect((renderer as any).frameScheduler).toBeNull()
+      expect((renderer as any).pgsParser).toBeNull()
+    } finally {
+      context2d.drawImage = origDraw
+      renderer.dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('disposing between first chunk and worker offscreen attach detaches and never starts render loop', async () => {
+    const originalFetch = globalThis.fetch
+    const firstCue = makeVisiblePgsCue(90_000)
+    let resolveAttach!: () => void
+    let attachStarted!: () => void
+    const attachStartedPromise = new Promise<void>((resolve) => {
+      attachStarted = resolve
+    })
+    const attachGate = new Promise<void>((resolve) => {
+      resolveAttach = resolve
+    })
+    const workerRequests: string[] = []
+
+    const getOrCreateSpy = spyOn(worker, 'getOrCreateWorker').mockResolvedValue({} as Worker)
+    const sendSpy = spyOn(worker, 'sendToWorker').mockImplementation(async (request: WorkerRequest) => {
+      workerRequests.push(request.type)
+      if (request.type === 'beginPgs') {
+        return {
+          type: 'pgsProgress',
+          count: 0,
+          added: 0,
+          partial: true,
+          metadata: { format: 'pgs', cueCount: 0, screenWidth: 1920, screenHeight: 1080 },
+          timestamps: new Float64Array(0)
+        } as WorkerResponse
+      }
+      if (request.type === 'appendPgs') {
+        return {
+          type: 'pgsProgress',
+          count: 1,
+          added: 1,
+          partial: true,
+          metadata: { format: 'pgs', cueCount: 1, screenWidth: 1920, screenHeight: 1080 },
+          timestamps: new Float64Array([1000]),
+          timestampBase: 0
+        } as WorkerResponse
+      }
+      if (request.type === 'attachOffscreenCanvas') {
+        attachStarted()
+        await attachGate
+        return { type: 'offscreenAttached' } as WorkerResponse
+      }
+      if (request.type === 'detachOffscreenCanvas') {
+        return { type: 'offscreenDetached' } as WorkerResponse
+      }
+      return { type: 'disposed' } as WorkerResponse
+    })
+
+    const origCreateElement = document.createElement
+    document.createElement = ((tag: string) => {
+      const el = origCreateElement(tag) as any
+      el.transferControlToOffscreen = () => ({})
+      return el
+    }) as typeof document.createElement
+
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      let sent = false
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent) {
+            sent = true
+            controller.enqueue(firstCue)
+            return
+          }
+          return new Promise<void>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+          })
+        }
+      })
+      return Promise.resolve(new Response(stream, { status: 200 }))
+    }) as typeof fetch
+
+    const renderer = new renderers.PgsRenderer({
+      video: createVideo(),
+      subUrl: 'https://example.test/offscreen-race.sup',
+      backend: 'worker-offscreen',
+      offscreenRender: true
+    })
+    ;(renderer as any).state.useWorker = true
+
+    try {
+      await attachStartedPromise
+      // Dispose while attachOffscreenCanvas is still in flight
+      renderer.dispose()
+      resolveAttach()
+      await (renderer as any).initPromise
+      await new Promise((r) => setTimeout(r, 10))
+
+      expect(workerRequests).toContain('detachOffscreenCanvas')
+      expect((renderer as any).useWorkerOffscreen).toBe(false)
+      expect((renderer as any).frameScheduler).toBeNull()
+      expect((renderer as any).canvas).toBeNull()
+    } finally {
+      document.createElement = origCreateElement
+      getOrCreateSpy.mockRestore()
+      sendSpy.mockRestore()
+      renderer.dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('worker failure mid-stream after progressive offscreen attach falls back cleanly to recreated Canvas2D', async () => {
+    const originalFetch = globalThis.fetch
+    const cue1 = makeVisiblePgsCue(90_000)
+    const cue2 = pgsEndDisplaySet(270_000)
+    const full = new Uint8Array(cue1.byteLength + cue2.byteLength)
+    full.set(cue1, 0)
+    full.set(cue2, cue1.byteLength)
+
+    let appendCount = 0
+    const workerRequests: string[] = []
+    const warnings: string[] = []
+    drawImageCalls = 0
+
+    const getOrCreateSpy = spyOn(worker, 'getOrCreateWorker').mockResolvedValue({} as Worker)
+    const sendSpy = spyOn(worker, 'sendToWorker').mockImplementation(async (request: WorkerRequest) => {
+      workerRequests.push(request.type)
+      if (request.type === 'beginPgs') {
+        return {
+          type: 'pgsProgress',
+          count: 0,
+          added: 0,
+          partial: true,
+          metadata: { format: 'pgs', cueCount: 0, screenWidth: 1920, screenHeight: 1080 },
+          timestamps: new Float64Array(0)
+        } as WorkerResponse
+      }
+      if (request.type === 'appendPgs') {
+        appendCount += 1
+        if (appendCount === 1) {
+          return {
+            type: 'pgsProgress',
+            count: 1,
+            added: 1,
+            partial: true,
+            metadata: { format: 'pgs', cueCount: 1, screenWidth: 1920, screenHeight: 1080 },
+            timestamps: new Float64Array([1000]),
+            timestampBase: 0
+          } as WorkerResponse
+        }
+        // Fail worker on chunk 2 after offscreen canvas was attached!
+        return { type: 'error', message: 'worker OOM on chunk 2' } as WorkerResponse
+      }
+      if (request.type === 'attachOffscreenCanvas') return { type: 'offscreenAttached' } as WorkerResponse
+      if (request.type === 'resizeOffscreenCanvas') return { type: 'offscreenResized' } as WorkerResponse
+      if (request.type === 'presentOffscreen') {
+        return {
+          type: 'offscreenPresented',
+          status: 'rendered',
+          width: 1920,
+          height: 1080,
+          compositionCount: 1
+        } as WorkerResponse
+      }
+      if (request.type === 'detachOffscreenCanvas') return { type: 'offscreenDetached' } as WorkerResponse
+      return { type: 'disposed' } as WorkerResponse
+    })
+
+    const origCreateElement = document.createElement
+    let createdCanvases = 0
+    document.createElement = ((tag: string) => {
+      const el = origCreateElement(tag) as any
+      createdCanvases += 1
+      el.transferControlToOffscreen = () => ({})
+      return el
+    }) as typeof document.createElement
+
+    let fetchCalls = 0
+    globalThis.fetch = (async () => {
+      fetchCalls += 1
+      if (fetchCalls === 1) {
+        let step = 0
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (step === 0) {
+              step = 1
+              controller.enqueue(cue1)
+              return
+            }
+            if (step === 1) {
+              step = 2
+              // Give progressive offscreen attach a tick to complete before chunk 2 fails worker
+              await new Promise((r) => setTimeout(r, 10))
+              controller.enqueue(cue2)
+              return
+            }
+            controller.close()
+          }
+        })
+        return new Response(stream, { status: 200, headers: { 'Content-Length': String(full.byteLength) } })
+      }
+      return new Response(full, { status: 200, headers: { 'Content-Length': String(full.byteLength) } })
+    }) as typeof fetch
+
+    let loadedDone!: () => void
+    const loadedPromise = new Promise<void>((resolve) => {
+      loadedDone = resolve
+    })
+
+    const video = createVideo()
+    video.currentTime = 1.5
+    const renderer = new renderers.PgsRenderer({
+      video,
+      subUrl: 'https://example.test/worker-mid-fail.sup',
+      backend: 'worker-offscreen',
+      offscreenRender: true,
+      onWarning: (w) => warnings.push(w.code),
+      onLoaded: () => loadedDone()
+    })
+    ;(renderer as any).state.useWorker = true
+
+    try {
+      await loadedPromise
+      await (renderer as any).initPromise
+      expect(warnings).toContain('RANGE_FALLBACK')
+      expect(workerRequests).toContain('detachOffscreenCanvas')
+      expect((renderer as any).useWorkerOffscreen).toBe(false)
+      expect((renderer as any).currentRendererBackend).toBe('canvas2d')
+      expect(createdCanvases).toBeGreaterThanOrEqual(2)
+      expect(renderer.getMetadata()?.cueCount).toBe(2)
+      expect(drawImageCalls).toBeGreaterThanOrEqual(1)
+    } finally {
+      document.createElement = origCreateElement
+      getOrCreateSpy.mockRestore()
+      sendSpy.mockRestore()
+      renderer.dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('worker init failure before chunk 1 transitions worker-offscreen to Canvas2D for progressive TTFC before EOF', async () => {
+    const originalFetch = globalThis.fetch
+    const firstCue = makeVisiblePgsCue(90_000)
+    const secondCue = pgsEndDisplaySet(360_000)
+    let releaseSecond!: () => void
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    let firstPainted!: () => void
+    const firstPaintedPromise = new Promise<void>((resolve) => {
+      firstPainted = resolve
+    })
+
+    const origDraw = context2d.drawImage
+    context2d.drawImage = () => {
+      origDraw()
+      firstPainted()
+    }
+
+    const getOrCreateSpy = spyOn(worker, 'getOrCreateWorker').mockRejectedValue(new Error('worker blocked'))
+
+    globalThis.fetch = (async () => {
+      let step = 0
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (step === 0) {
+            step = 1
+            controller.enqueue(firstCue)
+            return
+          }
+          if (step === 1) {
+            step = 2
+            await secondGate
+            controller.enqueue(secondCue)
+            return
+          }
+          controller.close()
+        }
+      })
+      return new Response(stream, { status: 200 })
+    }) as typeof fetch
+
+    let onLoadedCalled = false
+    let loadedDone!: () => void
+    const loadedPromise = new Promise<void>((resolve) => {
+      loadedDone = resolve
+    })
+
+    const video = createVideo()
+    video.currentTime = 1.5
+    const renderer = new renderers.PgsRenderer({
+      video,
+      subUrl: 'https://example.test/worker-fail-early.sup',
+      backend: 'worker-offscreen',
+      offscreenRender: true,
+      onLoaded: () => {
+        onLoadedCalled = true
+        loadedDone()
+      }
+    })
+    ;(renderer as any).state.useWorker = true
+
+    try {
+      // Must transition pendingWorkerOffscreen -> canvas2d and paint cue 0 BEFORE EOF!
+      await firstPaintedPromise
+      expect(onLoadedCalled).toBe(false)
+      expect((renderer as any).currentRendererBackend).toBe('canvas2d')
+
+      releaseSecond()
+      await loadedPromise
+      expect(renderer.getMetadata()?.cueCount).toBe(2)
+    } finally {
+      context2d.drawImage = origDraw
+      getOrCreateSpy.mockRestore()
+      renderer.dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
 })
