@@ -6,22 +6,23 @@ Started as a fork of Arcus92's [libpgs-js](https://github.com/Arcus92/libpgs-js)
 
 ## Features
 
-- PGS (Blu-ray) subtitle parsing and rendering
-- VobSub (DVD) subtitle parsing and rendering
-- DVB-SUB (ETSI EN 300 743) parsing and rendering via PES/ES and `"DV"` PTS-framed dumps
-- Matroska `.mks` extraction for embedded `S_VOBSUB` tracks
-- WebGPU, WebGL2, and Canvas2D rendering with automatic fallback
-- Worker-backed parsing/rendering for large subtitle files
-- HTTP Range / streaming loads for large `.sup`, `.sub`, `.idx`, and `.mks` assets (progressive indexing where feasible)
+- PGS (Blu-ray) subtitle parsing and rendering (1-pass RLE decoding, Rust-side tight cropping, and incremental `O(N)` streaming `feed()`)
+- VobSub (DVD) subtitle parsing and rendering (bit-exact two-tier debanding, span-split `CHG_COLCON`, and IDX-guided on-demand HTTP Range loading)
+- DVB-SUB (ETSI EN 300 743) lazy-indexed parsing and rendering via PES/ES and `"DV"` PTS-framed dumps (64-bit buffered RLE and `O(1)` non-PES noise draining)
+- Matroska `.mks` lazy single-pass indexing for embedded `S_VOBSUB` tracks with on-demand zlib inflation and `BlockDuration` timing
+- Dual WASM builds: `opt-level = 3` + SIMD128 (`pkg/`) with automatic MVP fallback (`pkg-compat/`)
+- WebGPU, WebGL2 (grow-only texture pooling + hardware premultiplication), Worker OffscreenCanvas (zero-copy WASM views + LRU cache), and Canvas2D (dirty-rect clearing) rendering with automatic fallback
+- Worker-backed parsing/rendering with latest-wins scrub coalescing, forward-first prefetching, and paused idle scheduler suspension
+- Streaming-first HTTP loading with automatic `Range` resume-on-drop, progressive TTFC presentation before EOF, and IDX-guided on-demand Range loading for large `.sub` assets
 - Rich layout controls: scale, aspect mode, horizontal/vertical offsets, alignment, bottom padding, safe area, opacity
-- Cue metadata and parser introspection APIs
+- Cue metadata (with header-only `{ includeBounds: false }` fast path) and parser introspection APIs
 - Rendered-frame export helpers for ImageData, ImageBitmap, Blob, and custom canvas targets
-- Frame prefetching and cache control for high-level renderers
+- LRU frame caching (retained across seeks) and prefetch control across high-level renderers and low-level parsers
 - Automatic format detection and unified loading helpers
 - First-class diagnostics with structured error codes, warning hooks, and render/cache snapshots
 - TypeScript support with exported event and metadata types
-- Optional player integrations for Video.js, Shaka Player, hls.js, and React (core stays dependency-free)
-- Optional modern-WASM subtitle creation and encoding via `libbitsub/encode` (PGS, VobSub, multi-track `.mks`, DVB-SUB, SRT/WebVTT/full ASS rasterization, and cross-format transcoding) without adding any bytes to the decode-only root bundle
+- Optional player integrations for Video.js, Shaka Player, hls.js, and React (in-place runtime updates in `useBitSub`; core stays dependency-free)
+- Optional modern-WASM subtitle creation and encoding via `libbitsub/encode` (PGS, VobSub, multi-track `.mks`, DVB-SUB, per-glyph & animation-cached SRT/WebVTT/full ASS rasterization, and lossless indexed cross-format transcoding) without adding any bytes to the decode-only root bundle
 
 ## Showcase
 
@@ -79,7 +80,7 @@ cp node_modules/libbitsub/pkg/libbitsub_bg.wasm node_modules/libbitsub/pkg/libbi
 cp node_modules/libbitsub/pkg-compat/libbitsub_bg.wasm node_modules/libbitsub/pkg-compat/libbitsub.js public/libbitsub/compat/
 ```
 
-The package ships two WASM builds. `pkg/` needs WebAssembly reference types and multi-value (Chrome 96+, Firefox 79+, Safari 15+). `pkg-compat/` is a WebAssembly MVP build for older engines (Chromium 57+, which covers Tizen 5.0–7.0 and webOS 5–23). libbitsub picks one at runtime; `getWasmVariant()` returns `'modern'` or `'compat'`.
+The package ships two decode WASM builds. `pkg/` is compiled with `opt-level = 3` and WebAssembly SIMD128, requiring reference types, multi-value, and SIMD128 (Chrome 96+, Firefox 89+, Safari 16.4+). `pkg-compat/` is a WebAssembly MVP build (`0` SIMD instructions) for older engines (Safari 15–16.3, Firefox 79–88, and Chromium 57–95, covering Tizen 5.0–7.0 and webOS 5–23). libbitsub validates these features at runtime and picks the right build automatically; `getWasmVariant()` returns `'modern'` or `'compat'`.
 
 The worker is still created inline. `workerUrl` remains in the option type only for compatibility and does not change runtime behavior.
 
@@ -137,14 +138,12 @@ const renderer = new PgsRenderer({ video: videoElement, subContent: trackBytes }
 
 ### Range / streaming loads (TV / slow networks)
 
-URL-based loads (`subUrl` / `idxUrl`) use progressive fetch by default:
+URL-based loads (`subUrl` / `idxUrl`) use progressive streaming by default:
 
-- Probe HTTP Range support and, for large assets, download with Range chunks when the origin allows it
-- Stream the response body otherwise and report `load-progress` events
-- **PGS (`.sup`)**: feed chunks into the parser as they arrive so cues can be indexed before the full file finishes
-- **VobSub (`.idx` + `.sub`)**: parse the small `.idx` first for timestamps, then stream/Range-download the `.sub` body and attach packets
-- **MKS**: stream/Range-download the container first (Matroska extraction still needs the assembled payload), then parse
-- **In-memory** `subContent` / `idxContent` remains the simple full-buffer path
+- **PGS (`.sup`) & DVB**: start a single streaming `GET` immediately (overlapping worker bootstrap), coalesce small chunks with zero full-file assembly buffer (`assemble: false`), feed chunks incrementally into the parser, and begin presenting cues as soon as the first chunk is indexed—before EOF. On transient mid-stream drops, the loader retries with `Range: bytes=<offset>-` resume (with `ETag`/`Last-Modified` validation and `onReset` safety) when `rangeRequests` is enabled.
+- **VobSub (`.idx` + `.sub`)**: fetch `.idx` and probe `.sub` Range support in parallel. When the origin supports `206 Partial Content`, `.sub` is `>= 1 MiB`, and `.idx` has valid monotonic `filepos` offsets, **IDX-guided on-demand HTTP Range loading** fetches coalesced 256 KiB byte windows only for active/seeked cues (backed by a 32 MiB LRU sparse store) and refines cue end times from `STP_DSP` packets—falling back seamlessly to a streaming full download on small files or non-Range origins.
+- **MKS**: stream-download the container, then run single-pass lazy EBML indexing with on-demand zlib cue decompression and `BlockDuration` timing.
+- **In-memory** `subContent` / `idxContent` remains the direct full-buffer path (released after load completion to minimize heap retention).
 
 ```ts
 import { PgsRenderer } from 'libbitsub'
@@ -152,8 +151,8 @@ import { PgsRenderer } from 'libbitsub'
 const renderer = new PgsRenderer({
   video: videoElement,
   subUrl: '/subtitles/movie.sup',
-  // streamingLoad: true,  // default
-  // rangeRequests: true,  // default
+  // streamingLoad: true,  // default — single streaming GET + progressive TTFC
+  // rangeRequests: true,  // default — enables drop resume & VobSub IDX on-demand Range
   onEvent: (event) => {
     if (event.type === 'load-progress') {
       console.log(event.strategy, event.loadedBytes, event.totalBytes, event.indexedCues)
@@ -165,13 +164,13 @@ const renderer = new PgsRenderer({
 })
 ```
 
-Disable progressive behavior when you want a single blocking GET:
+Disable progressive behavior when you want a single blocking GET without Range resume or on-demand loading:
 
 ```ts
 new PgsRenderer({ video, subUrl, streamingLoad: false, rangeRequests: false })
 ```
 
-Low-level helpers are also exported: `probeRangeSupport()`, `fetchSubtitleAsset()`, and `fetchSubtitleText()`.
+Low-level helpers are also exported: `probeRangeSupport()`, `fetchSubtitleAsset()` (streaming `GET` by default; pass `{ preferRange: true }` to request bounded parallel range windows, or `{ assemble: false }` for zero-buffer streaming), and `fetchSubtitleText()`.
 
 ## Player integrations
 
@@ -238,7 +237,7 @@ function Player({ src, subUrl }: { src: string; subUrl: string }) {
 }
 ```
 
-Bitmap PGS/VobSub/MKS tracks are external canvas overlays, not native HTML/TextTrack entries. Prefer deep imports so unused adapters stay out of your bundle.
+Bitmap PGS/VobSub/MKS tracks are external canvas overlays, not native HTML/TextTrack entries. Updating runtime options (`displaySettings`, `timeOffset`, `cacheLimit`, `prefetchWindow`, `debug`) in `useBitSub` applies in-place without tearing down or re-fetching the renderer, while swapping `subContent` or `idxContent` buffer references reloads the track cleanly. Prefer deep imports so unused adapters stay out of your bundle.
 
 ## High-level video renderers
 
@@ -299,9 +298,11 @@ Frame-aware synchronization is enabled by default. On browsers with
 `requestVideoFrameCallback()`, cue lookup uses the `mediaTime` of the frame sent
 to the compositor instead of polling `video.currentTime`. The scheduler falls
 back to `requestAnimationFrame()` automatically when frame callbacks are unavailable
-or stop arriving during advancing playback; set `frameAwareSync: false` to force
-that compatibility path. The active path is available as
-`renderer.getSynchronizationMode()` and as `getStats().syncMode`.
+or stop arriving during advancing playback, and suspends callbacks and watchdogs
+automatically while the video is paused or ended for zero idle wakeups; set
+`frameAwareSync: false` to force the `requestAnimationFrame` compatibility path.
+The active path is available as `renderer.getSynchronizationMode()` and as
+`getStats().syncMode`.
 
 ### VobSub renderer
 
@@ -584,10 +585,11 @@ The `.mks` path validates Matroska structure before handing payloads to the VobS
 
 ## Cache control and prefetching
 
-High-level renderers expose cache helpers:
+High-level renderers retain their bounded LRU frame cache across seeks (avoiding redundant decodes on short rewinds), coalesce rapid worker scrub requests (latest-wins with monotonic epochs), and prefetch forward-first in bounded concurrent batches. Low-level parsers (`PgsParser`, `DvbParser`, `VobSubParserLowLevel`, `UnifiedSubtitleParser`, and `openSubtitles()`) also maintain a bounded 24-entry / 64 MiB LRU frame cache plus active-cue interval caching for repeated `renderAtTimestamp()` calls.
 
 ```ts
 renderer.setCacheLimit(48)
+renderer.setPrefetchWindow({ before: 1, after: 4 })
 await renderer.prefetchRange(10, 20)
 await renderer.prefetchAroundTime(videoElement.currentTime)
 renderer.clearFrameCache()
@@ -678,6 +680,8 @@ Emitted events:
 | Event             | Payload                                                                           |
 | ----------------- | --------------------------------------------------------------------------------- |
 | `loading`         | subtitle format                                                                   |
+| `load-progress`   | fetch strategy, `loadedBytes`, `totalBytes`, and `indexedCues`                    |
+| `indexed`         | subtitle format, parser metadata, and whether indexing is `partial`               |
 | `loaded`          | subtitle format and parser metadata                                               |
 | `error`           | subtitle format and `SubtitleDiagnosticErrorLike`                                 |
 | `warning`         | `SubtitleDiagnosticWarning`                                                       |
@@ -707,6 +711,7 @@ const stats = renderer.getStats()
 - `pendingRenders`
 - `totalEntries`
 - `currentIndex`
+- `syncMode`
 - `syncMode`
 
 `getCacheStats()` adds worker/session state for the current renderer cache, while `getLastRenderInfo()` exposes the most recent render outcome with a status of `rendered`, `cleared`, `pending`, `empty`, or `failed`.
@@ -762,7 +767,7 @@ parser.loadAuto({ data: subtitleBytes, fileName: 'track.sup' })
 `libbitsub` supports creating, rasterizing, and transcoding graphical subtitles in both **Rust (`libbitsub-core`)** and **TypeScript (`libbitsub/encode`)**:
 
 - **Zero decode-bundle overhead**: the root `libbitsub` entry point (`pkg/` and `pkg-compat/`) remains strictly decode-only.
-- **Modern WASM only**: `libbitsub/encode` is backed by a separate `pkg-encode/` WASM module targeting modern WebAssembly engines (no `pkg-compat/` build).
+- **Modern WASM only**: `libbitsub/encode` (also available on JSR via `jsr:@altq/libbitsub/encode`) is backed by a separate `pkg-encode/` WASM module targeting modern WebAssembly engines (no `pkg-compat/` build).
 
 ### Formats & Capabilities
 
@@ -866,11 +871,7 @@ const dvb = await encodeTextToDvb(assOrSrtText, {
 ```ts
 import { transcodeSubtitles } from 'libbitsub/encode'
 
-const pgsBytes = await transcodeSubtitles(
-  { format: 'mks', data: mksBytes },
-  'pgs',
-  { pgs: { frameRate: '23.976' } }
-)
+const pgsBytes = await transcodeSubtitles({ format: 'mks', data: mksBytes }, 'pgs', { pgs: { frameRate: '23.976' } })
 ```
 
 ### Rust (`libbitsub-core`)
@@ -914,8 +915,10 @@ console.log({
 ```
 
 When Worker OffscreenCanvas is selected, composition/present moves into the shared worker —
-not only parsing — which reduces UI stalls during subtitle track switches on constrained devices.
-The existing transferable RGBA path remains for main-thread GPU/Canvas2D present.
+using zero-copy WASM linear-memory `ImageData` views and a bounded per-surface LRU frame cache —
+which reduces UI stalls during subtitle track switches, resizes, and display setting updates on constrained devices.
+WebGPU and WebGL2 pool textures monotonically with half-texel inset UV clamping and hardware alpha premultiplication,
+Canvas2D uses dirty-rect clearing with a grow-only scratch buffer, and Rust decoders tight-crop transparent margins directly from RLE/indexed planes before crossing the WASM boundary.
 
 Use `onWebGPUFallback`, `onWebGL2Fallback`, `onEvent`, `onWarning`, or `getRuntimeCapabilities()`
 to observe or explain the active backend path. Set `offscreenRender: false` to force main-thread
@@ -985,6 +988,8 @@ Browser/device support matrix (including webOS TV): [docs/COMPATIBILITY.md](./do
 - `getCueMetadata(index: number): SubtitleCueMetadata | null` returns metadata for a specific cue.
 - `getCacheLimit(): number` returns the active frame-cache limit.
 - `setCacheLimit(limit: number): void` updates the frame-cache limit.
+- `setPrefetchWindow(window?: { before?: number; after?: number }): void` updates the prefetch window in-place.
+- `setDebug(debug: boolean): void` toggles debug diagnostics in-place.
 - `clearFrameCache(): void` clears the renderer-side and parser-side frame cache.
 - `prefetchRange(startIndex: number, endIndex: number): Promise<void>` prefetches decoded frames for a cue range.
 - `prefetchAroundTime(time: number, before?: number, after?: number): Promise<void>` prefetches around a playback time in seconds.
@@ -1018,7 +1023,8 @@ Browser/device support matrix (including webOS TV): [docs/COMPATIBILITY.md](./do
 - `renderAtIndex(index: number): SubtitleData | undefined` renders a cue by index.
 - `renderAtTimestamp(timeSeconds: number): SubtitleData | undefined` renders a cue at a playback time.
 - `getMetadata(): SubtitleParserMetadata` returns parser metadata.
-- `getCueMetadata(index: number): SubtitleCueMetadata | null` returns cue metadata.
+- `getCueMetadata(index: number, options?: SubtitleCueMetadataOptions): SubtitleCueMetadata | null` returns cue metadata (pass `{ includeBounds: false }` to skip pixel decoding on uncached cues).
+- `getCueEndTime(index: number): number` returns the cue end time in milliseconds without decoding pixels.
 - `clearCache(): void` clears parser-side caches.
 - `dispose(): void` frees parser resources.
 
@@ -1031,8 +1037,9 @@ Browser/device support matrix (including webOS TV): [docs/COMPATIBILITY.md](./do
 #### `VobSubParserLowLevel`
 
 - `loadFromData(idxContent: string, subData: Uint8Array): void` loads IDX and SUB data (simple in-memory path).
-- `loadFromIdx(idxContent: string): void` indexes timestamps from IDX before packet bytes arrive.
-- `attachSubData(subData: Uint8Array): void` attaches `.sub` packets after an IDX-first load.
+- `loadFromIdx(idxContent: string): void` indexes timestamps and `.sub` file positions from IDX before packet bytes arrive.
+- `attachSubData(subData: Uint8Array): void` attaches full `.sub` packets after an IDX-first load.
+- `getCueFilePositions(): Float64Array` / `setSubTotalSize(totalBytes: number): void` / `addSubRange(startOffset: number, data: Uint8Array): void` / `hasSubRangeForCue(index: number): boolean` support sparse on-demand `.sub` range loading.
 - `hasSubData: boolean` whether packet bytes are currently attached.
 - `loadFromSubOnly(subData: Uint8Array): void` loads SUB-only VobSub data.
 - `getTimestamps(): Float64Array`, `count`, `findIndexAtTimestamp()`, `renderAtIndex()`, `renderAtTimestamp()`, `getMetadata()`, `getCueMetadata()`, `clearCache()`, and `dispose()` behave like `PgsParser`.
@@ -1147,6 +1154,7 @@ Both shapes expose:
 - `pendingRenders`
 - `totalEntries`
 - `currentIndex`
+- `syncMode`
 
 Related diagnostics shapes:
 
@@ -1172,7 +1180,7 @@ interface SubtitleParserMetadata {
 ```ts
 interface SubtitleCueMetadata {
   index: number
-  format: 'pgs' | 'vobsub'
+  format: 'pgs' | 'vobsub' | 'dvb'
   startTime: number
   endTime: number
   duration: number
