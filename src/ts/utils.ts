@@ -381,6 +381,8 @@ export function convertFrameData(frame: FrameData): SubtitleData {
   return { width: frame.width, height: frame.height, compositionData }
 }
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
+
 /** trim Transparent Image Data. */
 export function trimTransparentImageData(
   pixels: Uint8Array | Uint8ClampedArray,
@@ -394,28 +396,146 @@ export function trimTransparentImageData(
   }
 
   let minX = width
-  let minY = height
+  let minY = -1
   let maxX = -1
   let maxY = -1
+  const maxRightLimit = width - 1
 
-  for (let index = 3; index < clampedPixels.length; index += 4) {
-    if (clampedPixels[index] === 0) continue
+  if (IS_LITTLE_ENDIAN && (clampedPixels.byteOffset & 3) === 0) {
+    const u32 = new Uint32Array(clampedPixels.buffer, clampedPixels.byteOffset, width * height)
 
-    const pixelIndex = (index - 3) >> 2
-    const y = Math.floor(pixelIndex / width)
-    const x = pixelIndex - y * width
+    // 1. Find minY top-down and initial minX/maxX on that row.
+    for (let y = 0; y < height; y++) {
+      const rowStart = y * width
+      const rowEnd = rowStart + width
+      for (let i = rowStart; i < rowEnd; i++) {
+        if (u32[i] >= 0x01000000) {
+          minY = y
+          minX = i - rowStart
+          maxX = minX
+          for (let j = rowEnd - 1; j > i; j--) {
+            if (u32[j] >= 0x01000000) {
+              maxX = j - rowStart
+              break
+            }
+          }
+          break
+        }
+      }
+      if (minY !== -1) break
+    }
 
-    if (x < minX) minX = x
-    if (y < minY) minY = y
-    if (x > maxX) maxX = x
-    if (y > maxY) maxY = y
+    if (minY === -1) {
+      return null
+    }
+
+    // 2. Find maxY bottom-up and expand minX/maxX on that row.
+    maxY = minY
+    for (let y = height - 1; y > minY; y--) {
+      const rowStart = y * width
+      const rowEnd = rowStart + width
+      for (let i = rowStart; i < rowEnd; i++) {
+        if (u32[i] >= 0x01000000) {
+          maxY = y
+          const x = i - rowStart
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+          for (let j = rowEnd - 1; j > rowStart + maxX; j--) {
+            if (u32[j] >= 0x01000000) {
+              maxX = j - rowStart
+              break
+            }
+          }
+          break
+        }
+      }
+      if (maxY !== minY) break
+    }
+
+    // 3. Narrow minX/maxX across middle rows, scanning only outside [minX..maxX].
+    for (let y = minY + 1; y < maxY && (minX > 0 || maxX < maxRightLimit); y++) {
+      const rowStart = y * width
+      for (let x = 0; x < minX; x++) {
+        if (u32[rowStart + x] >= 0x01000000) {
+          minX = x
+          break
+        }
+      }
+      for (let x = maxRightLimit; x > maxX; x--) {
+        if (u32[rowStart + x] >= 0x01000000) {
+          maxX = x
+          break
+        }
+      }
+    }
+  } else {
+    // Fallback for unaligned byteOffset or big-endian architectures.
+    const rowStride = width * 4
+
+    for (let y = 0; y < height; y++) {
+      const rowAlphaStart = y * rowStride + 3
+      const rowAlphaEnd = rowAlphaStart + rowStride
+      for (let i = rowAlphaStart; i < rowAlphaEnd; i += 4) {
+        if (clampedPixels[i] !== 0) {
+          minY = y
+          minX = (i - rowAlphaStart) >> 2
+          maxX = minX
+          for (let j = rowAlphaEnd - 4; j > i; j -= 4) {
+            if (clampedPixels[j] !== 0) {
+              maxX = (j - rowAlphaStart) >> 2
+              break
+            }
+          }
+          break
+        }
+      }
+      if (minY !== -1) break
+    }
+
+    if (minY === -1) {
+      return null
+    }
+
+    maxY = minY
+    for (let y = height - 1; y > minY; y--) {
+      const rowAlphaStart = y * rowStride + 3
+      const rowAlphaEnd = rowAlphaStart + rowStride
+      for (let i = rowAlphaStart; i < rowAlphaEnd; i += 4) {
+        if (clampedPixels[i] !== 0) {
+          maxY = y
+          const x = (i - rowAlphaStart) >> 2
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+          for (let j = rowAlphaEnd - 4; j > rowAlphaStart + maxX * 4; j -= 4) {
+            if (clampedPixels[j] !== 0) {
+              maxX = (j - rowAlphaStart) >> 2
+              break
+            }
+          }
+          break
+        }
+      }
+      if (maxY !== minY) break
+    }
+
+    for (let y = minY + 1; y < maxY && (minX > 0 || maxX < maxRightLimit); y++) {
+      const rowAlphaStart = y * rowStride + 3
+      for (let x = 0; x < minX; x++) {
+        if (clampedPixels[rowAlphaStart + x * 4] !== 0) {
+          minX = x
+          break
+        }
+      }
+      for (let x = maxRightLimit; x > maxX; x--) {
+        if (clampedPixels[rowAlphaStart + x * 4] !== 0) {
+          maxX = x
+          break
+        }
+      }
+    }
   }
 
-  if (maxX < minX || maxY < minY) {
-    return null
-  }
-
-  if (minX === 0 && minY === 0 && maxX === width - 1 && maxY === height - 1) {
+  if (minX === 0 && minY === 0 && maxX === maxRightLimit && maxY === height - 1) {
     const imageDataPixels = clampedPixels as Uint8ClampedArray<ArrayBuffer>
 
     return {
@@ -429,10 +549,16 @@ export function trimTransparentImageData(
   const trimmedHeight = maxY - minY + 1
   const trimmedPixels = new Uint8ClampedArray(trimmedWidth * trimmedHeight * 4)
 
-  for (let y = 0; y < trimmedHeight; y++) {
-    const sourceStart = ((minY + y) * width + minX) * 4
-    const sourceEnd = sourceStart + trimmedWidth * 4
-    trimmedPixels.set(clampedPixels.subarray(sourceStart, sourceEnd), y * trimmedWidth * 4)
+  if (trimmedWidth === width) {
+    const sourceStart = minY * width * 4
+    const sourceEnd = (maxY + 1) * width * 4
+    trimmedPixels.set(clampedPixels.subarray(sourceStart, sourceEnd))
+  } else {
+    const trimmedRowBytes = trimmedWidth * 4
+    for (let y = 0; y < trimmedHeight; y++) {
+      const sourceStart = ((minY + y) * width + minX) * 4
+      trimmedPixels.set(clampedPixels.subarray(sourceStart, sourceStart + trimmedRowBytes), y * trimmedRowBytes)
+    }
   }
 
   return {

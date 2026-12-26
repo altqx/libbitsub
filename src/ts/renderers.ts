@@ -174,8 +174,15 @@ abstract class BaseVideoSubtitleRenderer {
   protected onEvent?: (event: SubtitleRendererEvent) => void
   protected onWarning?: (warning: SubtitleDiagnosticWarning) => void
   protected currentRendererBackend: SubtitleRendererBackend | null = null
-  protected readonly debug: boolean
+  protected debug: boolean
   protected lastRenderInfo: SubtitleLastRenderInfo | null = null
+  protected lastDirtyRect: { x: number; y: number; width: number; height: number } | null = null
+  protected canvasNeedsFullClear = true
+  private canvasSizedOnce = false
+  private lastCanvasStyleLeft = ''
+  private lastCanvasStyleTop = ''
+  private lastCanvasStyleWidth = ''
+  private lastCanvasStyleHeight = ''
 
   private loadedMetadataHandler: (() => void) | null = null
   private seekedHandler: (() => void) | null = null
@@ -394,38 +401,71 @@ abstract class BaseVideoSubtitleRenderer {
     return supportsFrameAwareSync(this.video, this.frameAwareSync) ? 'video-frame' : 'animation-frame'
   }
 
+  /** Update prefetch window around the active cue in-place. */
+  setPrefetchWindow(window?: { before?: number; after?: number }): void {
+    this.prefetchBefore = Math.max(0, Math.floor(window?.before ?? 0))
+    this.prefetchAfter = Math.max(0, Math.floor(window?.after ?? 0))
+  }
+
+  /** Enable or disable debug diagnostics capture in-place. */
+  setDebug(debug: boolean): void {
+    this.debug = Boolean(debug)
+  }
+
   /** Set display settings and force re-render */
   setDisplaySettings(settings: Partial<SubtitleDisplaySettings>): void {
-    const nextSettings = {
-      ...this.displaySettings,
-      ...settings
+    const prev = this.displaySettings
+    const scale = Math.max(0.1, Math.min(3.0, settings.scale ?? prev.scale))
+    const rawAspect = settings.aspectMode ?? prev.aspectMode
+    const aspectMode =
+      rawAspect === 'stretch' || rawAspect === 'contain' || rawAspect === 'cover'
+        ? rawAspect
+        : DEFAULT_DISPLAY_SETTINGS.aspectMode
+    const verticalOffset = Math.max(-50, Math.min(50, settings.verticalOffset ?? prev.verticalOffset))
+    const horizontalOffset = Math.max(-50, Math.min(50, settings.horizontalOffset ?? prev.horizontalOffset))
+    const horizontalAlign = settings.horizontalAlign ?? prev.horizontalAlign
+    const bottomPadding = Math.max(0, Math.min(50, settings.bottomPadding ?? prev.bottomPadding))
+    const safeArea = Math.max(0, Math.min(25, settings.safeArea ?? prev.safeArea))
+    const opacity = Math.max(0, Math.min(1, settings.opacity ?? prev.opacity))
+
+    if (
+      scale === prev.scale &&
+      aspectMode === prev.aspectMode &&
+      verticalOffset === prev.verticalOffset &&
+      horizontalOffset === prev.horizontalOffset &&
+      horizontalAlign === prev.horizontalAlign &&
+      bottomPadding === prev.bottomPadding &&
+      safeArea === prev.safeArea &&
+      opacity === prev.opacity
+    ) {
+      return
     }
 
-    nextSettings.scale = Math.max(0.1, Math.min(3.0, nextSettings.scale))
-    if (!['stretch', 'contain', 'cover'].includes(nextSettings.aspectMode)) {
-      nextSettings.aspectMode = DEFAULT_DISPLAY_SETTINGS.aspectMode
+    this.displaySettings = {
+      scale,
+      aspectMode,
+      verticalOffset,
+      horizontalOffset,
+      horizontalAlign,
+      bottomPadding,
+      safeArea,
+      opacity
     }
-    nextSettings.verticalOffset = Math.max(-50, Math.min(50, nextSettings.verticalOffset))
-    nextSettings.horizontalOffset = Math.max(-50, Math.min(50, nextSettings.horizontalOffset))
-    nextSettings.bottomPadding = Math.max(0, Math.min(50, nextSettings.bottomPadding))
-    nextSettings.safeArea = Math.max(0, Math.min(25, nextSettings.safeArea))
-    nextSettings.opacity = Math.max(0, Math.min(1, nextSettings.opacity))
 
-    const changed = JSON.stringify(nextSettings) !== JSON.stringify(this.displaySettings)
-    this.displaySettings = nextSettings
-
-    // Force re-render if settings changed
-    if (changed) {
-      this.invalidatePresentation()
-      this.lastRenderedIndex = -1
-      this.lastRenderedTime = -1
-      this.renderPausedFrame()
-    }
+    // Force re-render when settings changed
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
+    this.invalidatePresentation()
+    this.lastRenderedIndex = -1
+    this.lastRenderedTime = -1
+    this.renderPausedFrame()
   }
 
   /** Reset display settings to defaults */
   resetDisplaySettings(): void {
     this.displaySettings = { ...DEFAULT_DISPLAY_SETTINGS }
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
     this.invalidatePresentation()
     this.lastRenderedIndex = -1
     this.lastRenderedTime = -1
@@ -471,6 +511,8 @@ abstract class BaseVideoSubtitleRenderer {
     this.lastCueIndex = null
     this.currentCueMetadata = null
     this.lastRenderInfo = null
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
     this.offscreenFrameMetadata.clear()
 
     const state = this.getWorkerRendererState()
@@ -899,6 +941,8 @@ abstract class BaseVideoSubtitleRenderer {
   private initCanvas2D(): void {
     if (this.disposed || !this.canvas) return
     this.ctx = this.canvas.getContext('2d')
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
     this.useWebGPU = false
     this.useWebGL2 = false
     this.emitRendererBackend('canvas2d')
@@ -924,23 +968,23 @@ abstract class BaseVideoSubtitleRenderer {
     return this.devicePixelRatioCap === null ? devicePixelRatio : Math.min(devicePixelRatio, this.devicePixelRatioCap)
   }
 
-  private getCanvasMountOffset(): { x: number; y: number } {
+  private getCanvasMountOffset(videoRect?: DOMRect): { x: number; y: number } {
     if (!this.overlayContainer) return { x: 0, y: 0 }
 
     const containerElement = this.getContainerElement(this.overlayContainer)
     if (typeof containerElement.getBoundingClientRect !== 'function') return { x: 0, y: 0 }
 
-    const videoRect = this.video.getBoundingClientRect()
+    const rect = videoRect ?? this.video.getBoundingClientRect()
     const containerRect = containerElement.getBoundingClientRect()
     return {
-      x: (videoRect.left ?? videoRect.x) - (containerRect.left ?? containerRect.x),
-      y: (videoRect.top ?? videoRect.y) - (containerRect.top ?? containerRect.y)
+      x: (rect.left ?? rect.x) - (containerRect.left ?? containerRect.x),
+      y: (rect.top ?? rect.y) - (containerRect.top ?? containerRect.y)
     }
   }
 
   /** Calculate the actual video content bounds, accounting for letterboxing/pillarboxing */
-  protected getVideoContentBounds(): { x: number; y: number; width: number; height: number } {
-    const rect = this.video.getBoundingClientRect()
+  protected getVideoContentBounds(videoRect?: DOMRect): { x: number; y: number; width: number; height: number } {
+    const rect = videoRect ?? this.video.getBoundingClientRect()
     const videoWidth = this.video.videoWidth || rect.width
     const videoHeight = this.video.videoHeight || rect.height
 
@@ -980,24 +1024,63 @@ abstract class BaseVideoSubtitleRenderer {
   protected updateCanvasSize(): void {
     if (!this.canvas) return
 
-    const bounds = this.getVideoContentBounds()
+    // Read video layout once and share it across bounds & mount-offset calculations.
+    const videoRect = this.video.getBoundingClientRect()
+    const bounds = this.getVideoContentBounds(videoRect)
     const width = bounds.width > 0 ? bounds.width : this.video.videoWidth || 1920
     const height = bounds.height > 0 ? bounds.height : this.video.videoHeight || 1080
 
     const pixelRatio = this.getDevicePixelRatio()
     const pixelWidth = Math.max(1, width * pixelRatio)
     const pixelHeight = Math.max(1, height * pixelRatio)
+
+    const mountOffset = this.getCanvasMountOffset(videoRect)
+    const styleLeft = `${mountOffset.x + bounds.x}px`
+    const styleTop = `${mountOffset.y + bounds.y}px`
+    const styleWidth = `${bounds.width}px`
+    const styleHeight = `${bounds.height}px`
+
+    const offscreenMode = this.useWorkerOffscreen || this.pendingWorkerOffscreen || this.offscreenTransferPending
+    const pixelSizeChanged =
+      !this.canvasSizedOnce ||
+      pixelWidth !== this.canvasPixelWidth ||
+      pixelHeight !== this.canvasPixelHeight ||
+      (!offscreenMode && (this.canvas.width !== pixelWidth || this.canvas.height !== pixelHeight))
+
+    const styleChanged =
+      !this.canvasSizedOnce ||
+      styleLeft !== this.lastCanvasStyleLeft ||
+      styleTop !== this.lastCanvasStyleTop ||
+      styleWidth !== this.lastCanvasStyleWidth ||
+      styleHeight !== this.lastCanvasStyleHeight
+
+    if (!pixelSizeChanged && !styleChanged) {
+      return
+    }
+
+    this.canvasSizedOnce = true
+
+    if (styleChanged) {
+      this.canvas.style.left = styleLeft
+      this.canvas.style.top = styleTop
+      this.canvas.style.width = styleWidth
+      this.canvas.style.height = styleHeight
+      this.lastCanvasStyleLeft = styleLeft
+      this.lastCanvasStyleTop = styleTop
+      this.lastCanvasStyleWidth = styleWidth
+      this.lastCanvasStyleHeight = styleHeight
+    }
+
+    if (!pixelSizeChanged) {
+      return
+    }
+
     this.canvasPixelWidth = pixelWidth
     this.canvasPixelHeight = pixelHeight
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
 
-    // Position canvas to match video content area
-    const mountOffset = this.getCanvasMountOffset()
-    this.canvas.style.left = `${mountOffset.x + bounds.x}px`
-    this.canvas.style.top = `${mountOffset.y + bounds.y}px`
-    this.canvas.style.width = `${bounds.width}px`
-    this.canvas.style.height = `${bounds.height}px`
-
-    if (this.useWorkerOffscreen || this.pendingWorkerOffscreen || this.offscreenTransferPending) {
+    if (offscreenMode) {
       const state = this.getWorkerRendererState()
       if (this.useWorkerOffscreen && state.sessionId && state.workerReady) {
         sendToWorker({
@@ -1492,8 +1575,21 @@ abstract class BaseVideoSubtitleRenderer {
   private renderFrameCanvas2D(data: SubtitleData | undefined, index: number): void {
     if (!this.ctx || !this.canvas) return
 
-    // Clear canvas
-    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height)
+    // Clear only the previous frame's dirty bounding box when known; fall back to
+    // full clear after resize, reset, init, or display-settings changes.
+    if (this.canvasNeedsFullClear) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height)
+      this.canvasNeedsFullClear = false
+      this.lastDirtyRect = null
+    } else if (this.lastDirtyRect) {
+      this.ctx.clearRect(
+        this.lastDirtyRect.x,
+        this.lastDirtyRect.y,
+        this.lastDirtyRect.width,
+        this.lastDirtyRect.height
+      )
+      this.lastDirtyRect = null
+    }
 
     // If no subtitle at this index, we're done
     if (index < 0 || !data || data.compositionData.length === 0) {
@@ -1509,28 +1605,68 @@ abstract class BaseVideoSubtitleRenderer {
     this.ctx.save()
     this.ctx.globalAlpha = layout.opacity
 
+    let dirtyMinX = Number.POSITIVE_INFINITY
+    let dirtyMinY = Number.POSITIVE_INFINITY
+    let dirtyMaxX = Number.NEGATIVE_INFINITY
+    let dirtyMaxY = Number.NEGATIVE_INFINITY
+
     for (const comp of data.compositionData) {
       if (!this.tempCanvas || !this.tempCtx) continue
 
-      // Resize temp canvas if needed
-      if (this.tempCanvas.width !== comp.pixelData.width || this.tempCanvas.height !== comp.pixelData.height) {
-        this.tempCanvas.width = comp.pixelData.width
-        this.tempCanvas.height = comp.pixelData.height
+      const cw = comp.pixelData.width
+      const ch = comp.pixelData.height
+      if (cw <= 0 || ch <= 0) continue
+
+      // Grow-only scratch canvas (rounded up to 256px buckets after initial sizing)
+      // avoids repeated 2D backing-store reallocations as cue dimensions fluctuate.
+      if (this.tempCanvas.width < cw) {
+        this.tempCanvas.width = cw <= 1 ? cw : (cw + 255) & ~255
+      }
+      if (this.tempCanvas.height < ch) {
+        this.tempCanvas.height = ch <= 1 ? ch : (ch + 255) & ~255
       }
 
       this.tempCtx.putImageData(comp.pixelData, 0, 0)
 
+      // Clear a 1px transparent guard border when drawing a sub-rect of a larger scratch canvas
+      // so scaled drawImage linear filtering never bleeds stale pixels from a previous larger cue.
+      if (cw < this.tempCanvas.width && typeof this.tempCtx.clearRect === 'function') {
+        this.tempCtx.clearRect(cw, 0, 1, Math.min(ch + 1, this.tempCanvas.height))
+      }
+      if (ch < this.tempCanvas.height && typeof this.tempCtx.clearRect === 'function') {
+        this.tempCtx.clearRect(0, ch, Math.min(cw + 1, this.tempCanvas.width), 1)
+      }
+
       // Calculate position with scale and offset applied
-      // Center the scaled content horizontally
-      const scaledWidth = comp.pixelData.width * layout.scaleX
-      const scaledHeight = comp.pixelData.height * layout.scaleY
+      const scaledWidth = cw * layout.scaleX
+      const scaledHeight = ch * layout.scaleY
       const adjustedX = comp.x * layout.scaleX + layout.shiftX
       const adjustedY = comp.y * layout.scaleY + layout.shiftY
 
-      this.ctx.drawImage(this.tempCanvas, adjustedX, adjustedY, scaledWidth, scaledHeight)
+      this.ctx.drawImage(this.tempCanvas, 0, 0, cw, ch, adjustedX, adjustedY, scaledWidth, scaledHeight)
+
+      const x0 = Math.min(adjustedX, adjustedX + scaledWidth)
+      const y0 = Math.min(adjustedY, adjustedY + scaledHeight)
+      const x1 = Math.max(adjustedX, adjustedX + scaledWidth)
+      const y1 = Math.max(adjustedY, adjustedY + scaledHeight)
+      if (x0 < dirtyMinX) dirtyMinX = x0
+      if (y0 < dirtyMinY) dirtyMinY = y0
+      if (x1 > dirtyMaxX) dirtyMaxX = x1
+      if (y1 > dirtyMaxY) dirtyMaxY = y1
     }
 
     this.ctx.restore()
+
+    if (dirtyMaxX > dirtyMinX && dirtyMaxY > dirtyMinY) {
+      // Inflate by 2px on each edge for subpixel/filtering safety and clamp to canvas bounds.
+      const cx = Math.max(0, Math.floor(dirtyMinX) - 2)
+      const cy = Math.max(0, Math.floor(dirtyMinY) - 2)
+      const cx2 = Math.min(this.canvas.width, Math.ceil(dirtyMaxX) + 2)
+      const cy2 = Math.min(this.canvas.height, Math.ceil(dirtyMaxY) + 2)
+      if (cx2 > cx && cy2 > cy) {
+        this.lastDirtyRect = { x: cx, y: cy, width: cx2 - cx, height: cy2 - cy }
+      }
+    }
   }
 
   /** Dispose of all resources. */
@@ -1579,6 +1715,9 @@ abstract class BaseVideoSubtitleRenderer {
     this.tempCanvas = null
     this.tempCtx = null
     this.lastRenderedData = null
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
+    this.canvasSizedOnce = false
     this.currentCueMetadata = null
     this.parserMetadata = null
     this.lastRenderInfo = null

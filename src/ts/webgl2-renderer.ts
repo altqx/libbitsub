@@ -6,6 +6,7 @@ const VERTEX_SHADER_SRC = /* glsl */ `#version 300 es
 
 uniform vec2 u_resolution;
 uniform vec4 u_destRect; // x, y, w, h in pixels
+uniform vec2 u_uvScale;  // activeW / capW, activeH / capH
 
 out vec2 v_texCoord;
 
@@ -19,7 +20,7 @@ void main() {
   else if (gl_VertexID == 4) unitPos = vec2(1.0, 1.0);
   else                       unitPos = vec2(0.0, 1.0);
 
-  v_texCoord = unitPos;
+  v_texCoord = unitPos * u_uvScale;
 
   // Convert pixel position to clip space
   vec2 pixelPos = u_destRect.xy + unitPos * u_destRect.zw;
@@ -30,27 +31,97 @@ void main() {
 }
 `
 
-// GLSL ES 3.00 Fragment Shader - sample RGBA texture directly
+// GLSL ES 3.00 Fragment Shader - sample RGBA texture clamped to active sub-rect
 const FRAGMENT_SHADER_SRC = /* glsl */ `#version 300 es
-precision mediump float;
+precision highp float;
 
 uniform sampler2D u_texture;
 uniform float u_opacity;
+uniform vec4 u_uvBounds; // minU, minV, maxU, maxV (half-texel inset within pooled texture)
 
 in vec2 v_texCoord;
 out vec4 outColor;
 
 void main() {
+  // Clamp to active sub-rect texel centers so LINEAR filtering never bleeds stale texels.
+  vec2 uv = clamp(v_texCoord, u_uvBounds.xy, u_uvBounds.zw);
   // Texture is pre-multiplied alpha; output as-is for premultiplied blending
-  outColor = texture(u_texture, v_texCoord) * u_opacity;
+  outColor = texture(u_texture, uv) * u_opacity;
 }
 `
 
+const MAX_POOLED_SLOTS = 8
+const SHRINK_MIN_PIXELS = 1024 * 1024 // 4 MiB RGBA threshold before reclaiming oversized pooled textures
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
+
+function nextPooledDim(needed: number): number {
+  if (needed <= 64) return 64
+  if (needed <= 2048) {
+    let dim = 64
+    while (dim < needed) dim <<= 1
+    return dim
+  }
+  return (needed + 63) & ~63
+}
+
+function premultiplyRgbaInto(src: Uint8ClampedArray, dst: Uint8Array): void {
+  const len = src.length
+  if (IS_LITTLE_ENDIAN && (src.byteOffset & 3) === 0 && (dst.byteOffset & 3) === 0) {
+    const pixelCount = len >>> 2
+    const src32 = new Uint32Array(src.buffer, src.byteOffset, pixelCount)
+    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, pixelCount)
+    for (let i = 0; i < pixelCount; i++) {
+      const px = src32[i]
+      const a = px >>> 24
+      if (a === 255) {
+        dst32[i] = px
+      } else if (a === 0) {
+        dst32[i] = 0
+      } else {
+        const r = (px & 0xff) * a + 128
+        const g = ((px >>> 8) & 0xff) * a + 128
+        const b = ((px >>> 16) & 0xff) * a + 128
+        const pr = (r + (r >>> 8)) >>> 8
+        const pg = (g + (g >>> 8)) >>> 8
+        const pb = (b + (b >>> 8)) >>> 8
+        dst32[i] = (pr | (pg << 8) | (pb << 16) | (a << 24)) >>> 0
+      }
+    }
+    return
+  }
+
+  for (let j = 0; j < len; j += 4) {
+    const a = src[j + 3]
+    if (a === 255) {
+      dst[j] = src[j]
+      dst[j + 1] = src[j + 1]
+      dst[j + 2] = src[j + 2]
+      dst[j + 3] = 255
+    } else if (a === 0) {
+      dst[j] = 0
+      dst[j + 1] = 0
+      dst[j + 2] = 0
+      dst[j + 3] = 0
+    } else {
+      const r = src[j] * a + 128
+      const g = src[j + 1] * a + 128
+      const b = src[j + 2] * a + 128
+      dst[j] = (r + (r >>> 8)) >>> 8
+      dst[j + 1] = (g + (g >>> 8)) >>> 8
+      dst[j + 2] = (b + (b >>> 8)) >>> 8
+      dst[j + 3] = a
+    }
+  }
+}
+
 interface TextureInfo {
   texture: WebGLTexture
+  capacityWidth: number
+  capacityHeight: number
+  /** Active uploaded dimensions for the cached sourceData. */
   width: number
   height: number
-  /** Reference to the last uploaded source pixel data – used to skip redundant premultiplication + re-upload. */
+  /** Reference to the last uploaded source pixel data – used to skip redundant upload. */
   sourceData: Uint8ClampedArray | null
 }
 
@@ -86,11 +157,15 @@ export class WebGL2Renderer {
   // Cached uniform locations
   private uResolution: WebGLUniformLocation | null = null
   private uDestRect: WebGLUniformLocation | null = null
+  private uUvScale: WebGLUniformLocation | null = null
+  private uUvBounds: WebGLUniformLocation | null = null
   private uTexture: WebGLUniformLocation | null = null
   private uOpacity: WebGLUniformLocation | null = null
 
   // Texture pool for compositions (indexed by slot)
   private textures: (TextureInfo | undefined)[] = []
+  private premulScratch: Uint8Array | null = null
+  private _useUnpackPremultiply = false
 
   private _canvas: HTMLCanvasElement | null = null
   private _initialized = false
@@ -155,6 +230,8 @@ export class WebGL2Renderer {
     // Cache uniform locations
     this.uResolution = gl.getUniformLocation(program, 'u_resolution')
     this.uDestRect = gl.getUniformLocation(program, 'u_destRect')
+    this.uUvScale = gl.getUniformLocation(program, 'u_uvScale')
+    this.uUvBounds = gl.getUniformLocation(program, 'u_uvBounds')
     this.uTexture = gl.getUniformLocation(program, 'u_texture')
     this.uOpacity = gl.getUniformLocation(program, 'u_opacity')
 
@@ -166,6 +243,16 @@ export class WebGL2Renderer {
     gl.uniform2f(this.uResolution, width, height)
     gl.uniform1i(this.uTexture, 0)
     gl.uniform1f(this.uOpacity, 1)
+
+    // Let WebGL premultiply alpha natively on upload when pixelStorei is available.
+    this._useUnpackPremultiply =
+      typeof gl.pixelStorei === 'function' && typeof gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL === 'number'
+    if (this._useUnpackPremultiply) {
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+      if (typeof gl.UNPACK_ALIGNMENT === 'number') {
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+      }
+    }
 
     // Premultiplied alpha blending: src=ONE, dst=ONE_MINUS_SRC_ALPHA
     gl.enable(gl.BLEND)
@@ -195,7 +282,15 @@ export class WebGL2Renderer {
    * Update canvas dimensions.
    */
   updateSize(width: number, height: number): void {
-    if (!this.gl || !this._canvas) return
+    if (!this.gl || !this._canvas || width <= 0 || height <= 0) return
+    if (
+      width === this._width &&
+      height === this._height &&
+      this._canvas.width === width &&
+      this._canvas.height === height
+    ) {
+      return
+    }
 
     this._canvas.width = width
     this._canvas.height = height
@@ -210,16 +305,25 @@ export class WebGL2Renderer {
   private _ensureTexture(index: number, width: number, height: number): TextureInfo {
     const gl = this.gl!
     const existing = this.textures[index]
+    let shrink = false
 
-    if (existing && existing.width === width && existing.height === height) {
-      return existing
-    }
-
-    // Delete old texture if size changed
     if (existing) {
+      const fits = existing.capacityWidth >= width && existing.capacityHeight >= height
+      const existingPixels = existing.capacityWidth * existing.capacityHeight
+      const neededPixels = width * height
+      // Only reclaim if the pooled texture is huge and >4x oversized for the current cue.
+      shrink = existingPixels > SHRINK_MIN_PIXELS && existingPixels > neededPixels * 4
+      if (fits && !shrink) {
+        return existing
+      }
       gl.deleteTexture(existing.texture)
     }
 
+    // Grow monotonically on both axes so width/height fluctuations don't thrash reallocation.
+    const capacityWidth =
+      existing && !shrink ? Math.max(existing.capacityWidth, nextPooledDim(width)) : nextPooledDim(width)
+    const capacityHeight =
+      existing && !shrink ? Math.max(existing.capacityHeight, nextPooledDim(height)) : nextPooledDim(height)
     const texture = gl.createTexture()
     if (!texture) throw new Error('Failed to create WebGL2 texture')
 
@@ -228,12 +332,28 @@ export class WebGL2Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    // Allocate storage
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+    // Allocate storage at pooled capacity
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, capacityWidth, capacityHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
 
-    const info: TextureInfo = { texture, width, height, sourceData: null }
+    const info: TextureInfo = {
+      texture,
+      capacityWidth,
+      capacityHeight,
+      width: 0,
+      height: 0,
+      sourceData: null
+    }
     this.textures[index] = info
     return info
+  }
+
+  private _getPremulScratch(byteLength: number): Uint8Array {
+    if (!this.premulScratch || this.premulScratch.byteLength < byteLength) {
+      this.premulScratch = new Uint8Array(byteLength)
+    }
+    return this.premulScratch.byteLength === byteLength
+      ? this.premulScratch
+      : this.premulScratch.subarray(0, byteLength)
   }
 
   /**
@@ -271,20 +391,29 @@ export class WebGL2Renderer {
       const info = this._ensureTexture(i, width, height)
       gl.bindTexture(gl.TEXTURE_2D, info.texture)
 
-      // Only premultiply and re-upload if the source ImageData buffer has changed
-      if (info.sourceData !== data) {
-        const uploadData = new Uint8Array(data.length)
-        for (let j = 0; j < data.length; j += 4) {
-          const a = data[j + 3]
-          const af = a / 255
-          uploadData[j] = (data[j] * af + 0.5) | 0
-          uploadData[j + 1] = (data[j + 1] * af + 0.5) | 0
-          uploadData[j + 2] = (data[j + 2] * af + 0.5) | 0
-          uploadData[j + 3] = a
+      // Only re-upload if the source ImageData buffer or dimensions changed
+      if (info.sourceData !== data || info.width !== width || info.height !== height) {
+        if (this._useUnpackPremultiply) {
+          if (typeof ImageData !== 'undefined' && pixelData instanceof ImageData) {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixelData)
+          } else {
+            const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, view)
+          }
+        } else {
+          const uploadData = this._getPremulScratch(data.length)
+          premultiplyRgbaInto(data, uploadData)
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, uploadData)
         }
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, uploadData)
         info.sourceData = data
+        info.width = width
+        info.height = height
       }
+
+      const invCapW = 1 / info.capacityWidth
+      const invCapH = 1 / info.capacityHeight
+      gl.uniform2f(this.uUvScale, width * invCapW, height * invCapH)
+      gl.uniform4f(this.uUvBounds, 0.5 * invCapW, 0.5 * invCapH, (width - 0.5) * invCapW, (height - 0.5) * invCapH)
 
       // Calculate scaled position and size (mirrors WebGPU renderer maths)
       const scaledWidth = width * scaleX
@@ -298,13 +427,14 @@ export class WebGL2Renderer {
       gl.drawArrays(gl.TRIANGLES, 0, 6)
     }
 
-    // Free GPU textures in slots beyond the current composition count
-    if (this.textures.length > compositions.length) {
-      for (let i = compositions.length; i < this.textures.length; i++) {
+    // Retain up to MAX_POOLED_SLOTS textures across 2<->1 composition oscillations; free excess slots.
+    const keepSlots = Math.max(compositions.length, MAX_POOLED_SLOTS)
+    if (this.textures.length > keepSlots) {
+      for (let i = keepSlots; i < this.textures.length; i++) {
         const stale = this.textures[i]
         if (stale) gl.deleteTexture(stale.texture)
       }
-      this.textures.length = compositions.length
+      this.textures.length = keepSlots
     }
   }
 
@@ -377,10 +507,13 @@ export class WebGL2Renderer {
     }
 
     this.textures = []
+    this.premulScratch = null
     this.program = null
     this.vao = null
     this.gl = null
     this._canvas = null
     this._initialized = false
+    this._width = 0
+    this._height = 0
   }
 }
