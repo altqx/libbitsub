@@ -21,6 +21,7 @@ Started as a fork of Arcus92's [libpgs-js](https://github.com/Arcus92/libpgs-js)
 - First-class diagnostics with structured error codes, warning hooks, and render/cache snapshots
 - TypeScript support with exported event and metadata types
 - Optional player integrations for Video.js, Shaka Player, hls.js, and React (core stays dependency-free)
+- Optional modern-WASM subtitle creation and encoding via `libbitsub/encode` (PGS, VobSub, multi-track `.mks`, DVB-SUB, SRT/WebVTT/full ASS rasterization, and cross-format transcoding) without adding any bytes to the decode-only root bundle
 
 ## Showcase
 
@@ -756,6 +757,144 @@ const parser = new UnifiedSubtitleParser({
 parser.loadAuto({ data: subtitleBytes, fileName: 'track.sup' })
 ```
 
+## Creating & Encoding Subtitles
+
+`libbitsub` supports creating, rasterizing, and transcoding graphical subtitles in both **Rust (`libbitsub-core`)** and **TypeScript (`libbitsub/encode`)**:
+
+- **Zero decode-bundle overhead**: the root `libbitsub` entry point (`pkg/` and `pkg-compat/`) remains strictly decode-only.
+- **Modern WASM only**: `libbitsub/encode` is backed by a separate `pkg-encode/` WASM module targeting modern WebAssembly engines (no `pkg-compat/` build).
+
+### Formats & Capabilities
+
+- **Blu-ray PGS (`.sup`)**: batch or incremental streaming (`PgsEncoder`, `encodePgs`), automatic 255-color quantization or lossless pre-indexed pixels, multi-ODS fragmentation, strict BD-ROM 2-window compliance, and palette-only fade updates (`palette_update_flag = 0x80`).
+- **VobSub (`.idx` + `.sub`) & raw `S_VOBSUB`**: global 16-color palette derivation, per-cue 2-bit interlaced RLE, and automatic DVD `CHG_COLCON` (`0x07`) multi-band overrides when cues need >4 colors (`VobSubEncoder`, `encodeVobSub`, `encodeVobSubRawTrack`).
+- **Matroska `.mks` (`S_VOBSUB`)**: single-track and multi-track muxing with RFC 1950 zlib compression (`ContentCompAlgo = 0`) or uncompressed blocks (`MksEncoder`, `encodeVobSubMks`, `encodeVobSubMksMulti`).
+- **DVB-SUB (ETSI EN 300 743)**: `pes` (MPEG-2 Private Stream 1 `0x000001BD`), `dv` (`libbitsub` `"DV"` framing), and `raw` (`0x20 0x00 ... 0xFF` / `segmentsOnly` for `S_DVBSUB`) framing modes at 2-bit, 4-bit, or 8-bit CLUT depth, with automatic Display Definition Segments for non-PAL resolutions (`DvbEncoder`, `encodeDvb`, `encodeDvbRawPackets`).
+- **Text, SRT, WebVTT, and Full ASS/SSA Rasterization**: pure-Rust shaping and rasterization (`harfrust` + `swash`/`zeno` + `fontdb` + `unicode-bidi` + `unicode-linebreak`) supporting styles, outlines, shadows, opaque boxes, `\blur`/`\be`, 2D/3D transforms, rect/vector `\clip`/`\iclip`, `\p` vector drawings, `\fad`/`\fade`, `\move`, `\t`, karaoke (`\k`/`\kf`/`\ko`), collision avoidance, and WebVTT cue settings/progressive reveal.
+  - **Browser / WASM**: supply TTF/OTF/TTC font bytes via `engine.addFontData(bytes)` or the `fonts` option (pure ASS `\p` vector drawings render without any fonts).
+  - **Native Rust**: also supports automatic OS font discovery via `engine.load_system_fonts()` (enabled by the default `system-fonts` Cargo feature).
+- **Cross-Format Transcoding**: convert directly between PGS, VobSub, `.mks`, and DVB-SUB (`transcodeSubtitles` in TypeScript; `cues_from_pgs`, `cues_from_vobsub`, `cues_from_dvb` in Rust).
+- **Optional Browser Web Worker Offloading**: pass `useWorker: true`, `onProgress`, and an `AbortSignal` (`signal`) to one-shot helpers—or manage a reusable `SubtitleEncoderWorker`—to keep heavy encoding off the main thread (falls back cleanly to main-thread async execution in Node/Bun/SSR).
+
+### TypeScript (`libbitsub/encode`)
+
+#### Encoding from bitmaps (RGBA or pre-indexed)
+
+```ts
+import { encodePgs, encodeVobSubMksMulti, encodeDvb } from 'libbitsub/encode'
+
+const controller = new AbortController()
+
+// Auto-quantized RGBA (Uint8Array, ImageData, HTMLCanvasElement, or OffscreenCanvas)
+const supBytes = await encodePgs(
+  [
+    {
+      startMs: 1000,
+      endMs: 3500,
+      regions: [{ x: 640, y: 900, width: 640, height: 80, rgba: rgbaBuffer }],
+      fade: { fadeInMs: 250, fadeOutMs: 250 }
+    }
+  ],
+  {
+    screenWidth: 1920,
+    screenHeight: 1080,
+    frameRate: '23.976',
+    useWorker: true,
+    signal: controller.signal,
+    onProgress: (p) => console.log(p.phase, p.completed, '/', p.total)
+  }
+)
+
+// Pre-indexed lossless region + multi-track .mks (S_VOBSUB, zlib)
+const mksBytes = await encodeVobSubMksMulti([
+  {
+    cues: [
+      {
+        startMs: 1000,
+        endMs: 3000,
+        regions: [{ x: 100, y: 380, width: 200, height: 40, indices, palette }]
+      }
+    ],
+    options: { screenWidth: 720, screenHeight: 480, language: 'en' },
+    trackName: 'English',
+    languageBcp47: 'en-US',
+    isDefault: true,
+    compression: 'zlib'
+  }
+])
+
+// DVB-SUB MPEG-2 PES (8-bit HD with auto-DDS)
+const dvbPes = await encodeDvb(
+  [{ startMs: 1000, endMs: 3000, regions: [{ x: 640, y: 900, width: 640, height: 80, rgba: rgbaBuffer }] }],
+  { screenWidth: 1920, screenHeight: 1080, bitDepth: 8, framing: 'pes' }
+)
+```
+
+#### Rendering SRT / WebVTT / ASS text into bitmap subtitles
+
+```ts
+import { encodeTextToPgs, encodeTextToVobSub, encodeTextToMks, encodeTextToDvb } from 'libbitsub/encode'
+
+const fontBytes = new Uint8Array(await (await fetch('/fonts/DejaVuSans.ttf')).arrayBuffer())
+
+const sup = await encodeTextToPgs(assOrSrtText, {
+  format: 'ass', // optional; auto-detects SRT / WebVTT / ASS when omitted
+  fonts: [fontBytes],
+  pgs: { screenWidth: 1920, screenHeight: 1080, frameRate: '23.976' },
+  useWorker: true
+})
+
+const vobsub = await encodeTextToVobSub(assOrSrtText, {
+  fonts: [fontBytes],
+  vobsub: { screenWidth: 720, screenHeight: 480, language: 'en' }
+})
+// vobsub.idx (string), vobsub.sub (Uint8Array), vobsub.palette (Uint8Array)
+
+const mks = await encodeTextToMks(assOrSrtText, {
+  fonts: [fontBytes],
+  vobsub: { screenWidth: 720, screenHeight: 480, language: 'en' }
+})
+
+const dvb = await encodeTextToDvb(assOrSrtText, {
+  fonts: [fontBytes],
+  dvb: { screenWidth: 1920, screenHeight: 1080, bitDepth: 8, framing: 'pes' }
+})
+```
+
+#### Cross-format transcoding
+
+```ts
+import { transcodeSubtitles } from 'libbitsub/encode'
+
+const pgsBytes = await transcodeSubtitles(
+  { format: 'mks', data: mksBytes },
+  'pgs',
+  { pgs: { frameRate: '23.976' } }
+)
+```
+
+### Rust (`libbitsub-core`)
+
+`libbitsub-core` enables `encode`, `text`, and `system-fonts` by default (use `default-features = false` for a minimal decode-only build, or `default-features = false, features = ["encode", "text"]` on `wasm32`). See [`crates/core/README.md`](./crates/core/README.md) for full Rust examples and Cargo feature details.
+
+```rust
+use libbitsub_core::encode::PgsEncodeOptions;
+use libbitsub_core::text::{TextRenderOptions, TextSubtitleEngine, encode_text_to_pgs};
+
+let mut engine = TextSubtitleEngine::new();
+engine.load_system_fonts(); // or engine.add_font_data(ttf_bytes)
+
+let sup = encode_text_to_pgs(
+    &mut engine,
+    srt_or_ass_text,
+    None, // auto-detect SRT / WebVTT / ASS
+    &TextRenderOptions::default(),
+    PgsEncodeOptions::new(1920, 1080),
+)?;
+```
+
+Full TypeScript encode API signatures are documented in [`references/api.md`](./references/api.md).
+
 ## GPU / present backends
 
 libbitsub prefers:
@@ -806,7 +945,7 @@ Browser/device support matrix (including webOS TV): [docs/COMPATIBILITY.md](./do
 - Worker mode is shared, but subtitle parser state is isolated per renderer session.
 - Multiple subtitle renderers can coexist without reusing the same parser instance.
 - If worker startup fails, the high-level API falls back to main-thread parsing and emits a `WORKER_FALLBACK` warning/event when diagnostics are being observed.
-- The library only handles bitmap subtitle formats. It does not parse text subtitle formats such as SRT or ASS.
+- The root decode entry point (`libbitsub`) handles bitmap subtitle playback only (PGS, VobSub, MKS, DVB-SUB). To create bitmap subtitles or rasterize SRT, WebVTT, and ASS/SSA text into PGS, VobSub, MKS, or DVB-SUB, use the optional `libbitsub/encode` subpath or the Rust `libbitsub-core` crate.
 
 ## API Reference
 
