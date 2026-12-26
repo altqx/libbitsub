@@ -81,8 +81,9 @@ impl SubtitlePacket {
             | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
                 &sub_data[*start..*end]
             }
-            SubtitlePacketData::Owned(data)
-            | SubtitlePacketData::OwnedWithColcon { data, .. } => data,
+            SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
+                data
+            }
         }
     }
 
@@ -331,15 +332,271 @@ fn extract_pts(data: &[u8], offset: usize) -> u32 {
     (pts / 90) as u32
 }
 
+/// Lightweight duration-only scan for a `.sub` cue at `start_offset`.
+/// Reuses `scratch` across cues when a packet spans multiple PES chunks,
+/// avoiding `SubtitlePacket` allocation and `packet_cache` bloat during bulk
+/// `get_cue_end_times()`.
+pub(crate) fn scan_subtitle_duration(
+    data: &[u8],
+    start_offset: usize,
+    scratch: &mut Vec<u8>,
+) -> Option<u32> {
+    let mut offset = start_offset;
+    let data_len = data.len();
+    let max_scan = (start_offset + 262144).min(data_len);
+
+    let mut first_chunk: Option<(usize, usize)> = None;
+    let mut expected_size: usize = 0;
+    let mut collected_size: usize = 0;
+    let mut using_scratch = false;
+
+    while offset < max_scan.saturating_sub(4) {
+        if let Some(pos) = memchr(0x00, &data[offset..max_scan.saturating_sub(3)]) {
+            let candidate = offset + pos;
+            if data[candidate + 1] != 0x00 || data[candidate + 2] != 0x01 {
+                offset = candidate + 1;
+                continue;
+            }
+            offset = candidate;
+        } else {
+            break;
+        }
+
+        let stream_id = data[offset + 3];
+
+        if stream_id == 0xBA {
+            offset += 4;
+            if offset < data_len && (data[offset] & 0xC0) == 0x40 {
+                offset += 9;
+                if offset < data_len {
+                    let stuffing = (data[offset] & 0x07) as usize;
+                    offset += 1 + stuffing;
+                }
+            } else {
+                offset += 8;
+            }
+            continue;
+        }
+
+        if stream_id == 0xBD {
+            offset += 4;
+            if offset + 2 > data_len {
+                break;
+            }
+            let pes_length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
+            offset += 2;
+            let packet_end = match offset.checked_add(pes_length) {
+                Some(packet_end) if packet_end <= data_len => packet_end,
+                _ => break,
+            };
+            if offset + 3 > packet_end {
+                break;
+            }
+            let header_data_length = data[offset + 2] as usize;
+            offset += 3;
+            if offset + header_data_length > packet_end {
+                break;
+            }
+            offset += header_data_length;
+            if offset + 1 > packet_end {
+                break;
+            }
+            offset += 1;
+
+            let payload_length = packet_end.saturating_sub(offset);
+            if payload_length > 0 {
+                if expected_size == 0 && payload_length >= 2 {
+                    expected_size = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
+                }
+
+                if first_chunk.is_none() && !using_scratch {
+                    first_chunk = Some((offset, offset + payload_length));
+                } else {
+                    if !using_scratch {
+                        using_scratch = true;
+                        scratch.clear();
+                        if expected_size > 0 {
+                            scratch.reserve(expected_size.min(65536));
+                        }
+                        if let Some((s, e)) = first_chunk.take() {
+                            let take = if expected_size > 0 {
+                                expected_size.min(e - s)
+                            } else {
+                                e - s
+                            };
+                            scratch.extend_from_slice(&data[s..s + take]);
+                        }
+                    }
+                    let take = if expected_size > 0 {
+                        expected_size
+                            .saturating_sub(scratch.len())
+                            .min(payload_length)
+                    } else {
+                        payload_length
+                    };
+                    if take > 0 {
+                        scratch.extend_from_slice(&data[offset..offset + take]);
+                    }
+                }
+
+                collected_size += payload_length;
+                offset += payload_length;
+
+                if expected_size > 0 && collected_size >= expected_size {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if stream_id == 0xBE {
+            offset += 4;
+            if offset + 2 > data_len {
+                break;
+            }
+            let length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
+            offset += 2 + length;
+            continue;
+        }
+
+        if stream_id >= 0xBC {
+            if first_chunk.is_some() || using_scratch {
+                break;
+            }
+            offset += 4;
+            if offset + 2 > data_len {
+                break;
+            }
+            let length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
+            offset += 2 + length;
+            continue;
+        }
+
+        offset += 1;
+    }
+
+    let spu = if using_scratch {
+        scratch.as_slice()
+    } else if let Some((start, end)) = first_chunk {
+        let trimmed_end = if expected_size > 0 {
+            start + expected_size.min(end - start)
+        } else {
+            end
+        };
+        &data[start..trimmed_end]
+    } else {
+        return None;
+    };
+
+    parse_subtitle_duration_from_spu(spu)
+}
+
+/// Extract only the explicit stop-display duration from raw SPU bytes,
+/// matching `parse_subtitle_data` validation rules.
+pub(crate) fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
+    if data.len() < 4 {
+        return None;
+    }
+    let end_offset = data.len();
+    let dcsq_offset = ((data[2] as usize) << 8) | (data[3] as usize);
+    if dcsq_offset < 4 || dcsq_offset > end_offset {
+        return None;
+    }
+
+    let mut duration: u32 = 0;
+    let mut found_stop = false;
+    let mut ctrl_offset = dcsq_offset;
+    let mut iterations = 0usize;
+    const MAX_ITERATIONS: usize = 1000;
+
+    while ctrl_offset < end_offset && iterations < MAX_ITERATIONS && !found_stop {
+        iterations += 1;
+        let block_start = ctrl_offset;
+        if ctrl_offset + 4 > end_offset {
+            break;
+        }
+        let delay = ((data[ctrl_offset] as u32) << 8) | (data[ctrl_offset + 1] as u32);
+        ctrl_offset += 2;
+        let next_ctrl_offset =
+            ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
+        ctrl_offset += 2;
+
+        while ctrl_offset < end_offset {
+            let cmd = data[ctrl_offset];
+            ctrl_offset += 1;
+
+            match cmd {
+                0x00 | 0x01 => {}
+                0x02 => {
+                    duration = (delay * 1024) / 90;
+                    found_stop = true;
+                }
+                0x03 | 0x04 if ctrl_offset + 2 <= end_offset => {
+                    ctrl_offset += 2;
+                }
+                0x05 if ctrl_offset + 6 <= end_offset => {
+                    let x1 =
+                        ((data[ctrl_offset] as u16) << 4) | ((data[ctrl_offset + 1] >> 4) as u16);
+                    let x2 = (((data[ctrl_offset + 1] & 0x0F) as u16) << 8)
+                        | (data[ctrl_offset + 2] as u16);
+                    let y1 = ((data[ctrl_offset + 3] as u16) << 4)
+                        | ((data[ctrl_offset + 4] >> 4) as u16);
+                    let y2 = (((data[ctrl_offset + 4] & 0x0F) as u16) << 8)
+                        | (data[ctrl_offset + 5] as u16);
+                    if x2 < x1 || y2 < y1 {
+                        return None;
+                    }
+                    let width_usize = (x2 - x1) as usize + 1;
+                    let height_usize = (y2 - y1) as usize + 1;
+                    if width_usize.checked_mul(height_usize)? > MAX_VOBSUB_IMAGE_PIXELS {
+                        return None;
+                    }
+                    ctrl_offset += 6;
+                }
+                0x06 if ctrl_offset + 4 <= end_offset => {
+                    ctrl_offset += 4;
+                }
+                0x07 => {
+                    if ctrl_offset + 2 > end_offset {
+                        break;
+                    }
+                    let param_size =
+                        ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
+                    ctrl_offset = if param_size >= 2 {
+                        ctrl_offset.saturating_add(param_size).min(end_offset)
+                    } else {
+                        (ctrl_offset + 2).min(end_offset)
+                    };
+                }
+                0xFF => break,
+                _ => {}
+            }
+
+            if cmd == 0xFF || cmd == 0x02 {
+                break;
+            }
+        }
+
+        if next_ctrl_offset < dcsq_offset || next_ctrl_offset <= block_start {
+            break;
+        }
+        ctrl_offset = next_ctrl_offset;
+    }
+
+    Some(if duration > 0 { duration } else { 5000 })
+}
+
 /// Parse the subtitle control and bitmap data.
-fn parse_subtitle_data(
+pub(crate) fn parse_subtitle_data(
     packet_data: SubtitlePacketData,
     source_data: &[u8],
     pts: u32,
 ) -> Option<SubtitlePacket> {
     let data = match &packet_data {
         SubtitlePacketData::SharedRange { start, end }
-        | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => &source_data[*start..*end],
+        | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
+            &source_data[*start..*end]
+        }
         SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
             data.as_slice()
         }
@@ -542,8 +799,7 @@ fn parse_subtitle_data(
                     colcon: Box::new(colcon_bands),
                 }
             }
-            SubtitlePacketData::Owned(data)
-            | SubtitlePacketData::OwnedWithColcon { data, .. } => {
+            SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
                 SubtitlePacketData::OwnedWithColcon {
                     data,
                     colcon: Box::new(colcon_bands),

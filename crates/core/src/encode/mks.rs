@@ -218,16 +218,11 @@ pub fn encode_vobsub_mks(
     options: VobSubEncodeOptions,
 ) -> Result<Vec<u8>, EncodeError> {
     let mks_opts = MksEncodeOptions::default();
-    let track = MksTrackInput {
-        cues: cues.to_vec(),
-        options,
-        track_name: None,
-        language_bcp47: None,
-        is_default: true,
-        is_forced: false,
-        compression: mks_opts.default_compression,
-    };
-    encode_vobsub_mks_multi(&[track], mks_opts)
+    let default_compression = mks_opts.default_compression;
+    let raw = encode_vobsub_raw_track(cues, options)?;
+    let mut encoder = MksEncoder::new(mks_opts);
+    encoder.add_raw_track(raw, None, None, true, false, default_compression)?;
+    encoder.finish()
 }
 
 /// Write a multi-track `.mks` (`S_VOBSUB`) container with interleaved clusters.
@@ -237,7 +232,15 @@ pub fn encode_vobsub_mks_multi(
 ) -> Result<Vec<u8>, EncodeError> {
     let mut encoder = MksEncoder::new(options);
     for track in tracks {
-        encoder.add_track(track.clone())?;
+        let raw = encode_vobsub_raw_track(&track.cues, track.options.clone())?;
+        encoder.add_raw_track(
+            raw,
+            track.track_name.clone(),
+            track.language_bcp47.clone(),
+            track.is_default,
+            track.is_forced,
+            track.compression,
+        )?;
     }
     encoder.finish()
 }

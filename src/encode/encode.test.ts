@@ -21,6 +21,7 @@ import {
   encodeVobSubMks,
   encodeVobSubMksMulti,
   encodeVobSubRawTrack,
+  getCompiledEncodeWasmModule,
   getEncodeWasm,
   getEncodeWasmGlueUrl,
   getEncodeWasmUrl,
@@ -77,6 +78,7 @@ describe('libbitsub/encode WASM initialization', () => {
   test('initializes cleanly and exposes URLs and module', async () => {
     expect(isEncodeWasmInitialized()).toBe(true)
     expect(getEncodeWasm()).toBeDefined()
+    expect(getCompiledEncodeWasmModule()).toBeInstanceOf(WebAssembly.Module)
     expect(getEncodeWasmUrl()).toEndWith('/pkg-encode/libbitsub_encode_bg.wasm')
     expect(getEncodeWasmGlueUrl()).toEndWith('/pkg-encode/libbitsub_encode.js')
     // Calling initEncodeWasm() again is an idempotent no-op
@@ -844,15 +846,24 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
 
     let terminatedCount = 0
     let holdNextJob = false
+    const initMessages: Array<{ wasmModule?: unknown }> = []
+    const mainCompiledModule = getCompiledEncodeWasmModule()!
 
     class FakeWorker {
       onmessage: ((event: MessageEvent) => void) | null = null
       onerror: ((event: Event) => void) | null = null
 
-      postMessage(msg: { _id: number; type: string }) {
+      postMessage(msg: { _id: number; type: string; wasmModule?: unknown }) {
         if (msg.type === 'init') {
+          initMessages.push({ wasmModule: msg.wasmModule })
           queueMicrotask(() => {
-            this.onmessage?.({ data: { _id: msg._id, type: 'initComplete' } } as MessageEvent)
+            this.onmessage?.({
+              data: {
+                _id: msg._id,
+                type: 'initComplete',
+                ...(msg.wasmModule ? {} : { wasmModule: mainCompiledModule })
+              }
+            } as MessageEvent)
           })
           return
         }
@@ -944,6 +955,32 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
       expect((abortErr as Error).name).toBe('AbortError')
       expect(terminatedCount).toBe(1)
       expect(worker.isReady).toBe(false)
+
+      // Respawn after AbortSignal cancellation: must reuse cached WebAssembly.Module!
+      holdNextJob = false
+      const respawnedBytes = await worker.run<Uint8Array>({
+        type: 'encodePgs',
+        cues: [],
+        options: {
+          screenWidth: 640,
+          screenHeight: 360,
+          fpsCode: 0,
+          matrixCode: 0,
+          ditherCode: 0,
+          timelineCode: 0,
+          strictBluray: true,
+          paletteFadeFps: -1
+        }
+      })
+      expect(Array.from(respawnedBytes)).toEqual([0x50, 0x47, 0x00])
+      expect(initMessages.length).toBe(2)
+      expect(initMessages[1].wasmModule).toBeInstanceOf(WebAssembly.Module)
+
+      // Default-URL worker immediately receives the main-thread compiled WebAssembly.Module on first spawn!
+      const defaultWorker = new SubtitleEncoderWorker()
+      await defaultWorker.ready()
+      expect(initMessages[2].wasmModule).toBe(mainCompiledModule)
+      defaultWorker.dispose()
 
       worker.dispose()
     } finally {

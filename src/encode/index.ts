@@ -10,6 +10,7 @@ export {
   initEncodeWasm,
   isEncodeWasmInitialized,
   getEncodeWasm,
+  getCompiledEncodeWasmModule,
   getEncodeWasmUrl,
   getEncodeWasmGlueUrl,
   type EncodeWasmModule

@@ -11,7 +11,8 @@ use crate::dvb::{
 
 use super::{
     ColorMatrix, DitherMode, EncodeCue, EncodeError, EncodeRegion, PixelBuffer, TimelineMode,
-    composite_regions_to_rgba, flatten_timeline, quantize_rgba, rgba_to_dvb_ycrcbt,
+    composite_regions_to_rgba, flatten_timeline_cow, flatten_timeline_owned, quantize_rgba,
+    rgba_to_dvb_ycrcbt,
 };
 
 /// Maximum DVB canvas dimension (ETSI EN 300 743 0-indexed `display_width`/`height` <= 4095,
@@ -260,7 +261,34 @@ impl DvbEncoder {
 
     /// Finalize all queued cues and return the framed byte stream (`Pes`, `Dv`, or concatenated `Raw`).
     pub fn finish(mut self) -> Result<Vec<u8>, EncodeError> {
-        let scheduled = self.prepare_timeline()?;
+        let cues = std::mem::take(&mut self.cues);
+        let flat = flatten_timeline_owned(
+            cues,
+            self.options.screen_width,
+            self.options.screen_height,
+            self.options.timeline_mode,
+        )?;
+        self.finish_flattened(flat.iter())
+    }
+
+    /// Finalize all queued cues and return per-Display-Set timed [`DvbRawCuePacket`]s
+    /// (including explicit clear Display Sets).
+    pub fn finish_raw_packets(mut self) -> Result<Vec<DvbRawCuePacket>, EncodeError> {
+        let cues = std::mem::take(&mut self.cues);
+        let flat = flatten_timeline_owned(
+            cues,
+            self.options.screen_width,
+            self.options.screen_height,
+            self.options.timeline_mode,
+        )?;
+        self.finish_raw_packets_flattened(flat.iter())
+    }
+
+    fn finish_flattened<'a>(
+        &mut self,
+        cues: impl Iterator<Item = &'a EncodeCue>,
+    ) -> Result<Vec<u8>, EncodeError> {
+        let scheduled = self.prepare_timeline_iter(cues)?;
         let mut out = Vec::new();
 
         for i in 0..scheduled.len() {
@@ -281,10 +309,11 @@ impl DvbEncoder {
         Ok(out)
     }
 
-    /// Finalize all queued cues and return per-Display-Set timed [`DvbRawCuePacket`]s
-    /// (including explicit clear Display Sets).
-    pub fn finish_raw_packets(mut self) -> Result<Vec<DvbRawCuePacket>, EncodeError> {
-        let scheduled = self.prepare_timeline()?;
+    fn finish_raw_packets_flattened<'a>(
+        &mut self,
+        cues: impl Iterator<Item = &'a EncodeCue>,
+    ) -> Result<Vec<DvbRawCuePacket>, EncodeError> {
+        let scheduled = self.prepare_timeline_iter(cues)?;
         let mut packets = Vec::with_capacity(scheduled.len() * 2);
 
         for i in 0..scheduled.len() {
@@ -325,16 +354,12 @@ impl DvbEncoder {
         }
     }
 
-    fn prepare_timeline(&self) -> Result<Vec<(u32, u32, Vec<PreparedRegion>)>, EncodeError> {
-        let flat = flatten_timeline(
-            &self.cues,
-            self.options.screen_width,
-            self.options.screen_height,
-            self.options.timeline_mode,
-        )?;
-
-        let mut scheduled = Vec::with_capacity(flat.len());
-        for cue in &flat {
+    fn prepare_timeline_iter<'a>(
+        &self,
+        cues: impl Iterator<Item = &'a EncodeCue>,
+    ) -> Result<Vec<(u32, u32, Vec<PreparedRegion>)>, EncodeError> {
+        let mut scheduled = Vec::new();
+        for cue in cues {
             let prepared = self.prepare_cue_regions(cue)?;
             if !prepared.is_empty() {
                 scheduled.push((cue.start_ms, cue.end_ms, prepared));
@@ -344,12 +369,11 @@ impl DvbEncoder {
     }
 
     fn prepare_cue_regions(&self, cue: &EncodeCue) -> Result<Vec<PreparedRegion>, EncodeError> {
-        // Filter out empty or fully transparent regions.
-        let mut active: Vec<EncodeRegion> = cue
+        // Filter out empty or fully transparent regions without cloning pixel buffers.
+        let mut active: Vec<&EncodeRegion> = cue
             .regions
             .iter()
             .filter(|r| r.width > 0 && r.height > 0 && !r.pixels.is_fully_transparent())
-            .cloned()
             .collect();
 
         if active.is_empty() {
@@ -358,17 +382,22 @@ impl DvbEncoder {
 
         // ETSI EN 300 743 requires page regions not to overlap; if a single cue contains
         // overlapping regions, composite them into a clean single RGBA region.
+        let merged_storage: Option<EncodeRegion>;
         let any_overlap = active
             .iter()
             .enumerate()
             .any(|(i, a)| active[i + 1..].iter().any(|b| a.overlaps(b)));
         if any_overlap {
+            let owned: Vec<EncodeRegion> = active.iter().map(|r| (*r).clone()).collect();
             match composite_regions_to_rgba(
-                &active,
+                &owned,
                 self.options.screen_width,
                 self.options.screen_height,
             ) {
-                Some(merged) => active = vec![merged],
+                Some(merged) => {
+                    merged_storage = Some(merged);
+                    active = vec![merged_storage.as_ref().unwrap()];
+                }
                 None => return Ok(Vec::new()),
             }
         }
@@ -697,10 +726,13 @@ impl DvbEncoder {
 /// Encode a slice of cues into a framed DVB-SUB byte stream (`Pes`, `Dv`, or concatenated `Raw`).
 pub fn encode_dvb(cues: &[EncodeCue], options: DvbEncodeOptions) -> Result<Vec<u8>, EncodeError> {
     let mut encoder = DvbEncoder::new(options)?;
-    for cue in cues {
-        encoder.add_cue(cue.clone())?;
-    }
-    encoder.finish()
+    let flat = flatten_timeline_cow(
+        cues,
+        encoder.options.screen_width,
+        encoder.options.screen_height,
+        encoder.options.timeline_mode,
+    )?;
+    encoder.finish_flattened(flat.iter().map(|c| c.as_ref()))
 }
 
 /// Encode a slice of cues into timed raw PES data-field packets (`0x20 0x00 ... 0xFF`).
@@ -709,10 +741,13 @@ pub fn encode_dvb_raw_packets(
     options: DvbEncodeOptions,
 ) -> Result<Vec<DvbRawCuePacket>, EncodeError> {
     let mut encoder = DvbEncoder::new(options)?;
-    for cue in cues {
-        encoder.add_cue(cue.clone())?;
-    }
-    encoder.finish_raw_packets()
+    let flat = flatten_timeline_cow(
+        cues,
+        encoder.options.screen_width,
+        encoder.options.screen_height,
+        encoder.options.timeline_mode,
+    )?;
+    encoder.finish_raw_packets_flattened(flat.iter().map(|c| c.as_ref()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,11 +1142,11 @@ fn encode_scanline(row: &[u8], bit_depth: DvbBitDepth) -> Vec<u8> {
     out
 }
 
-/// MSB-first bit writer for 2-bit and 4-bit DVB pixel code strings.
+/// MSB-first bit writer using a 64-bit accumulator for 2-bit and 4-bit DVB pixel code strings.
 struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
-    current: u8,
-    bits_used: u8,
+    acc: u64,
+    bits_used: u32,
 }
 
 impl<'a> BitWriter<'a> {
@@ -1119,7 +1154,7 @@ impl<'a> BitWriter<'a> {
     fn new(out: &'a mut Vec<u8>) -> Self {
         Self {
             out,
-            current: 0,
+            acc: 0,
             bits_used: 0,
         }
     }
@@ -1127,22 +1162,42 @@ impl<'a> BitWriter<'a> {
     #[inline]
     fn write_bits(&mut self, value: u32, count: u8) {
         debug_assert!(count <= 32);
-        for shift in (0..count).rev() {
-            let bit = ((value >> shift) & 1) as u8;
-            self.current = (self.current << 1) | bit;
-            self.bits_used += 1;
-            if self.bits_used == 8 {
-                self.out.push(self.current);
-                self.current = 0;
-                self.bits_used = 0;
+        if count == 0 {
+            return;
+        }
+        let c = count as u32;
+        let masked = if c == 32 {
+            value as u64
+        } else {
+            (value as u64) & ((1u64 << c) - 1)
+        };
+        if self.bits_used + c > 64 {
+            while self.bits_used >= 8 {
+                self.bits_used -= 8;
+                self.out.push((self.acc >> self.bits_used) as u8);
             }
+            self.acc &= (1u64 << self.bits_used) - 1;
+        }
+        self.acc = (self.acc << c) | masked;
+        self.bits_used += c;
+        if self.bits_used >= 32 {
+            let shift = self.bits_used - 32;
+            let word = (self.acc >> shift) as u32;
+            self.out.extend_from_slice(&word.to_be_bytes());
+            self.bits_used = shift;
+            self.acc &= (1u64 << shift) - 1;
         }
     }
 
     #[inline]
-    fn flush_zero_pad(self) {
+    fn flush_zero_pad(mut self) {
+        while self.bits_used >= 8 {
+            self.bits_used -= 8;
+            self.out.push((self.acc >> self.bits_used) as u8);
+        }
         if self.bits_used > 0 {
-            self.out.push(self.current << (8 - self.bits_used));
+            let rem = self.acc & ((1u64 << self.bits_used) - 1);
+            self.out.push((rem << (8 - self.bits_used)) as u8);
         }
     }
 }
@@ -2247,6 +2302,53 @@ mod tests {
                 "ffmpeg dvbsub decode failed for {name}: status={:?}, stderr={stderr}",
                 decode.status
             );
+        }
+    }
+
+    #[test]
+    fn bit_writer_64bit_matches_bit_by_bit_reference() {
+        fn ref_write(ops: &[(u32, u8)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cur = 0u8;
+            let mut used = 0u8;
+            for &(val, cnt) in ops {
+                for shift in (0..cnt).rev() {
+                    cur = (cur << 1) | (((val >> shift) & 1) as u8);
+                    used += 1;
+                    if used == 8 {
+                        out.push(cur);
+                        cur = 0;
+                        used = 0;
+                    }
+                }
+            }
+            if used > 0 {
+                out.push(cur << (8 - used));
+            }
+            out
+        }
+
+        let mut ops = Vec::new();
+        let mut state = 0x1234_5678u32;
+        for step in 0..200u32 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let count = ((step % 33) as u8).min(32);
+            let value = if count == 32 {
+                state
+            } else if count == 0 {
+                0
+            } else {
+                state & ((1u32 << count) - 1)
+            };
+            ops.push((value, count));
+
+            let mut fast = Vec::new();
+            let mut bw = BitWriter::new(&mut fast);
+            for &(v, c) in &ops {
+                bw.write_bits(v, c);
+            }
+            bw.flush_zero_pad();
+            assert_eq!(fast, ref_write(&ops), "BitWriter mismatch at step {step}");
         }
     }
 }

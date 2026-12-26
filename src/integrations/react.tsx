@@ -43,31 +43,22 @@ export interface UseBitSubResult {
   error: Error | null
 }
 
-function sourceKey(source: BitSubReactSource | null | undefined): string {
-  if (!source) return ''
-  return JSON.stringify({
-    subUrl: source.subUrl ?? null,
-    idxUrl: source.idxUrl ?? null,
-    fileName: source.fileName ?? null,
-    hasSubContent: Boolean(source.subContent),
-    hasIdxContent: Boolean(source.idxContent),
-    cacheLimit: source.cacheLimit ?? null,
-    timeOffset: source.timeOffset ?? null,
-    frameAwareSync: source.frameAwareSync ?? null,
-    backend: source.backend ?? null,
-    devicePixelRatioCap: source.devicePixelRatioCap ?? null,
-    offscreenRender: source.offscreenRender ?? null,
-    streamingLoad: source.streamingLoad ?? null,
-    rangeRequests: source.rangeRequests ?? null,
-    debug: source.debug ?? null,
-    displaySettings: source.displaySettings ?? null,
-    prefetchWindow: source.prefetchWindow ?? null
-  })
+const DEFAULT_DISPLAY_SETTINGS: SubtitleDisplaySettings = {
+  scale: 1.0,
+  aspectMode: 'stretch',
+  verticalOffset: 0,
+  horizontalOffset: 0,
+  horizontalAlign: 'center',
+  bottomPadding: 0,
+  safeArea: 0,
+  opacity: 1.0
 }
 
 /**
  * Bind a libbitsub renderer to a video element ref for the lifetime of the source.
  * Cleans up automatically on unmount or when the source identity changes.
+ * Runtime-mutable options (`displaySettings`, `timeOffset`, `cacheLimit`,
+ * `prefetchWindow`, `debug`) are updated in-place without tearing down the renderer.
  */
 export function useBitSub(
   videoRef: RefObject<HTMLVideoElement | null>,
@@ -77,28 +68,76 @@ export function useBitSub(
   const [controller, setController] = useState<BitSubController | null>(null)
   const [error, setError] = useState<Error | null>(null)
 
+  const optionsRef = useRef<UseBitSubOptions | null>(options)
+  optionsRef.current = options
+
   const onEventRef = useRef<((event: SubtitleRendererEvent) => void) | undefined>(undefined)
   const onWarningRef = useRef<((warning: SubtitleDiagnosticWarning) => void) | undefined>(undefined)
   const onErrorRef = useRef<((error: Error) => void) | undefined>(undefined)
   const onLoadingRef = useRef<(() => void) | undefined>(undefined)
   const onLoadedRef = useRef<(() => void) | undefined>(undefined)
+  const onWebGPUFallbackRef = useRef<(() => void) | undefined>(undefined)
+  const onWebGL2FallbackRef = useRef<(() => void) | undefined>(undefined)
 
   onEventRef.current = options?.onEvent
   onWarningRef.current = options?.onWarning
   onErrorRef.current = options?.onError
   onLoadingRef.current = options?.onLoading
   onLoadedRef.current = options?.onLoaded
+  onWebGPUFallbackRef.current = options?.onWebGPUFallback
+  onWebGL2FallbackRef.current = options?.onWebGL2Fallback
 
+  // Track previous controlled values so removing a prop restores defaults without clobbering uncontrolled imperative calls.
+  const prevDisplaySettingsRef = useRef<Partial<SubtitleDisplaySettings> | undefined>(undefined)
+  const prevTimeOffsetRef = useRef<number | undefined>(undefined)
+  const prevCacheLimitRef = useRef<number | undefined>(undefined)
+  const prevHasPrefetchRef = useRef<boolean>(false)
+  const prevDebugRef = useRef<boolean | undefined>(undefined)
+
+  const hasOptions = options !== null
   const enabled = options?.enabled !== false
-  const key = sourceKey(options)
-  const displaySettings = options?.displaySettings
   const container = options?.container
   const canvas = options?.canvas
+
+  // Structural / source-identity dependencies (no JSON.stringify, reference identity for ArrayBuffers)
+  const subUrl = options?.subUrl
+  const idxUrl = options?.idxUrl
+  const fileName = options?.fileName
+  const subContent = options?.subContent
+  const idxContent = options?.idxContent
+  const workerUrl = options?.workerUrl
+  const frameAwareSync = options?.frameAwareSync
+  const backend = options?.backend
+  const devicePixelRatioCap = options?.devicePixelRatioCap
+  const offscreenRender = options?.offscreenRender
+  const streamingLoad = options?.streamingLoad
+  const rangeRequests = options?.rangeRequests
+  const maxSubtitleBytes = options?.maxSubtitleBytes
+
+  // Runtime-mutable options applied in-place via lightweight effects below
+  const displaySettings = options?.displaySettings
+  const dsScale = displaySettings?.scale
+  const dsAspectMode = displaySettings?.aspectMode
+  const dsVerticalOffset = displaySettings?.verticalOffset
+  const dsHorizontalOffset = displaySettings?.horizontalOffset
+  const dsHorizontalAlign = displaySettings?.horizontalAlign
+  const dsBottomPadding = displaySettings?.bottomPadding
+  const dsSafeArea = displaySettings?.safeArea
+  const dsOpacity = displaySettings?.opacity
+  const hasDisplaySettings = displaySettings !== undefined
+
+  const timeOffset = options?.timeOffset
+  const cacheLimit = options?.cacheLimit
+  const prefetchBefore = options?.prefetchWindow?.before
+  const prefetchAfter = options?.prefetchWindow?.after
+  const hasPrefetchWindow = options?.prefetchWindow !== undefined
+  const debug = options?.debug
 
   useEffect(() => {
     setError(null)
     const video = videoRef.current
-    if (!video || !options || !enabled) {
+    const currentOptions = optionsRef.current
+    if (!video || !currentOptions || !enabled) {
       controllerRef.current?.dispose()
       controllerRef.current = null
       setController(null)
@@ -112,8 +151,10 @@ export function useBitSub(
       onError: _onError,
       onLoading: _onLoading,
       onLoaded: _onLoaded,
+      onWebGPUFallback: _onWebGPUFallback,
+      onWebGL2Fallback: _onWebGL2Fallback,
       ...source
-    } = options
+    } = currentOptions
 
     const attachOptions: AttachBitSubOptions = {
       ...source,
@@ -124,13 +165,23 @@ export function useBitSub(
         onErrorRef.current?.(err)
       },
       onLoading: () => onLoadingRef.current?.(),
-      onLoaded: () => onLoadedRef.current?.()
+      onLoaded: () => onLoadedRef.current?.(),
+      onWebGPUFallback: () => onWebGPUFallbackRef.current?.(),
+      onWebGL2Fallback: () => onWebGL2FallbackRef.current?.()
     }
 
     try {
       const next = attachBitSub(video, attachOptions)
       controllerRef.current = next
       setController(next)
+      // Synchronize controlled-prop trackers with what the new renderer was initialized with.
+      prevDisplaySettingsRef.current = currentOptions.displaySettings
+        ? { ...currentOptions.displaySettings }
+        : undefined
+      prevTimeOffsetRef.current = currentOptions.timeOffset
+      prevCacheLimitRef.current = currentOptions.cacheLimit
+      prevHasPrefetchRef.current = currentOptions.prefetchWindow !== undefined
+      prevDebugRef.current = currentOptions.debug
       return () => {
         next.dispose()
         if (controllerRef.current === next) {
@@ -145,14 +196,109 @@ export function useBitSub(
       controllerRef.current = null
       setController(null)
     }
-    // key captures source identity; callback props stay fresh via refs
-  }, [videoRef, key, enabled, container, canvas])
+  }, [
+    videoRef,
+    hasOptions,
+    enabled,
+    container,
+    canvas,
+    subUrl,
+    idxUrl,
+    fileName,
+    subContent,
+    idxContent,
+    workerUrl,
+    frameAwareSync,
+    backend,
+    devicePixelRatioCap,
+    offscreenRender,
+    streamingLoad,
+    rangeRequests,
+    maxSubtitleBytes
+  ])
 
   useEffect(() => {
-    if (displaySettings) {
-      controllerRef.current?.setDisplaySettings(displaySettings)
+    const ctrl = controllerRef.current
+    const prev = prevDisplaySettingsRef.current
+    const nextSettings = optionsRef.current?.displaySettings
+    prevDisplaySettingsRef.current = nextSettings ? { ...nextSettings } : undefined
+    if (!ctrl) return
+
+    if (nextSettings) {
+      // If any previously controlled field was removed (now undefined), restore its default.
+      let patch: Partial<SubtitleDisplaySettings> = nextSettings
+      if (prev) {
+        for (const key of Object.keys(prev) as (keyof SubtitleDisplaySettings)[]) {
+          if (prev[key] !== undefined && nextSettings[key] === undefined) {
+            if (patch === nextSettings) patch = { ...nextSettings }
+            ;(patch as Record<string, unknown>)[key] = DEFAULT_DISPLAY_SETTINGS[key]
+          }
+        }
+      }
+      ctrl.setDisplaySettings(patch)
+    } else if (prev !== undefined) {
+      ctrl.resetDisplaySettings()
     }
-  }, [displaySettings])
+  }, [
+    hasDisplaySettings,
+    dsScale,
+    dsAspectMode,
+    dsVerticalOffset,
+    dsHorizontalOffset,
+    dsHorizontalAlign,
+    dsBottomPadding,
+    dsSafeArea,
+    dsOpacity
+  ])
+
+  useEffect(() => {
+    const prev = prevTimeOffsetRef.current
+    prevTimeOffsetRef.current = timeOffset
+    const renderer = controllerRef.current?.renderer
+    if (!renderer) return
+    if (timeOffset !== undefined) {
+      renderer.timeOffset = timeOffset
+    } else if (prev !== undefined) {
+      renderer.timeOffset = 0
+    }
+  }, [timeOffset])
+
+  useEffect(() => {
+    const prev = prevCacheLimitRef.current
+    prevCacheLimitRef.current = cacheLimit
+    const renderer = controllerRef.current?.renderer
+    if (!renderer) return
+    if (cacheLimit !== undefined) {
+      renderer.setCacheLimit(cacheLimit)
+    } else if (prev !== undefined) {
+      renderer.setCacheLimit(24)
+    }
+  }, [cacheLimit])
+
+  useEffect(() => {
+    const prevHad = prevHasPrefetchRef.current
+    prevHasPrefetchRef.current = hasPrefetchWindow
+    const renderer = controllerRef.current?.renderer
+    if (!renderer) return
+    const nextPrefetch = optionsRef.current?.prefetchWindow
+    if (nextPrefetch !== undefined) {
+      renderer.setPrefetchWindow(nextPrefetch)
+    } else if (prevHad) {
+      renderer.setPrefetchWindow(undefined)
+    }
+  }, [hasPrefetchWindow, prefetchBefore, prefetchAfter])
+
+  useEffect(() => {
+    const prev = prevDebugRef.current
+    prevDebugRef.current = debug
+    const renderer = controllerRef.current?.renderer
+    if (!renderer) return
+    if (debug !== undefined) {
+      renderer.setDebug(debug)
+    } else if (prev !== undefined) {
+      renderer.setDebug(false)
+    }
+  }, [debug])
 
   return { controller, error }
 }

@@ -184,6 +184,19 @@ function copyNonOverlappingU32(
   endX: number,
   endY: number
 ): void {
+  if (startX === 0 && endX === targetWidth && dstX === 0 && srcWidth === targetWidth) {
+    let si = (startY - dstY) * srcWidth
+    let di = startY * targetWidth
+    const diEnd = endY * targetWidth
+    for (; di < diEnd; di += 1, si += 1) {
+      const sp = src32[si]
+      if (sp >= 0x01000000) {
+        output32[di] = sp
+      }
+    }
+    return
+  }
+
   const copyWidth = endX - startX
   for (let y = startY; y < endY; y += 1) {
     let si = (y - dstY) * srcWidth + (startX - dstX)
@@ -191,7 +204,7 @@ function copyNonOverlappingU32(
     const diEnd = di + copyWidth
     for (; di < diEnd; di += 1, si += 1) {
       const sp = src32[si]
-      if ((sp & 0xff000000) !== 0) {
+      if (sp >= 0x01000000) {
         output32[di] = sp
       }
     }
