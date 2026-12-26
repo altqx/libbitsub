@@ -1062,7 +1062,7 @@ impl TextSubtitleEngine {
             &mut self.face_cache,
             &doc.embedded_fonts,
         );
-        render_frame_with_active(
+        let res = render_frame_with_active(
             doc,
             &active,
             time_ms,
@@ -1073,7 +1073,9 @@ impl TextSubtitleEngine {
             &mut self.zeno_scratch,
             &mut self.glyph_cache,
             &mut self.blur_scratch,
-        )
+        );
+        self.blur_scratch.trim_if_excessive();
+        res
     }
 
     /// Render an entire [`ParsedTextDocument`] into non-overlapping, time-ordered [`EncodeCue`]s.
@@ -2257,7 +2259,11 @@ fn apply_blur_and_be(
     blur_scratch: &mut BlurScratch,
 ) -> AlphaMask {
     let be = be_passes.min(127) as usize;
-    let sigma = blur_sigma.max(0.0);
+    let sigma = if blur_sigma.is_finite() {
+        blur_sigma.clamp(0.0, 128.0)
+    } else {
+        0.0
+    };
     if mask.is_empty() || (be == 0 && sigma < 0.05) {
         return mask;
     }
@@ -2265,7 +2271,7 @@ fn apply_blur_and_be(
     // For large `\be` (> 6 passes), fold its exact binomial variance (`0.5 * be`) into the
     // O(1) Gaussian approximation; for small `\be <= 6`, execute exact `[1,2,1]/4` passes.
     let (eff_sigma, exact_be) = if be > 6 {
-        ((sigma * sigma + 0.5 * be as f32).sqrt(), 0usize)
+        ((sigma * sigma + 0.5 * be as f32).sqrt().min(128.0), 0usize)
     } else {
         (sigma, be)
     };
@@ -2438,6 +2444,7 @@ fn trapezoid_box_blur_3pass(
     if w == 0 || h == 0 {
         return;
     }
+    let sigma = sigma.clamp(0.0, 128.0);
     let sigma2 = sigma * sigma;
     let v_target = sigma2 / 3.0;
     // Choose integer core radius `r` such that `r*(r+1) <= sigma^2 < (r+1)*(r+2)`.
@@ -4124,8 +4131,14 @@ fn rasterize_event(
                 });
                 i
             });
-            span_masks[g_idx].min_x = span_masks[g_idx].min_x.min(line_x + glyph.x);
-            span_masks[g_idx].max_x = span_masks[g_idx].max_x.max(line_x + glyph.x + glyph.advance);
+            let gx_start = line_x + glyph.x;
+            let gx_end = gx_start + glyph.advance;
+            span_masks[g_idx].min_x = span_masks[g_idx].min_x.min(gx_start.min(gx_end));
+            span_masks[g_idx].max_x = span_masks[g_idx].max_x.max(gx_start.max(gx_end));
+
+            if !gx.is_finite() || !gy.is_finite() {
+                continue;
+            }
 
             if let Some((p_idx, d_idx)) = glyph.drawing_idx {
                 // Keep `\p` vector drawings on the exact full-drawing vector path.
@@ -4441,6 +4454,8 @@ fn rasterize_event(
         let sx = st.shadow_x * scales.border_scale_x;
         let sy = st.shadow_y * scales.border_scale_y;
 
+        let fill_raw = compose_placed_masks(sm.fill_masks);
+
         // Evaluate karaoke state for this span at `ev.rel_ms`.
         let mut fill_rgba = f32_to_rgba(st.primary_color);
         let mut karaoke_wipe: Option<(f32, [u8; 4])> = None;
@@ -4464,6 +4479,11 @@ fn rasterize_event(
                         let frac = ((ev.rel_ms - ks) / kd).clamp(0.0, 1.0);
                         let (lo_x, hi_x) = if sm.min_x.is_finite() && sm.max_x > sm.min_x {
                             (sm.min_x, sm.max_x)
+                        } else if !fill_raw.is_empty() {
+                            (
+                                fill_raw.left as f32,
+                                (fill_raw.left + fill_raw.width as i32) as f32,
+                            )
                         } else {
                             (0.0, 0.0)
                         };
@@ -4474,7 +4494,6 @@ fn rasterize_event(
             }
         }
 
-        let fill_raw = compose_placed_masks(sm.fill_masks);
         let fill_blurred = apply_blur_and_be(fill_raw, sigma, st.blur_edges, blur_scratch);
 
         let outline_blurred = if plan.want_outline && !sm.stroke_masks.is_empty() {
@@ -6479,5 +6498,422 @@ mod tests {
                 r_flat.height
             );
         }
+    }
+
+    #[test]
+    fn dynamic_add_font_data_invalidates_family_index_and_switches_font_cleanly() {
+        let Some(sans_bytes) = find_system_ttf() else {
+            return;
+        };
+        let second_candidates = [
+            (
+                "Liberation Mono",
+                "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+            ),
+            (
+                "Liberation Serif",
+                "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+            ),
+            ("DejaVu Sans Mono", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+            (
+                "DejaVu Sans Mono",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            ),
+        ];
+        let Some((second_family, second_bytes)) = second_candidates
+            .iter()
+            .find_map(|&(fam, path)| std::fs::read(path).ok().map(|b| (fam, b)))
+        else {
+            return;
+        };
+
+        let mut engine = TextSubtitleEngine::new();
+        assert!(engine.add_font_data(sans_bytes) >= 1);
+
+        let mut style = TextStyle::default();
+        style.font_name = second_family.to_string();
+        style.font_size = 48.0;
+        let opts = TextRenderOptions {
+            screen_width: 800,
+            screen_height: 360,
+            default_style: style,
+            ..Default::default()
+        };
+        let cue = vec![PlainTextCue {
+            start_ms: 0,
+            end_ms: 1000,
+            text: "iii WWW mmm 0123".to_string(),
+            style: None,
+            forced: false,
+        }];
+
+        // Step 1: Render before second font is loaded -> falls back to Sans and populates caches.
+        let before = engine.render_plain_cues(&cue, &opts).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(engine.glyph_cache.len() > 0);
+        let r_before = &before[0].regions[0];
+
+        // Step 2: Dynamically add the requested second font after rendering!
+        assert!(engine.add_font_data(second_bytes) >= 1);
+        assert!(engine.family_index_dirty);
+
+        // Step 3: Render the exact same cue -> FamilyIndex must rebuild and immediately use new font!
+        let after = engine.render_plain_cues(&cue, &opts).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(!engine.family_index_dirty);
+        let r_after = &after[0].regions[0];
+
+        assert_ne!(
+            r_before.pixels, r_after.pixels,
+            "dynamically added font `{second_family}` must replace fallback glyphs immediately"
+        );
+    }
+
+    #[test]
+    fn overlapping_glyphs_negative_fsp_heavy_border_and_semi_transparent_alpha() {
+        let Some(ttf) = find_system_ttf() else {
+            return;
+        };
+        let mut engine = TextSubtitleEngine::new();
+        engine.add_font_data(ttf);
+        let opts = TextRenderOptions {
+            screen_width: 800,
+            screen_height: 360,
+            ..Default::default()
+        };
+
+        // 1. Strongly overlapping glyphs (\fsp-8, italic, heavy \bord8) with semi-transparent fill
+        //    (\1a=128) and semi-transparent outline (\3a=128), zero shadow:
+        //    Per-glyph max() compositing into a unified span mask must NEVER double-darken overlaps!
+        let mut st = TextStyle::default();
+        st.font_size = 64.0;
+        st.primary_color = AssColor::rgba(255, 0, 0, 128);
+        st.outline_color = AssColor::rgba(0, 255, 0, 128);
+        st.outline_x = 8.0;
+        st.outline_y = 8.0;
+        st.shadow_x = 0.0;
+        st.shadow_y = 0.0;
+        st.spacing = -8.0;
+        st.italic = true;
+
+        let ev = TimedTextEvent {
+            layer: 0,
+            start_ms: 0,
+            end_ms: 1000,
+            style_name: "Default".to_string(),
+            margin_l: 0.0,
+            margin_r: 0.0,
+            margin_v: 0.0,
+            effect: EventEffect::None,
+            alignment_override: Some(5),
+            pos: None,
+            move_effect: None,
+            origin: None,
+            fade: None,
+            clip: None,
+            wrap_style_override: None,
+            spans: vec![StyledSpan::text("AVAWfiMM")],
+            forced: false,
+            vtt_box: None,
+        };
+        let doc = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(800.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![st.clone()],
+            events: vec![ev],
+            embedded_fonts: Vec::new(),
+        };
+
+        let regs = engine.render_event_at_time(&doc, 100, &opts).unwrap();
+        assert_eq!(regs.len(), 1);
+        let r = &regs[0];
+        let PixelBuffer::Rgba(buf) = &r.pixels else {
+            panic!("expected RGBA");
+        };
+        // Both fill (red) and outline (green) must be present.
+        assert!(count_color_pixels(r, |p| p[3] >= 100 && p[0] > 200 && p[1] < 30) > 200);
+        assert!(count_color_pixels(r, |p| p[3] >= 100 && p[1] > 200 && p[0] < 30) > 200);
+        // CRITICAL: Since outline is subtracted under semi-transparent fill and overlapping strokes
+        // are merged via max() BEFORE alpha blitting, NO pixel may exceed ~128 alpha (double-darkening would hit ~192!).
+        let max_alpha = buf.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+        assert!(
+            max_alpha <= 132,
+            "overlapping semi-transparent glyphs/borders must never double-darken (max_alpha={max_alpha})"
+        );
+
+        // 2. Also verify negative \fsp + \bord6 + \shad3 + \blur1.5 + \be2 + underline/strikeout renders cleanly.
+        let mut ev2 = doc.events[0].clone();
+        ev2.spans[0].overrides = vec![
+            OverrideOp::Spacing(-6.0),
+            OverrideOp::Border(6.0),
+            OverrideOp::Shadow(3.0),
+            OverrideOp::Blur(1.5),
+            OverrideOp::BlurEdges(2),
+            OverrideOp::Underline(true),
+            OverrideOp::StrikeOut(true),
+        ];
+        let doc2 = ParsedTextDocument {
+            events: vec![ev2],
+            ..doc
+        };
+        let regs2 = engine.render_event_at_time(&doc2, 100, &opts).unwrap();
+        assert_eq!(regs2.len(), 1);
+        assert!(count_opaque_pixels(&regs2[0]) > 1500);
+    }
+
+    #[test]
+    fn sweep_line_edge_cases_zero_duration_reversed_same_start_layers_and_animations() {
+        let mut engine = TextSubtitleEngine::new();
+        let mut st = TextStyle::default();
+        st.outline_x = 0.0;
+        st.outline_y = 0.0;
+        st.shadow_x = 0.0;
+        st.shadow_y = 0.0;
+
+        // Identical start_ms=1000 with different layers AND out-of-order placement in doc.events.
+        let mut same_start_hi = make_drawing_event(1000, 2000, square_commands(40.0));
+        same_start_hi.pos = Some((100.0, 100.0));
+        same_start_hi.layer = 5;
+        same_start_hi.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 0, 255])];
+
+        let mut same_start_lo = make_drawing_event(1000, 2500, square_commands(40.0));
+        same_start_lo.pos = Some((100.0, 100.0));
+        same_start_lo.layer = 1;
+        same_start_lo.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 0, 0])];
+
+        // Same start_ms=1000, same layer=1 -> document order tie-breaker preserved!
+        let mut same_start_lo_second = make_drawing_event(1000, 1500, square_commands(40.0));
+        same_start_lo_second.pos = Some((200.0, 100.0));
+        same_start_lo_second.layer = 1;
+        same_start_lo_second.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 255, 0])];
+
+        // Zero-duration & reversed-timestamp events (must be cleanly skipped).
+        let zero_dur = make_drawing_event(1200, 1200, square_commands(30.0));
+        let reversed_dur = make_drawing_event(1800, 1200, square_commands(30.0));
+
+        // Animated \move + \t + \kf + \fad overlapping event.
+        let mut anim = make_drawing_event(2500, 3500, square_commands(50.0));
+        anim.pos = None;
+        anim.move_effect = Some(MoveEffect {
+            x1: 50.0,
+            y1: 50.0,
+            x2: 200.0,
+            y2: 120.0,
+            t1: Some(0),
+            t2: Some(1000),
+        });
+        anim.fade = Some(FadeEffect::Simple {
+            fade_in_ms: 200,
+            fade_out_ms: 200,
+        });
+        anim.spans[0].karaoke = Some(KaraokeTiming {
+            kind: KaraokeKind::Fill,
+            start_offset_ms: 0,
+            duration_ms: 1000,
+        });
+        anim.spans[0].transforms.push(AnimatedTransform {
+            t1_ms: Some(0),
+            t2_ms: Some(1000),
+            accel: 1.0,
+            ops: vec![OverrideOp::PrimaryColor([255, 255, 0])],
+        });
+
+        // Standalone \fad event for optimize_simple_fade fast-path.
+        let mut fad_only = make_drawing_event(4000, 5000, square_commands(40.0));
+        fad_only.fade = Some(FadeEffect::Simple {
+            fade_in_ms: 250,
+            fade_out_ms: 250,
+        });
+
+        let doc = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![st],
+            events: vec![
+                fad_only,
+                same_start_hi,
+                reversed_dur,
+                same_start_lo,
+                zero_dur,
+                anim,
+                same_start_lo_second,
+            ],
+            embedded_fonts: Vec::new(),
+        };
+
+        let opts = TextRenderOptions {
+            screen_width: 640,
+            screen_height: 360,
+            animation_fps: Some(10.0),
+            optimize_simple_fade: true,
+            ..Default::default()
+        };
+
+        let cues = engine.render_document(&doc, &opts).unwrap();
+        assert!(!cues.is_empty());
+
+        // Check exact layer & doc-order parity against render_event_at_time for every non-fade-hint cue.
+        let mut prev_end = 0u32;
+        let mut saw_fad_hint = false;
+        for cue in &cues {
+            assert!(cue.start_ms >= prev_end);
+            assert!(cue.end_ms > cue.start_ms);
+            prev_end = cue.end_ms;
+            if cue.fade.is_some() {
+                saw_fad_hint = true;
+                assert_eq!((cue.start_ms, cue.end_ms), (4000, 5000));
+                continue;
+            }
+            let mid = cue.start_ms + (cue.end_ms - cue.start_ms) / 2;
+            let expected = engine.render_event_at_time(&doc, mid, &opts).unwrap();
+            assert_eq!(
+                cue.regions, expected,
+                "sweep-line mismatch on [{}, {}) at mid={}",
+                cue.start_ms, cue.end_ms, mid
+            );
+        }
+        assert!(saw_fad_hint, "standalone \\fad event should preserve FadeSpec hint");
+
+        // Specifically verify z-ordering at t=1200ms: layer 1 red, then layer 1 green (doc order), then layer 5 blue!
+        let regs_1200 = engine.render_event_at_time(&doc, 1200, &opts).unwrap();
+        assert_eq!(regs_1200.len(), 3);
+        assert!(count_color_pixels(&regs_1200[0], |p| p[3] > 200 && p[0] > 200 && p[1] < 50) > 1000);
+        assert!(count_color_pixels(&regs_1200[1], |p| p[3] > 200 && p[1] > 200 && p[0] < 50) > 1000);
+        assert!(count_color_pixels(&regs_1200[2], |p| p[3] > 200 && p[2] > 200 && p[0] < 50) > 1000);
+    }
+
+    #[test]
+    fn blur_edge_cases_continuity_tiny_huge_1x1_and_scratch_bounds() {
+        let mut scratch = BlurScratch::default();
+
+        // 1. 1x1 mask across zero, tiny, threshold, large, huge, NaN, and Infinity sigmas + \be.
+        let one_by_one = || AlphaMask {
+            left: 10,
+            top: 20,
+            width: 1,
+            height: 1,
+            data: vec![255],
+        };
+        for &(sigma, be) in &[
+            (0.0f32, 0u8),
+            (0.1, 0),
+            (0.5, 0),
+            (1.19, 0),
+            (1.2, 0),
+            (1.21, 0),
+            (25.5, 0),  // \blur30
+            (250.0, 0), // beyond 128 clamp
+            (f32::NAN, 0),
+            (f32::INFINITY, 0),
+            (0.0, 1),
+            (0.0, 6),
+            (0.0, 7),
+            (0.0, 20),
+        ] {
+            let out = apply_blur_and_be(one_by_one(), sigma, be, &mut scratch);
+            assert!(out.width >= 1 && out.height >= 1);
+            assert_eq!(out.data.len(), out.width * out.height);
+            assert!(out.data.iter().any(|&v| v > 0) || sigma > 20.0);
+        }
+
+        // 2. Smooth continuity across the sigma = 1.2 dispatch boundary (exact SIMD -> 3-pass trapezoid).
+        let make_block = || {
+            let size = 40usize;
+            let mut data = vec![0u8; size * size];
+            for y in 12..28 {
+                for x in 12..28 {
+                    data[y * size + x] = 255;
+                }
+            }
+            AlphaMask {
+                left: 0,
+                top: 0,
+                width: size,
+                height: size,
+                data,
+            }
+        };
+        let b_119 = apply_blur_and_be(make_block(), 1.19, 0, &mut scratch);
+        let b_120 = apply_blur_and_be(make_block(), 1.20, 0, &mut scratch);
+        let b_121 = apply_blur_and_be(make_block(), 1.21, 0, &mut scratch);
+        assert_eq!((b_119.width, b_119.height), (b_120.width, b_120.height));
+        assert_eq!((b_120.width, b_120.height), (b_121.width, b_121.height));
+
+        let mut max_diff_119_120 = 0u8;
+        let mut sum_diff_119_120 = 0u64;
+        for (&a, &b) in b_119.data.iter().zip(b_120.data.iter()) {
+            let d = a.abs_diff(b);
+            max_diff_119_120 = max_diff_119_120.max(d);
+            sum_diff_119_120 += d as u64;
+        }
+        let mean_diff = sum_diff_119_120 as f64 / b_119.data.len() as f64;
+        assert!(
+            max_diff_119_120 <= 4 && mean_diff < 0.25,
+            "sigma 1.19 -> 1.20 transition must be smooth: max_diff={max_diff_119_120}, mean_diff={mean_diff:.4}"
+        );
+
+        let mut max_diff_120_121 = 0u8;
+        for (&a, &b) in b_120.data.iter().zip(b_121.data.iter()) {
+            max_diff_120_121 = max_diff_120_121.max(a.abs_diff(b));
+        }
+        assert!(
+            max_diff_120_121 <= 3,
+            "sigma 1.20 -> 1.21 must be continuous: max_diff={max_diff_120_121}"
+        );
+
+        // 3. Smooth continuity across \be 6 -> 7 fold boundary (exact binomial -> variance-folded Gaussian)
+        //    AND direct accuracy check of folded \be7 against exact 7-pass binomial filter!
+        let be6 = apply_blur_and_be(make_block(), 0.0, 6, &mut scratch);
+        let be7 = apply_blur_and_be(make_block(), 0.0, 7, &mut scratch);
+        assert_eq!((be6.width, be6.height), (be7.width, be7.height));
+        let max_be_diff = be6
+            .data
+            .iter()
+            .zip(be7.data.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_be_diff <= 10,
+            "\\be6 -> \\be7 transition must be smooth: max_diff={max_be_diff}"
+        );
+        // Compare folded \be7 directly against exact 7-pass binomial on the same padded canvas.
+        let mut ref_a = vec![0.0f32; be7.width * be7.height];
+        let mut ref_b = vec![0.0f32; be7.width * be7.height];
+        let pad = (be7.width - 40) / 2;
+        let src_block = make_block();
+        for y in 0..40 {
+            for x in 0..40 {
+                ref_a[(y + pad) * be7.width + (x + pad)] = src_block.data[y * 40 + x] as f32;
+            }
+        }
+        apply_binomial_be_passes(&mut ref_a, &mut ref_b, be7.width, be7.height, 7);
+        let max_fold_err = ref_a
+            .iter()
+            .zip(be7.data.iter())
+            .map(|(&exact_f, &got)| ((exact_f.clamp(0.0, 255.0) + 0.5) as u8).abs_diff(got))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_fold_err <= 3,
+            "folded \\be7 must match exact 7-pass binomial closely: max_fold_err={max_fold_err}"
+        );
+
+        // 4. BlurScratch trims oversized capacities cleanly.
+        scratch.buf_a = Vec::with_capacity(5 * 1024 * 1024);
+        scratch.buf_b = Vec::with_capacity(5 * 1024 * 1024);
+        scratch.col_sum = Vec::with_capacity(100_000);
+        scratch.trim_if_excessive();
+        assert_eq!(scratch.buf_a.capacity(), 0);
+        assert_eq!(scratch.buf_b.capacity(), 0);
+        assert_eq!(scratch.col_sum.capacity(), 0);
     }
 }
