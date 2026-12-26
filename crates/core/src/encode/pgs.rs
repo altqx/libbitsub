@@ -4,11 +4,13 @@
 //! decoders, FFmpeg (`supdec`/`pgssubdec`), VLC, mpv, MKVToolNix, BDSup2Sub, and
 //! `libbitsub`'s own `PgsParser`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::{
     ColorMatrix, DitherMode, EncodeCue, EncodeError, EncodeRegion, FadeSpec, PixelBuffer,
-    TimelineMode, composite_regions_to_rgba, flatten_timeline, map_rgba_to_palette, quantize_rgba,
+    TimelineMode, composite_regions_to_rgba, flatten_timeline_cow, flatten_timeline_owned,
+    map_rgba_to_palette, quantize_rgba,
 };
 
 const PGS_MAGIC: [u8; 2] = *b"PG";
@@ -229,17 +231,26 @@ impl PgsEncoder {
         Ok(out)
     }
 
-    /// Flatten all queued cues via `flatten_timeline` and emit the complete `.sup` byte stream.
+    /// Flatten all queued cues via `flatten_timeline_owned` and emit the complete `.sup` byte stream.
     pub fn finish(mut self) -> Result<Vec<u8>, EncodeError> {
-        let flattened = flatten_timeline(
-            &self.cues,
+        let cues = std::mem::take(&mut self.cues);
+        let flattened = flatten_timeline_owned(
+            cues,
             self.options.screen_width,
             self.options.screen_height,
             self.options.timeline_mode,
         )?;
+        self.encode_flattened_cues(flattened.iter())
+    }
 
-        let mut prepared_cues = Vec::with_capacity(flattened.len());
-        for cue in &flattened {
+    fn encode_flattened_cues<'a>(
+        &mut self,
+        cues: impl Iterator<Item = &'a EncodeCue>,
+    ) -> Result<Vec<u8>, EncodeError> {
+        let mut prepared_cues = Vec::new();
+        for cue in cues {
+            ms_to_pts90k(cue.start_ms)?;
+            ms_to_pts90k(cue.end_ms)?;
             if let Some(prepared) = self.prepare_cue(cue)? {
                 prepared_cues.push(prepared);
             }
@@ -264,44 +275,48 @@ impl PgsEncoder {
     }
 
     fn prepare_cue(&self, cue: &EncodeCue) -> Result<Option<PreparedCue>, EncodeError> {
-        let visible_regions: Vec<EncodeRegion> = cue
+        let visible_refs: Vec<&EncodeRegion> = cue
             .regions
             .iter()
             .filter(|r| !r.pixels.is_fully_transparent())
-            .cloned()
             .collect();
 
-        if visible_regions.is_empty() {
+        if visible_refs.is_empty() {
             return Ok(None);
         }
 
-        let regions = if self.options.strict_bluray {
-            let needs_composite = visible_regions.len() > 2
-                || (visible_regions.len() == 2 && visible_regions[0].overlaps(&visible_regions[1]));
+        let merged_storage: Option<EncodeRegion>;
+        let region_refs: Vec<&EncodeRegion> = if self.options.strict_bluray {
+            let needs_composite = visible_refs.len() > 2
+                || (visible_refs.len() == 2 && visible_refs[0].overlaps(visible_refs[1]));
             if needs_composite {
+                let owned: Vec<EncodeRegion> = visible_refs.iter().map(|r| (*r).clone()).collect();
                 match composite_regions_to_rgba(
-                    &visible_regions,
+                    &owned,
                     self.options.screen_width,
                     self.options.screen_height,
                 ) {
-                    Some(merged) => vec![merged],
+                    Some(merged) => {
+                        merged_storage = Some(merged);
+                        vec![merged_storage.as_ref().unwrap()]
+                    }
                     None => return Ok(None),
                 }
             } else {
-                visible_regions
+                visible_refs
             }
         } else {
-            if visible_regions.len() > u8::MAX as usize {
+            if visible_refs.len() > u8::MAX as usize {
                 return Err(EncodeError::InvalidRegion(format!(
                     "cue has {} regions, exceeding PGS PCS limit of 255",
-                    visible_regions.len()
+                    visible_refs.len()
                 )));
             }
-            visible_regions
+            visible_refs
         };
 
         let mut total_pixels = 0usize;
-        for r in &regions {
+        for r in &region_refs {
             let px = (r.width as usize)
                 .checked_mul(r.height as usize)
                 .ok_or_else(|| EncodeError::InvalidRegion("region pixel count overflow".into()))?;
@@ -315,11 +330,11 @@ impl PgsEncoder {
                 })?;
         }
 
-        let (palette, indexed_regions) = build_pgs_palette_and_indices(&regions, self.options.dither);
+        let (palette, indexed_regions) =
+            build_pgs_palette_and_indices(&region_refs, self.options.dither);
 
-        let mut objects = Vec::with_capacity(regions.len());
-        for (idx, (region, indexed)) in regions.iter().zip(indexed_regions.into_iter()).enumerate()
-        {
+        let mut objects = Vec::with_capacity(region_refs.len());
+        for (idx, (region, indexed)) in region_refs.iter().zip(indexed_regions).enumerate() {
             let rle = encode_pgs_rle(&indexed, region.width, region.height);
             let object_data_len = 4usize.checked_add(rle.len()).ok_or_else(|| {
                 EncodeError::PayloadTooLarge {
@@ -472,10 +487,13 @@ impl PgsEncoder {
 /// Encode a slice of cues into a complete Blu-ray PGS (`.sup`) byte stream.
 pub fn encode_pgs(cues: &[EncodeCue], options: PgsEncodeOptions) -> Result<Vec<u8>, EncodeError> {
     let mut encoder = PgsEncoder::new(options)?;
-    for cue in cues {
-        encoder.add_cue(cue.clone())?;
-    }
-    encoder.finish()
+    let flattened = flatten_timeline_cow(
+        cues,
+        encoder.options.screen_width,
+        encoder.options.screen_height,
+        encoder.options.timeline_mode,
+    )?;
+    encoder.encode_flattened_cues(flattened.iter().map(|c| c.as_ref()))
 }
 
 /// Encode an indexed pixel buffer (`width * height` bytes) into a PGS RLE stream.
@@ -493,47 +511,33 @@ pub fn encode_pgs_rle(indexed: &[u8], width: u16, height: u16) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity((w * h / 4).max(h * 4));
+    let full_rows = indexed.len() >= w.saturating_mul(h);
 
     for y in 0..h {
         let row_start = y * w;
-        let mut x = 0usize;
-
-        while x < w {
-            let color = indexed.get(row_start + x).copied().unwrap_or(0);
-            let mut run = 1usize;
-            while x + run < w && indexed.get(row_start + x + run).copied().unwrap_or(0) == color {
-                run += 1;
-            }
-            x += run;
-
-            while run > 0 {
-                let chunk = run.min(MAX_RLE_RUN);
-                run -= chunk;
-
-                if color == 0 {
-                    if chunk <= 63 {
-                        out.push(0x00);
-                        out.push(chunk as u8);
-                    } else {
-                        out.push(0x00);
-                        out.push(0x40 | ((chunk >> 8) as u8));
-                        out.push((chunk & 0xFF) as u8);
-                    }
-                } else if chunk == 1 {
-                    out.push(color);
-                } else if chunk == 2 {
-                    out.push(color);
-                    out.push(color);
-                } else if chunk <= 63 {
-                    out.push(0x00);
-                    out.push(0x80 | (chunk as u8));
-                    out.push(color);
-                } else {
-                    out.push(0x00);
-                    out.push(0xC0 | ((chunk >> 8) as u8));
-                    out.push((chunk & 0xFF) as u8);
-                    out.push(color);
+        if full_rows {
+            let row = &indexed[row_start..row_start + w];
+            let mut x = 0usize;
+            while x < w {
+                let color = row[x];
+                let mut run = 1usize;
+                while x + run < w && row[x + run] == color {
+                    run += 1;
                 }
+                x += run;
+                emit_pgs_rle_run(&mut out, color, run);
+            }
+        } else {
+            let mut x = 0usize;
+            while x < w {
+                let color = indexed.get(row_start + x).copied().unwrap_or(0);
+                let mut run = 1usize;
+                while x + run < w && indexed.get(row_start + x + run).copied().unwrap_or(0) == color
+                {
+                    run += 1;
+                }
+                x += run;
+                emit_pgs_rle_run(&mut out, color, run);
             }
         }
 
@@ -543,6 +547,39 @@ pub fn encode_pgs_rle(indexed: &[u8], width: u16, height: u16) -> Vec<u8> {
     }
 
     out
+}
+
+#[inline]
+fn emit_pgs_rle_run(out: &mut Vec<u8>, color: u8, mut run: usize) {
+    while run > 0 {
+        let chunk = run.min(MAX_RLE_RUN);
+        run -= chunk;
+
+        if color == 0 {
+            if chunk <= 63 {
+                out.push(0x00);
+                out.push(chunk as u8);
+            } else {
+                out.push(0x00);
+                out.push(0x40 | ((chunk >> 8) as u8));
+                out.push((chunk & 0xFF) as u8);
+            }
+        } else if chunk == 1 {
+            out.push(color);
+        } else if chunk == 2 {
+            out.push(color);
+            out.push(color);
+        } else if chunk <= 63 {
+            out.push(0x00);
+            out.push(0x80 | (chunk as u8));
+            out.push(color);
+        } else {
+            out.push(0x00);
+            out.push(0xC0 | ((chunk >> 8) as u8));
+            out.push((chunk & 0xFF) as u8);
+            out.push(color);
+        }
+    }
 }
 
 #[inline]
@@ -557,10 +594,10 @@ fn ms_to_pts90k(ms: u32) -> Result<u32, EncodeError> {
 
 /// Build a shared PGS palette (index 0 = transparent `[0, 0, 0, 0]`, max 254 visible colors at
 /// `1..=254`, index `0xFF` omitted) and per-region indexed pixel buffers.
-fn build_pgs_palette_and_indices(
-    regions: &[EncodeRegion],
+fn build_pgs_palette_and_indices<'a>(
+    regions: &[&'a EncodeRegion],
     dither: DitherMode,
-) -> (Vec<[u8; 4]>, Vec<Vec<u8>>) {
+) -> (Vec<[u8; 4]>, Vec<Cow<'a, [u8]>>) {
     // Fast lossless path for a single pre-indexed region.
     if regions.len() == 1 {
         match &regions[0].pixels {
@@ -576,7 +613,7 @@ fn build_pgs_palette_and_indices(
                     MAX_PGS_PALETTE_ENTRIES,
                     dither,
                 );
-                return (q.palette, vec![q.indices]);
+                return (q.palette, vec![Cow::Owned(q.indices)]);
             }
             PixelBuffer::Rgba(rgba) => {
                 let q = quantize_rgba(
@@ -586,7 +623,7 @@ fn build_pgs_palette_and_indices(
                     MAX_PGS_PALETTE_ENTRIES,
                     dither,
                 );
-                return (q.palette, vec![q.indices]);
+                return (q.palette, vec![Cow::Owned(q.indices)]);
             }
         }
     }
@@ -597,8 +634,8 @@ fn build_pgs_palette_and_indices(
         .iter()
         .all(|r| matches!(r.pixels, PixelBuffer::Indexed { .. }))
     {
-        if let Some(result) = try_merge_indexed_regions(regions) {
-            return result;
+        if let Some((pal, mapped)) = try_merge_indexed_regions(regions) {
+            return (pal, mapped.into_iter().map(Cow::Owned).collect());
         }
     }
 
@@ -627,17 +664,17 @@ fn build_pgs_palette_and_indices(
         DitherMode::None,
     );
 
-    let mapped: Vec<Vec<u8>> = regions
+    let mapped: Vec<Cow<'a, [u8]>> = regions
         .iter()
         .zip(expanded.iter())
         .map(|(r, rgba)| {
-            map_rgba_to_palette(
+            Cow::Owned(map_rgba_to_palette(
                 rgba,
                 r.width as usize,
                 r.height as usize,
                 &shared.palette,
                 dither,
-            )
+            ))
         })
         .collect();
 
@@ -651,10 +688,10 @@ fn build_pgs_palette_and_indices(
 ///
 /// Returns `None` if more than 254 distinct visible colors are actually referenced, signaling
 /// the caller to fall back to RGBA quantization.
-fn try_remap_single_indexed(
-    indices: &[u8],
+fn try_remap_single_indexed<'a>(
+    indices: &'a [u8],
     palette: &[[u8; 4]],
-) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
+) -> Option<(Vec<[u8; 4]>, Cow<'a, [u8]>)> {
     // Check if the caller's palette already satisfies PGS layout (palette.len() <= 255 and
     // index 0 is transparent) so we can preserve original visible indices directly.
     let direct_compatible = palette.len() <= MAX_PGS_PALETTE_ENTRIES
@@ -664,12 +701,25 @@ fn try_remap_single_indexed(
         let mut out_pal = palette.to_vec();
         out_pal[0] = [0, 0, 0, 0];
 
+        let mut identity = true;
         let mut remap = [0u8; 256];
         for (i, c) in palette.iter().enumerate() {
-            remap[i] = if c[3] == 0 { 0 } else { i as u8 };
+            let target = if c[3] == 0 { 0 } else { i as u8 };
+            remap[i] = target;
+            if target != i as u8 {
+                identity = false;
+            }
+        }
+        if identity && palette.len() == MAX_PGS_PALETTE_ENTRIES {
+            // Only safe to borrow directly if no pixel >= palette.len() exists.
+            if indices.iter().all(|&i| (i as usize) < palette.len()) {
+                return Some((out_pal, Cow::Borrowed(indices)));
+            }
+        } else if identity && indices.iter().all(|&i| (i as usize) < palette.len()) {
+            return Some((out_pal, Cow::Borrowed(indices)));
         }
         let out_indices: Vec<u8> = indices.iter().map(|&i| remap[i as usize]).collect();
-        return Some((out_pal, out_indices));
+        return Some((out_pal, Cow::Owned(out_indices)));
     }
 
     // General lossless compaction: assign unique used visible colors to slots 1..=254.
@@ -702,10 +752,10 @@ fn try_remap_single_indexed(
     }
 
     let out_indices: Vec<u8> = indices.iter().map(|&i| remap[i as usize]).collect();
-    Some((out_pal, out_indices))
+    Some((out_pal, Cow::Owned(out_indices)))
 }
 
-fn try_merge_indexed_regions(regions: &[EncodeRegion]) -> Option<(Vec<[u8; 4]>, Vec<Vec<u8>>)> {
+fn try_merge_indexed_regions(regions: &[&EncodeRegion]) -> Option<(Vec<[u8; 4]>, Vec<Vec<u8>>)> {
     let mut out_pal = vec![[0u8; 4]];
     let mut color_to_slot: HashMap<[u8; 4], u8> = HashMap::new();
     let mut out_regions = Vec::with_capacity(regions.len());

@@ -104,6 +104,46 @@ impl CueSnapshot {
             compositions,
         }
     }
+
+    /// Return pre-indexed regions and their RGBA palettes without expanding to 32-bit RGBA.
+    #[cfg(feature = "encode")]
+    pub(crate) fn compose_indexed(&self) -> Vec<crate::encode::EncodeRegion> {
+        self.regions
+            .iter()
+            .filter_map(|region| {
+                let pixel_count = (region.width as usize).checked_mul(region.height as usize)?;
+                if pixel_count == 0 || region.pixels.len() < pixel_count || region.palette.is_empty()
+                {
+                    return None;
+                }
+                let pal_len = region.palette.len();
+                let palette: Vec<[u8; 4]> =
+                    region.palette.iter().map(|&c| c.to_le_bytes()).collect();
+                let src = &region.pixels[..pixel_count];
+                // Ensure every index is in-bounds for `palette` (matching `compose()` fallback).
+                let indices = if pal_len >= 256 {
+                    src.to_vec()
+                } else {
+                    let max_valid = (pal_len - 1) as u8;
+                    if src.iter().all(|&i| i <= max_valid) {
+                        src.to_vec()
+                    } else {
+                        src.iter()
+                            .map(|&i| if i <= max_valid { i } else { 0 })
+                            .collect()
+                    }
+                };
+                Some(crate::encode::EncodeRegion::from_indexed(
+                    region.x,
+                    region.y,
+                    region.width,
+                    region.height,
+                    indices,
+                    palette,
+                ))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]

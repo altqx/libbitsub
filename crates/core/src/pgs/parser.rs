@@ -400,6 +400,91 @@ impl PgsParser {
         })
     }
 
+    /// Render subtitle at the given index returning pre-indexed bitmaps and their 256-entry
+    /// RGBA palettes without expanding pixels to 32-bit RGBA. Used by `cues_from_pgs` so
+    /// PGS→DVB and PGS→VobSub transcoding can bypass redundant RGBA expansion & re-quantization.
+    #[cfg(feature = "encode")]
+    pub(crate) fn render_indexed_at_index(&mut self, index: usize) -> Option<Vec<crate::encode::EncodeRegion>> {
+        self.last_render_issue = None;
+
+        if index >= self.display_sets.len() {
+            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+            return None;
+        }
+
+        let boundary_index = self.find_boundary_index(index);
+        self.ensure_context_for_index(boundary_index, index);
+
+        let ds = &self.display_sets[index];
+        let composition = ds.composition.as_ref()?;
+        if composition.composition_objects.is_empty() {
+            return None;
+        }
+
+        let context = self.cached_context.as_ref()?;
+        let palette = context.palettes.get(&composition.palette_id)?;
+
+        // Convert the 256-entry packed u32 palette to `[u8; 4]` once for all objects in this cue.
+        let palette_rgba: Vec<[u8; 4]> = palette.rgba.iter().map(|&c| c.to_le_bytes()).collect();
+
+        let mut out = Vec::with_capacity(composition.composition_objects.len());
+        let mut total_pixels = 0usize;
+
+        for comp_obj in &composition.composition_objects {
+            if out.len() >= MAX_FRAME_COMPOSITIONS {
+                break;
+            }
+            let Some(obj) = context.objects.get(&comp_obj.object_id) else {
+                continue;
+            };
+            let Some(pixel_count) = Self::bitmap_pixel_count(obj.width, obj.height) else {
+                continue;
+            };
+            total_pixels = match total_pixels.checked_add(pixel_count) {
+                Some(total) if total <= MAX_PGS_BITMAP_PIXELS => total,
+                _ => break,
+            };
+
+            let cache_key = (obj.id, obj.version);
+            if !self.indexed_cache.contains_key(&cache_key) {
+                let mut indexed = vec![0u8; pixel_count];
+                decode_rle_to_indexed(&obj.data, &mut indexed);
+
+                if self.indexed_cache_bytes + pixel_count > MAX_INDEXED_CACHE_BYTES {
+                    self.indexed_cache.clear();
+                    self.indexed_cache_bytes = 0;
+                }
+                self.indexed_cache_bytes += pixel_count;
+                self.indexed_cache.insert(
+                    cache_key,
+                    DecodedBitmap {
+                        indexed,
+                        width: obj.width,
+                        height: obj.height,
+                    },
+                );
+            }
+            let decoded = &self.indexed_cache[&cache_key];
+            if decoded.width == 0 || decoded.height == 0 || decoded.indexed.is_empty() {
+                continue;
+            }
+            out.push(crate::encode::EncodeRegion::from_indexed(
+                comp_obj.x,
+                comp_obj.y,
+                decoded.width,
+                decoded.height,
+                decoded.indexed.clone(),
+                palette_rgba.clone(),
+            ));
+        }
+
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
     /// Get the last non-fatal render issue for diagnostics.
     pub fn last_render_issue(&self) -> String {
         self.last_render_issue.clone().unwrap_or_default()

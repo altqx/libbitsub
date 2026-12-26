@@ -8,8 +8,9 @@
 use std::fmt::Write;
 
 use super::{
-    ColconBand, DitherMode, EncodeCue, EncodeError, TimelineMode, build_global_vobsub_palette,
-    composite_regions_to_rgba, flatten_timeline, quantize_vobsub_cue,
+    ColconBand, DitherMode, EncodeCue, EncodeError, EncodeRegion, PixelBuffer, TimelineMode,
+    build_global_vobsub_palette_iter, composite_regions_to_rgba, flatten_timeline_cow,
+    flatten_timeline_owned, quantize_vobsub_cue,
 };
 
 /// Default maximum SPU payload size (`u16::MAX - 9 = 65,526` bytes) for safe
@@ -130,7 +131,7 @@ impl VobSubEncoder {
 
     /// Encode all queued cues into a container-ready `RawVobSubTrack` (`S_VOBSUB`).
     pub fn finish_raw_track(self) -> Result<RawVobSubTrack, EncodeError> {
-        encode_vobsub_raw_track(&self.cues, self.options)
+        encode_vobsub_raw_track_owned(self.cues, self.options)
     }
 }
 
@@ -151,7 +152,7 @@ pub fn encode_vobsub_raw_track(
 ) -> Result<RawVobSubTrack, EncodeError> {
     validate_options(&options)?;
 
-    let normalized = flatten_timeline(
+    let normalized = flatten_timeline_cow(
         cues,
         options.screen_width,
         options.screen_height,
@@ -160,10 +161,38 @@ pub fn encode_vobsub_raw_track(
 
     let palette = options
         .palette
-        .unwrap_or_else(|| build_global_vobsub_palette(&normalized));
+        .unwrap_or_else(|| build_global_vobsub_palette_iter(normalized.iter().map(|c| c.as_ref())));
 
-    let mut packets = Vec::with_capacity(normalized.len());
-    for cue in &normalized {
+    encode_normalized_vobsub_cues(normalized.iter().map(|c| c.as_ref()), palette, &options)
+}
+
+fn encode_vobsub_raw_track_owned(
+    cues: Vec<EncodeCue>,
+    options: VobSubEncodeOptions,
+) -> Result<RawVobSubTrack, EncodeError> {
+    validate_options(&options)?;
+
+    let normalized = flatten_timeline_owned(
+        cues,
+        options.screen_width,
+        options.screen_height,
+        options.timeline_mode,
+    )?;
+
+    let palette = options
+        .palette
+        .unwrap_or_else(|| build_global_vobsub_palette_iter(normalized.iter()));
+
+    encode_normalized_vobsub_cues(normalized.iter(), palette, &options)
+}
+
+fn encode_normalized_vobsub_cues<'a>(
+    cues: impl ExactSizeIterator<Item = &'a EncodeCue>,
+    palette: [[u8; 3]; 16],
+    options: &VobSubEncodeOptions,
+) -> Result<RawVobSubTrack, EncodeError> {
+    let mut packets = Vec::with_capacity(cues.len());
+    for cue in cues {
         let Some(merged) = composite_regions_to_rgba(
             &cue.regions,
             options.screen_width,
@@ -173,7 +202,7 @@ pub fn encode_vobsub_raw_track(
         };
 
         let (x, y, width, height, rgba) =
-            prepare_cue_bitmap(&merged, options.screen_height, options.even_height)?;
+            prepare_cue_bitmap(merged, options.screen_height, options.even_height)?;
         let duration_ms = cue.end_ms.saturating_sub(cue.start_ms).max(1);
 
         let quantized = quantize_vobsub_cue(
@@ -258,8 +287,9 @@ fn validate_options(options: &VobSubEncodeOptions) -> Result<(), EncodeError> {
 }
 
 /// Apply optional even-height padding (including `height == 1 -> 2`) while staying inside canvas.
+/// Takes `region` by value so `PixelBuffer::Rgba` moves without copying.
 fn prepare_cue_bitmap(
-    region: &super::EncodeRegion,
+    region: EncodeRegion,
     screen_height: u16,
     even_height: bool,
 ) -> Result<(u16, u16, u16, u16, Vec<u8>), EncodeError> {
@@ -267,7 +297,10 @@ fn prepare_cue_bitmap(
     let mut y = region.y;
     let width = region.width;
     let mut height = region.height;
-    let mut rgba = region.pixels.to_rgba();
+    let mut rgba = match region.pixels {
+        PixelBuffer::Rgba(buf) => buf,
+        other => other.to_rgba(),
+    };
 
     if even_height && (height == 1 || height % 2 == 1) {
         let row_bytes = width as usize * 4;

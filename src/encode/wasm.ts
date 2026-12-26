@@ -8,6 +8,23 @@ export type EncodeWasmModule = typeof import('../../pkg-encode/libbitsub_encode'
 
 let encodeWasmModule: EncodeWasmModule | null = null
 let encodeWasmInitPromise: Promise<void> | null = null
+let compiledEncodeWasmModule: WebAssembly.Module | null = null
+
+/**
+ * Return the cached compiled `WebAssembly.Module` for `libbitsub_encode_bg.wasm`, if available.
+ * Used by `SubtitleEncoderWorker` to skip re-fetching and re-compiling the 1.83 MiB binary.
+ */
+export function getCompiledEncodeWasmModule(): WebAssembly.Module | null {
+  return compiledEncodeWasmModule
+}
+
+/**
+ * Cache a compiled `WebAssembly.Module` (e.g. returned from an initialized encode worker)
+ * so subsequent worker spawns or `AbortSignal` respawns instantiate directly from it.
+ */
+export function setCompiledEncodeWasmModule(module: WebAssembly.Module): void {
+  compiledEncodeWasmModule = module
+}
 
 function getPublicFallbackUrl(fileName: string): string {
   const path = `/libbitsub/encode/${fileName}`
@@ -39,7 +56,7 @@ interface BunGlobal {
   file?: (path: URL) => { arrayBuffer(): Promise<ArrayBuffer> }
 }
 
-async function readLocalFileBytes(url: URL): Promise<Uint8Array> {
+async function readLocalFileBytes(url: URL): Promise<Uint8Array<ArrayBuffer>> {
   const bun = (globalThis as { Bun?: BunGlobal }).Bun
   if (bun && typeof bun.file === 'function') {
     return new Uint8Array(await bun.file(url).arrayBuffer())
@@ -49,25 +66,69 @@ async function readLocalFileBytes(url: URL): Promise<Uint8Array> {
     readFile(path: URL): Promise<Uint8Array>
   }
   const buf = await fs.readFile(url)
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+  const copy = new Uint8Array(buf.byteLength)
+  copy.set(buf)
+  return copy
+}
+
+async function compileWasmFromUrl(url: URL): Promise<WebAssembly.Module> {
+  if (url.protocol === 'file:') {
+    const bytes = await readLocalFileBytes(url)
+    return await WebAssembly.compile(bytes)
+  }
+
+  const response = await fetch(url)
+  if (!response.ok) {
+    throw new Error(`Failed to fetch encode WASM (${response.status} ${response.statusText}): ${url.href}`)
+  }
+
+  if (typeof WebAssembly.compileStreaming === 'function') {
+    try {
+      return await WebAssembly.compileStreaming(response.clone())
+    } catch {
+      // Fallback for servers missing `application/wasm` Content-Type
+    }
+  }
+
+  const bytes = await response.arrayBuffer()
+  return await WebAssembly.compile(bytes)
 }
 
 /**
  * Initialize the modern `libbitsub/encode` WASM module.
  * Safe to call multiple times; subsequent calls reuse the initialized module.
  *
- * @param wasmSource Optional custom URL, `Uint8Array`, or `ArrayBuffer` for `libbitsub_encode_bg.wasm`.
+ * Also caches the compiled `WebAssembly.Module` so `SubtitleEncoderWorker` can instantiate
+ * without re-fetching or re-compiling the WASM binary.
+ *
+ * @param wasmSource Optional custom URL, `Uint8Array`, `ArrayBuffer`, or precompiled `WebAssembly.Module`.
  */
-export async function initEncodeWasm(wasmSource?: string | URL | Uint8Array | ArrayBuffer): Promise<void> {
+export async function initEncodeWasm(
+  wasmSource?: string | URL | Uint8Array | ArrayBuffer | WebAssembly.Module
+): Promise<void> {
   if (encodeWasmModule) return
   if (encodeWasmInitPromise) return encodeWasmInitPromise
 
   const pending = (async () => {
     const mod = await import('../../pkg-encode/libbitsub_encode')
 
+    if (wasmSource instanceof WebAssembly.Module) {
+      compiledEncodeWasmModule = wasmSource
+      await mod.default({ module_or_path: wasmSource })
+      encodeWasmModule = mod
+      return
+    }
+
     if (wasmSource instanceof Uint8Array || wasmSource instanceof ArrayBuffer) {
-      const bytes = wasmSource instanceof Uint8Array ? wasmSource : new Uint8Array(wasmSource)
-      await mod.default({ module_or_path: bytes })
+      const bytes =
+        wasmSource instanceof ArrayBuffer
+          ? wasmSource
+          : wasmSource.byteOffset === 0 && wasmSource.byteLength === wasmSource.buffer.byteLength
+            ? (wasmSource.buffer as ArrayBuffer)
+            : wasmSource.slice().buffer
+      const compiled = await WebAssembly.compile(bytes)
+      compiledEncodeWasmModule = compiled
+      await mod.default({ module_or_path: compiled })
       encodeWasmModule = mod
       return
     }
@@ -79,13 +140,18 @@ export async function initEncodeWasm(wasmSource?: string | URL | Uint8Array | Ar
           ? new URL(wasmSource, import.meta.url)
           : new URL('../../pkg-encode/libbitsub_encode_bg.wasm', import.meta.url)
 
-    if (resolvedUrl.protocol === 'file:') {
-      const bytes = await readLocalFileBytes(resolvedUrl)
-      await mod.default({ module_or_path: bytes })
-    } else {
-      await mod.default({ module_or_path: resolvedUrl })
+    const compiled =
+      !wasmSource && compiledEncodeWasmModule
+        ? compiledEncodeWasmModule
+        : await compileWasmFromUrl(resolvedUrl)
+
+    if (!wasmSource) {
+      compiledEncodeWasmModule = compiled
+    } else if (!compiledEncodeWasmModule) {
+      compiledEncodeWasmModule = compiled
     }
 
+    await mod.default({ module_or_path: compiled })
     encodeWasmModule = mod
   })()
 

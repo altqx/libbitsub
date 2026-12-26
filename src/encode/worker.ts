@@ -14,7 +14,12 @@ import type {
   RawVobSubTrack
 } from './types'
 import { createAbortError, throwIfAborted, type NormalizedCue, type NormalizedTextRenderConfig } from './internal'
-import { getEncodeWasmGlueUrl, getEncodeWasmUrl } from './wasm'
+import {
+  getCompiledEncodeWasmModule,
+  getEncodeWasmGlueUrl,
+  getEncodeWasmUrl,
+  setCompiledEncodeWasmModule
+} from './wasm'
 
 /** Check whether browser Web Workers can be used for encoding offload. */
 export function isEncodeWorkerAvailable(): boolean {
@@ -75,7 +80,7 @@ export interface WorkerDvbParams {
 }
 
 export type EncodeWorkerRequest =
-  | { type: 'init'; wasmUrl: string; glueUrl: string }
+  | { type: 'init'; wasmUrl: string; glueUrl: string; wasmModule?: WebAssembly.Module }
   | { type: 'encodePgs'; cues: NormalizedCue[]; options: WorkerPgsParams }
   | { type: 'encodeVobSub'; cues: NormalizedCue[]; options: WorkerVobSubParams }
   | { type: 'encodeVobSubRawTrack'; cues: NormalizedCue[]; options: WorkerVobSubParams }
@@ -143,7 +148,7 @@ export type EncodeWorkerRequest =
     }
 
 type EncodeWorkerResponse =
-  | { _id: number; type: 'initComplete' }
+  | { _id: number; type: 'initComplete'; wasmModule?: WebAssembly.Module }
   | { _id: number; type: 'progress'; event: EncodeProgressEvent }
   | { _id: number; type: 'bytes'; data: Uint8Array }
   | { _id: number; type: 'vobsub'; data: EncodedVobSub }
@@ -155,11 +160,33 @@ function createEncodeWorkerScript(): string {
   return `
 let wasm = null;
 
-async function initWasm(wasmUrl, glueUrl) {
-  if (wasm) return;
+async function compileWasmInWorker(wasmUrl) {
+  const response = await fetch(wasmUrl);
+  if (!response.ok) {
+    throw new Error('Failed to fetch encode WASM (' + response.status + '): ' + wasmUrl);
+  }
+  if (typeof WebAssembly.compileStreaming === 'function') {
+    try {
+      return await WebAssembly.compileStreaming(response.clone());
+    } catch {
+      // Fallback when server lacks application/wasm Content-Type
+    }
+  }
+  return await WebAssembly.compile(await response.arrayBuffer());
+}
+
+async function initWasm(wasmUrl, glueUrl, wasmModule) {
+  if (wasm) return null;
   const mod = await import(glueUrl);
-  await mod.default({ module_or_path: wasmUrl });
+  if (wasmModule instanceof WebAssembly.Module) {
+    await mod.default({ module_or_path: wasmModule });
+    wasm = mod;
+    return null;
+  }
+  const compiled = await compileWasmInWorker(wasmUrl);
+  await mod.default({ module_or_path: compiled });
   wasm = mod;
+  return compiled;
 }
 
 function sendProgress(id, phase, completed, total) {
@@ -252,8 +279,10 @@ self.onmessage = async function(event) {
   try {
     switch (req.type) {
       case 'init': {
-        await initWasm(req.wasmUrl, req.glueUrl);
-        self.postMessage({ _id, type: 'initComplete' });
+        const compiled = await initWasm(req.wasmUrl, req.glueUrl, req.wasmModule);
+        self.postMessage(
+          compiled ? { _id, type: 'initComplete', wasmModule: compiled } : { _id, type: 'initComplete' }
+        );
         break;
       }
       case 'encodePgs': {
@@ -549,10 +578,12 @@ export class SubtitleEncoderWorker {
   private pending = new Map<number, PendingJob>()
   private readonly wasmUrl?: string
   private readonly glueUrl?: string
+  private cachedWasmModule: WebAssembly.Module | null
 
-  constructor(options?: { wasmUrl?: string; glueUrl?: string }) {
+  constructor(options?: { wasmUrl?: string; glueUrl?: string; wasmModule?: WebAssembly.Module }) {
     this.wasmUrl = options?.wasmUrl
     this.glueUrl = options?.glueUrl
+    this.cachedWasmModule = options?.wasmModule ?? null
   }
 
   /** Whether a browser Web Worker can be spawned in the current runtime. */
@@ -618,6 +649,12 @@ export class SubtitleEncoderWorker {
       if (msg.type === 'error') {
         job.reject(new Error(msg.message))
       } else if (msg.type === 'initComplete') {
+        if (msg.wasmModule instanceof WebAssembly.Module) {
+          this.cachedWasmModule = msg.wasmModule
+          if (!this.wasmUrl) {
+            setCompiledEncodeWasmModule(msg.wasmModule)
+          }
+        }
         job.resolve(undefined)
       } else {
         job.resolve(msg.data)
@@ -630,10 +667,12 @@ export class SubtitleEncoderWorker {
     }
 
     try {
+      const precompiled = this.cachedWasmModule ?? (!this.wasmUrl ? getCompiledEncodeWasmModule() : null)
       await this.dispatchOnWorker(worker, {
         type: 'init',
         wasmUrl: this.wasmUrl ?? getEncodeWasmUrl(),
-        glueUrl: this.glueUrl ?? getEncodeWasmGlueUrl()
+        glueUrl: this.glueUrl ?? getEncodeWasmGlueUrl(),
+        ...(precompiled ? { wasmModule: precompiled } : {})
       })
       return worker
     } catch (error) {
@@ -665,7 +704,7 @@ export class SubtitleEncoderWorker {
   private dispatchOnWorker<T>(
     worker: Worker,
     request: EncodeWorkerRequest,
-    exec?: Pick<EncodeExecutionOptions, 'onProgress' | 'signal'>
+    exec?: Pick<EncodeExecutionOptions, 'onProgress' | 'signal'> & { transfer?: Transferable[] }
   ): Promise<T> {
     throwIfAborted(exec?.signal)
 
@@ -676,7 +715,7 @@ export class SubtitleEncoderWorker {
         if (!this.pending.has(id)) return
         const abortErr = createAbortError(exec?.signal?.reason)
         // Terminate the worker immediately so CPU work stops on cancellation;
-        // subsequent jobs transparently respawn a fresh worker.
+        // subsequent jobs transparently respawn a fresh worker reusing `cachedWasmModule`.
         this.failAndReset(abortErr, worker)
       }
 
@@ -696,7 +735,12 @@ export class SubtitleEncoderWorker {
       })
 
       try {
-        worker.postMessage({ ...request, _id: id })
+        const payload = { ...request, _id: id }
+        if (exec?.transfer && exec.transfer.length > 0) {
+          worker.postMessage(payload, exec.transfer)
+        } else {
+          worker.postMessage(payload)
+        }
       } catch (error) {
         this.pending.delete(id)
         cleanup()
@@ -706,7 +750,10 @@ export class SubtitleEncoderWorker {
   }
 
   /** Execute a structured encode/transcode job inside this worker. */
-  run<T>(request: EncodeWorkerRequest, exec?: Pick<EncodeExecutionOptions, 'onProgress' | 'signal'>): Promise<T> {
+  run<T>(
+    request: EncodeWorkerRequest,
+    exec?: Pick<EncodeExecutionOptions, 'onProgress' | 'signal'> & { transfer?: Transferable[] }
+  ): Promise<T> {
     try {
       throwIfAborted(exec?.signal)
     } catch (err) {
