@@ -480,6 +480,15 @@ export type WorkerRequest =
   | { type: 'loadVobSub'; sessionId: string; idxContent: string; subData: ArrayBuffer }
   | { type: 'loadVobSubIdx'; sessionId: string; idxContent: string }
   | { type: 'attachVobSubData'; sessionId: string; subData: ArrayBuffer }
+  | { type: 'setVobSubTotalSize'; sessionId: string; totalBytes: number }
+  | {
+      type: 'addVobSubSubRange'
+      sessionId: string
+      startOffset: number
+      data: ArrayBuffer
+      cueStartIndex?: number
+      cueEndIndex?: number
+    }
   | { type: 'loadVobSubMks'; sessionId: string; subData: ArrayBuffer }
   | { type: 'loadVobSubOnly'; sessionId: string; subData: ArrayBuffer }
   | { type: 'renderPgsAtIndex'; sessionId: string; index: number; epoch?: number }
@@ -560,6 +569,14 @@ export type WorkerResponse =
       hasSubData: boolean
       metadata: WorkerSessionMetadata
       timestamps: Float64Array
+      filePositions?: Float64Array
+    }
+  | { type: 'vobSubTotalSizeSet' }
+  | {
+      type: 'vobSubRangeAdded'
+      sparseBytesLoaded: number
+      refinedIndices: Uint32Array
+      refinedEndTimes: Float64Array
     }
   | { type: 'pgsFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
   | { type: 'dvbFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }

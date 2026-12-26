@@ -153,6 +153,21 @@ class ParserFrameCache {
     this.evict()
   }
 
+  deleteWhere(predicate: (index: number, frame: SubtitleData | null, issue: string | null) => boolean): void {
+    const toDelete: number[] = []
+    for (const index of this.frames.keys()) {
+      const frame = this.frames.get(index) ?? null
+      const issue = this.issues.get(index) ?? null
+      if (predicate(index, frame, issue)) {
+        toDelete.push(index)
+      }
+    }
+    for (const index of toDelete) {
+      this.frames.delete(index)
+      this.issues.delete(index)
+    }
+  }
+
   clear(): void {
     this.frames.clear()
     this.issues.clear()
@@ -193,6 +208,12 @@ interface WasmVobSubParserWithMks extends WasmVobSubParser {
   loadFromIdx(idxContent: string): void
   attachSubData(data: Uint8Array): void
   readonly hasSubData: boolean
+  getCueFilePositions(): Float64Array
+  setSubTotalSize(totalBytes: number): void
+  readonly subTotalSize: number
+  addSubRange(startOffset: number, data: Uint8Array): void
+  hasSubRangeForCue(index: number): boolean
+  readonly sparseBytesLoaded: number
 }
 
 interface WasmSubtitleRendererWithMks extends WasmSubtitleRenderer {
@@ -929,6 +950,40 @@ export class VobSubParserLowLevel {
     return this.parser?.hasSubData ?? false
   }
 
+  getCueFilePositions(): Float64Array {
+    return this.parser?.getCueFilePositions() ?? new Float64Array(0)
+  }
+
+  setSubTotalSize(totalBytes: number): void {
+    this.parser?.setSubTotalSize(totalBytes)
+  }
+
+  addSubRange(startOffset: number, data: Uint8Array): void {
+    try {
+      if (!this.parser) throw new Error('Parser not initialized')
+      const endOffset = startOffset + data.byteLength
+      this.parser.addSubRange(startOffset, data)
+      this.frameCache.deleteWhere((index, frame) => {
+        if (frame === null) return true
+        const pos = this.parser?.getCueFilePosition(index) ?? -1
+        return pos >= startOffset && pos < endOffset
+      })
+      this.cueMetadataCache.clear()
+      this.lastTimestampInterval = null
+      this.lastCachedRenderIssue = undefined
+    } catch (error) {
+      throw normalizeSubtitleError(error, { format: 'vobsub' })
+    }
+  }
+
+  hasSubRangeForCue(index: number): boolean {
+    return this.parser?.hasSubRangeForCue(index) ?? false
+  }
+
+  get sparseBytesLoaded(): number {
+    return this.parser?.sparseBytesLoaded ?? 0
+  }
+
   /**
    * Load VobSub from SUB file only.
    */
@@ -1019,7 +1074,10 @@ export class VobSubParserLowLevel {
       const issue = this.readWasmLastRenderIssue()
       const warning = warningFromRenderIssue(issue, { format: 'vobsub', cueIndex: index })
       if (warning) this.emitWarning(warning)
-      this.frameCache.set(index, undefined, issue)
+      // Do not poison the frame cache with transient sparse-range misses.
+      if (issue !== 'RANGE_MISSING' && issue !== 'RANGE_TRUNCATED') {
+        this.frameCache.set(index, undefined, issue)
+      }
       return undefined
     }
 
