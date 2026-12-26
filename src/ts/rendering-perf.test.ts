@@ -397,6 +397,63 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
     }
     renderer.destroy()
   })
+
+  test('handles 1x1 and exact-fit (capW === width) UV bounds, MAX_TEXTURE_SIZE cap, and context lost/restored', async () => {
+    installImageData()
+    const { gl, stats, uniforms } = makeMockGl(true)
+    let lost = false
+    gl.MAX_TEXTURE_SIZE = 0x0d33
+    gl.getParameter = (p: number) => (p === 0x0d33 ? 2048 : 0)
+    gl.isContextLost = () => lost
+
+    const listeners = new Map<string, (e?: any) => void>()
+    const canvas = {
+      width: 64,
+      height: 64,
+      getContext: () => gl,
+      addEventListener(type: string, fn: (e?: any) => void) {
+        listeners.set(type, fn)
+      },
+      removeEventListener(type: string, fn: (e?: any) => void) {
+        if (listeners.get(type) === fn) listeners.delete(type)
+      }
+    } as unknown as HTMLCanvasElement
+
+    const renderer = new WebGL2Renderer()
+    await renderer.setCanvas(canvas, 64, 64)
+
+    // 1x1 single-pixel composition: minU === maxU === 0.5/64 (no NaN, no inversion)
+    renderer.render([comp(1, 1)], 64, 64, 1, 1, 0, 0, 1)
+    expect(uniforms.u_uvScale).toEqual([1 / 64, 1 / 64])
+    expect(uniforms.u_uvBounds).toEqual([0.5 / 64, 0.5 / 64, 0.5 / 64, 0.5 / 64])
+
+    // Exact-fit 64x64 (capW === width, capH === height)
+    renderer.render([comp(64, 64)], 64, 64, 1, 1, 0, 0, 1)
+    expect(uniforms.u_uvScale).toEqual([1, 1])
+    expect(uniforms.u_uvBounds).toEqual([0.5 / 64, 0.5 / 64, 63.5 / 64, 63.5 / 64])
+
+    // Context lost: prevents default, discards pooled handles, renders/clears become safe no-ops
+    let prevented = false
+    lost = true
+    listeners.get('webglcontextlost')?.({ preventDefault: () => (prevented = true) })
+    expect(prevented).toBe(true)
+    const uploadsBeforeLost = stats.texSubImage2DCalls.length
+    renderer.render([comp(16, 16)], 64, 64, 1, 1, 0, 0, 1)
+    renderer.clear()
+    renderer.updateSize(128, 128)
+    expect(stats.texSubImage2DCalls.length).toBe(uploadsBeforeLost)
+
+    // Context restored: re-initializes GL state and re-uploads textures cleanly
+    lost = false
+    const createsBeforeRestore = stats.createTexture
+    listeners.get('webglcontextrestored')?.()
+    renderer.render([comp(16, 16)], 64, 64, 1, 1, 0, 0, 1)
+    expect(stats.createTexture).toBe(createsBeforeRestore + 1)
+    expect(stats.texSubImage2DCalls.length).toBe(uploadsBeforeLost + 1)
+
+    renderer.destroy()
+    expect(listeners.size).toBe(0)
+  })
 })
 
 describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', () => {
@@ -543,6 +600,111 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
       1
     )
     expect(createdTextures[1].usage).toBe(0x04 | 0x02) // TEXTURE_BINDING | COPY_DST, no RENDER_ATTACHMENT
+
+    renderer.destroy()
+  })
+
+  test('handles 1x1 & exact-fit UV bounds, non-sRGB ImageData fallback, and device.lost cleanup', async () => {
+    installImageData()
+    ;(globalThis as any).GPUBufferUsage = { UNIFORM: 0x40, COPY_DST: 0x08, STORAGE: 0x80, MAP_READ: 0x01 }
+    ;(globalThis as any).GPUTextureUsage = { TEXTURE_BINDING: 0x04, COPY_DST: 0x02, RENDER_ATTACHMENT: 0x10 }
+    ;(globalThis as any).GPUShaderStage = { VERTEX: 0x01, FRAGMENT: 0x02 }
+
+    let resolveLost!: (info: any) => void
+    const lostPromise = new Promise((r) => {
+      resolveLost = r
+    })
+    const writtenQuads: Float32Array[] = []
+    let copyExternalCalls = 0
+    let writeTextureCalls = 0
+    const createdTexSizes: number[][] = []
+
+    const mockDevice: any = {
+      limits: { maxTextureDimension2D: 2048 },
+      lost: lostPromise,
+      createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+      createSampler: () => ({}),
+      createBuffer: () => ({ destroy() {} }),
+      createBindGroupLayout: () => ({}),
+      createPipelineLayout: () => ({}),
+      createRenderPipelineAsync: async () => ({}),
+      createTexture: (desc: any) => {
+        createdTexSizes.push(desc.size)
+        return { createView: () => ({}), destroy() {} }
+      },
+      createBindGroup: () => ({}),
+      createCommandEncoder: () => ({
+        beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }),
+        finish: () => ({})
+      }),
+      queue: {
+        writeBuffer(_b: any, _o: number, data: Float32Array) {
+          if (data.length === 12) writtenQuads.push(new Float32Array(data))
+        },
+        copyExternalImageToTexture() {
+          copyExternalCalls++
+        },
+        writeTexture() {
+          writeTextureCalls++
+        },
+        submit() {}
+      },
+      destroy() {}
+    }
+
+    ;(globalThis as any).navigator = {
+      gpu: {
+        requestAdapter: async () => ({ requestDevice: async () => mockDevice }),
+        getPreferredCanvasFormat: () => 'bgra8unorm'
+      }
+    }
+
+    const canvas = {
+      width: 64,
+      height: 64,
+      getContext: () => ({
+        configure() {},
+        getCurrentTexture: () => ({ width: 64, height: 64, createView: () => ({}) })
+      })
+    } as unknown as HTMLCanvasElement
+
+    const renderer = new WebGPURenderer()
+    await renderer.setCanvas(canvas, 64, 64)
+
+    // 1x1 composition: minU === maxU === 0.5/64
+    const img1x1 = new TestImageData(new Uint8ClampedArray([255, 0, 0, 255]), 1, 1) as unknown as ImageData
+    renderer.render([{ pixelData: img1x1, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
+    expect(writtenQuads[0][4]).toBeCloseTo(1 / 64, 6)
+    expect(writtenQuads[0][8]).toBeCloseTo(0.5 / 64, 6)
+    expect(writtenQuads[0][10]).toBeCloseTo(0.5 / 64, 6)
+    expect(copyExternalCalls).toBe(1)
+
+    // Exact-fit 64x64 composition
+    const img64 = new TestImageData(new Uint8ClampedArray(64 * 64 * 4), 64, 64) as unknown as ImageData
+    renderer.render([{ pixelData: img64, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
+    expect(writtenQuads[1][4]).toBeCloseTo(1, 6)
+    expect(writtenQuads[1][8]).toBeCloseTo(0.5 / 64, 6)
+    expect(writtenQuads[1][10]).toBeCloseTo(63.5 / 64, 6)
+
+    // Non-sRGB ImageData bypasses copyExternalImageToTexture and uses writeTexture cleanly
+    const p3Img = Object.assign(new TestImageData(new Uint8ClampedArray(16 * 8 * 4), 16, 8), {
+      colorSpace: 'display-p3'
+    }) as unknown as ImageData
+    renderer.render([{ pixelData: p3Img, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
+    expect(copyExternalCalls).toBe(2)
+    expect(writeTextureCalls).toBe(1)
+
+    // Device lost resets all pooled resources and makes subsequent render() safe no-op
+    resolveLost({ reason: 'destroyed', message: 'lost' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(renderer.initialized).toBe(false)
+    expect(renderer.textures.length).toBe(0)
+    expect(renderer.quadDataBuffers.length).toBe(0)
+    expect(renderer.device).toBeNull()
+    const writesAfterLoss = writeTextureCalls
+    renderer.render([{ pixelData: img1x1, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
+    expect(writeTextureCalls).toBe(writesAfterLoss)
 
     renderer.destroy()
   })
@@ -745,10 +907,10 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
     ;(renderer as any).renderFrameCanvas2D(fillFrame(10, 10, 40, 20, [0, 255, 0, 255]), 0)
     expect(clearCalls).toEqual([{ x: 0, y: 0, w: canvasW, h: canvasH }])
 
-    // Second cue moves to (120, 60) size 30x15 (red) -> should clear ONLY dirty rect around (10,10,40,20)
+    // Second cue moves to (120, 60) size 30x15 (red) -> should clear ONLY dirty rect around (10,10,40,20) (+4px pad)
     clearCalls.length = 0
     ;(renderer as any).renderFrameCanvas2D(fillFrame(120, 60, 30, 15, [255, 0, 0, 255]), 1)
-    expect(clearCalls).toEqual([{ x: 8, y: 8, w: 44, h: 24 }])
+    expect(clearCalls).toEqual([{ x: 6, y: 6, w: 48, h: 28 }])
 
     // Verify ZERO ghost green pixels anywhere on the canvas and red cue is intact
     let nonZeroOutsideRed = 0
@@ -781,6 +943,46 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
     expect(layoutReads).toBe(2)
     expect(mainCanvasResets).toBe(0)
 
+    // Multi-composition cue -> single-composition cue (top comp disappears) + negative offset + displaySettings changes leave zero ghosts
+    const multiFrame: SubtitleData = {
+      width: canvasW,
+      height: canvasH,
+      compositionData: [
+        fillFrame(0, 2, 30, 12, [0, 255, 0, 255]).compositionData[0],
+        fillFrame(150, 80, 40, 16, [0, 0, 255, 255]).compositionData[0]
+      ]
+    }
+    ;(renderer as any).renderFrameCanvas2D(multiFrame, 2)
+    // Next cue drops comp 0 and keeps only comp 1 shifted with fractional scale/offset
+    renderer.setDisplaySettings({ scale: 1.25, verticalOffset: -5, opacity: 0.75 })
+    ;(renderer as any).renderFrameCanvas2D(fillFrame(100, 50, 20, 10, [255, 0, 0, 255]), 3)
+    // Verify old top-left green comp region (0..35, 0..18) has ZERO ghost pixels
+    for (let y = 0; y < 18; y++) {
+      for (let x = 0; x < 35; x++) {
+        const idx = (y * canvasW + x) * 4
+        expect(framebuffer[idx + 3]).toBe(0)
+      }
+    }
+
+    // Verify exact-fit tempCanvas (cw === tempW, ch === tempH) performs ZERO out-of-bounds clearRects
+    tempClears.length = 0
+    ;(renderer as any).renderFrameCanvas2D(fillFrame(0, 0, tempW, tempH, [255, 255, 255, 255]), 4)
+    expect(tempClears.length).toBe(0)
+
+    // Verify border clear rects never exceed [0..tempW] x [0..tempH]
+    tempClears.length = 0
+    ;(renderer as any).renderFrameCanvas2D(fillFrame(0, 0, tempW - 1, tempH - 1, [255, 255, 255, 255]), 5)
+    for (const c of tempClears) {
+      expect(c.x).toBeGreaterThanOrEqual(0)
+      expect(c.y).toBeGreaterThanOrEqual(0)
+      expect(c.x + c.w).toBeLessThanOrEqual(tempW)
+      expect(c.y + c.h).toBeLessThanOrEqual(tempH)
+    }
+
+    // clearStreamPresentation leaves empty framebuffer
+    ;(renderer as any).clearStreamPresentation()
+    expect(framebuffer.every((b) => b === 0)).toBe(true)
+
     renderer.dispose()
   })
 })
@@ -790,8 +992,12 @@ describe('React useBitSub in-place updates and subContent identity', () => {
     const internals = (React as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
     const states: any[] = []
     const refs: { current: any }[] = []
-    const effects: Array<{ deps?: any[]; cleanup?: (() => void) | void; pending: (() => (() => void) | void) | null }> =
-      []
+    const effects: Array<{
+      deps?: any[]
+      create: () => (() => void) | void
+      cleanup?: (() => void) | void
+      pending: (() => (() => void) | void) | null
+    }> = []
     let sIdx = 0
     let rIdx = 0
     let eIdx = 0
@@ -824,7 +1030,7 @@ describe('React useBitSub in-place updates and subContent identity', () => {
           }
         }
         if (changed) {
-          effects[i] = { deps: deps ? [...deps] : undefined, cleanup: prev?.cleanup, pending: create }
+          effects[i] = { deps: deps ? [...deps] : undefined, create, cleanup: prev?.cleanup, pending: create }
         }
       }
     }
@@ -850,11 +1056,22 @@ describe('React useBitSub in-place updates and subContent identity', () => {
         }
         return res
       },
+      /** Simulate React 18/19 StrictMode dev double-invocation: run all cleanups, then re-run all setups keeping state/refs. */
+      strictCycle() {
+        for (const eff of effects) {
+          if (typeof eff.cleanup === 'function') eff.cleanup()
+          eff.cleanup = undefined
+        }
+        for (const eff of effects) {
+          eff.cleanup = eff.create()
+        }
+      },
       unmount() {
         for (const eff of effects) {
           if (typeof eff.cleanup === 'function') eff.cleanup()
           eff.cleanup = undefined
         }
+        effects.length = 0
       }
     }
   }
@@ -963,7 +1180,71 @@ describe('React useBitSub in-place updates and subContent identity', () => {
     const rendererB = harness.render(optsB).controller!.renderer!
     expect(rendererB).not.toBe(rendererA)
 
+    // Toggle back to subUrl -> reloads cleanly
+    const backToUrl: UseBitSubOptions = {
+      subUrl: 'https://example.com/test.sup',
+      backend: 'canvas2d',
+      offscreenRender: false,
+      streamingLoad: false,
+      rangeRequests: false,
+      displaySettings: { opacity: 0.6, scale: 1.5 }
+    }
+    harness.render(backToUrl)
+    const rendererUrl2 = harness.render(backToUrl).controller!.renderer!
+    expect(rendererUrl2).not.toBe(rendererB)
+
+    // Updating displaySettings/timeOffset/cacheLimit BEFORE async init finishes must stick after init resolves
+    const whileLoading: UseBitSubOptions = {
+      ...backToUrl,
+      displaySettings: { opacity: 0.4 }, // also removes controlled `scale: 1.5` -> should reset scale to 1.0!
+      timeOffset: 1.75,
+      cacheLimit: 42
+    }
+    harness.render(whileLoading)
+    await (rendererUrl2 as any).initPromise
+    expect(rendererUrl2.getDisplaySettings().opacity).toBeCloseTo(0.4, 5)
+    expect(rendererUrl2.getDisplaySettings().scale).toBeCloseTo(1.0, 5)
+    expect(rendererUrl2.timeOffset).toBe(1.75)
+    expect(rendererUrl2.getCacheLimit()).toBe(42)
+
+    // Removing displaySettings prop completely resets display settings to defaults
+    const removedDs: UseBitSubOptions = {
+      ...backToUrl,
+      displaySettings: undefined,
+      timeOffset: undefined,
+      cacheLimit: undefined
+    }
+    harness.render(removedDs)
+    expect(rendererUrl2.getDisplaySettings().opacity).toBeCloseTo(1.0, 5)
+    expect(rendererUrl2.timeOffset).toBe(0)
+    expect(rendererUrl2.getCacheLimit()).toBe(24)
+
+    // StrictMode double-mount/unmount simulation: unmount disposes cleanly and fresh mount works with latest options
     harness.unmount()
+    expect((rendererUrl2 as any).disposed).toBe(true)
+
+    const strictHarness = createHookHarness((opts: UseBitSubOptions) => useBitSub(videoRef, opts))
+    const strictOpts: UseBitSubOptions = {
+      subContent: bufA,
+      backend: 'canvas2d',
+      offscreenRender: false,
+      displaySettings: { opacity: 0.7 },
+      timeOffset: 0.5,
+      cacheLimit: 12
+    }
+    // StrictMode double-mount/unmount simulation (React 18/19): cleanup + immediate setup preserving refs/state
+    strictHarness.render(strictOpts)
+    const firstCtrl = strictHarness.render(strictOpts).controller!
+    strictHarness.strictCycle()
+    expect(firstCtrl.disposed).toBe(true)
+    const secondCtrl = strictHarness.render(strictOpts).controller!
+    expect(secondCtrl).not.toBe(firstCtrl)
+    expect(secondCtrl.disposed).toBe(false)
+    expect(secondCtrl.renderer!.getDisplaySettings().opacity).toBeCloseTo(0.7, 5)
+    expect(secondCtrl.renderer!.timeOffset).toBe(0.5)
+    expect(secondCtrl.renderer!.getCacheLimit()).toBe(12)
+    strictHarness.unmount()
+    expect(secondCtrl.disposed).toBe(true)
   })
 })
 

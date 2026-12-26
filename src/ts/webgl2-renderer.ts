@@ -54,14 +54,17 @@ const MAX_POOLED_SLOTS = 8
 const SHRINK_MIN_PIXELS = 1024 * 1024 // 4 MiB RGBA threshold before reclaiming oversized pooled textures
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
 
-function nextPooledDim(needed: number): number {
-  if (needed <= 64) return 64
-  if (needed <= 2048) {
+function nextPooledDim(needed: number, maxDim = Number.POSITIVE_INFINITY): number {
+  let target: number
+  if (needed <= 64) target = 64
+  else if (needed <= 2048) {
     let dim = 64
     while (dim < needed) dim <<= 1
-    return dim
+    target = dim
+  } else {
+    target = (needed + 63) & ~63
   }
-  return (needed + 63) & ~63
+  return maxDim > 0 && Number.isFinite(maxDim) ? Math.max(needed, Math.min(maxDim, target)) : target
 }
 
 function premultiplyRgbaInto(src: Uint8ClampedArray, dst: Uint8Array): void {
@@ -166,6 +169,10 @@ export class WebGL2Renderer {
   private textures: (TextureInfo | undefined)[] = []
   private premulScratch: Uint8Array | null = null
   private _useUnpackPremultiply = false
+  private _maxTextureSize = Number.POSITIVE_INFINITY
+  private _contextLost = false
+  private _onContextLost: ((event: Event) => void) | null = null
+  private _onContextRestored: (() => void) | null = null
 
   private _canvas: HTMLCanvasElement | null = null
   private _initialized = false
@@ -180,30 +187,19 @@ export class WebGL2Renderer {
     // No-op – actual init happens in setCanvas once we have a canvas element.
   }
 
-  /**
-   * Configure the canvas for WebGL2 rendering.
-   */
-  async setCanvas(canvas: HTMLCanvasElement, width: number, height: number): Promise<void> {
-    this._canvas = canvas
-    canvas.width = width
-    canvas.height = height
-    this._width = width
-    this._height = height
-
-    const gl = canvas.getContext('webgl2', {
-      alpha: true,
-      premultipliedAlpha: true,
-      antialias: false,
-      depth: false,
-      stencil: false
-    })
-
-    if (!gl) {
-      throw new Error('Could not get WebGL2 context')
+  private _detachContextListeners(): void {
+    if (!this._canvas || typeof this._canvas.removeEventListener !== 'function') return
+    if (this._onContextLost) {
+      this._canvas.removeEventListener('webglcontextlost', this._onContextLost)
+      this._onContextLost = null
     }
+    if (this._onContextRestored) {
+      this._canvas.removeEventListener('webglcontextrestored', this._onContextRestored)
+      this._onContextRestored = null
+    }
+  }
 
-    this.gl = gl
-
+  private _initGLState(gl: WebGL2RenderingContext, width: number, height: number): void {
     // Compile and link shader program
     const vertShader = this._compileShader(gl.VERTEX_SHADER, VERTEX_SHADER_SRC)
     const fragShader = this._compileShader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)
@@ -239,6 +235,14 @@ export class WebGL2Renderer {
     this.vao = gl.createVertexArray()
     gl.bindVertexArray(this.vao)
 
+    // Query max texture size if supported so pooled rounding never exceeds hardware limits.
+    if (typeof gl.getParameter === 'function' && typeof gl.MAX_TEXTURE_SIZE === 'number') {
+      const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE)
+      if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) {
+        this._maxTextureSize = limit
+      }
+    }
+
     // Set initial state
     gl.uniform2f(this.uResolution, width, height)
     gl.uniform1i(this.uTexture, 0)
@@ -259,6 +263,71 @@ export class WebGL2Renderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 
     gl.viewport(0, 0, width, height)
+  }
+
+  private _isContextLost(): boolean {
+    if (this._contextLost) return true
+    if (this.gl && typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()) {
+      return true
+    }
+    return false
+  }
+
+  /**
+   * Configure the canvas for WebGL2 rendering.
+   */
+  async setCanvas(canvas: HTMLCanvasElement, width: number, height: number): Promise<void> {
+    this._detachContextListeners()
+    this._canvas = canvas
+    canvas.width = width
+    canvas.height = height
+    this._width = width
+    this._height = height
+    this._contextLost = false
+
+    const gl = canvas.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false
+    })
+
+    if (!gl) {
+      throw new Error('Could not get WebGL2 context')
+    }
+
+    this.gl = gl
+    this._initGLState(gl, width, height)
+
+    if (typeof canvas.addEventListener === 'function') {
+      this._onContextLost = (event: Event) => {
+        if (typeof event?.preventDefault === 'function') event.preventDefault()
+        this._contextLost = true
+        // Discard stale GPU handles immediately; WebGL context loss invalidates all objects.
+        this.textures = []
+        this.premulScratch = null
+        this.program = null
+        this.vao = null
+        this.uResolution = null
+        this.uDestRect = null
+        this.uUvScale = null
+        this.uUvBounds = null
+        this.uTexture = null
+        this.uOpacity = null
+      }
+      this._onContextRestored = () => {
+        if (!this.gl || !this._canvas) return
+        try {
+          this._contextLost = false
+          this._initGLState(this.gl, this._canvas.width || this._width, this._canvas.height || this._height)
+        } catch {
+          this._contextLost = true
+        }
+      }
+      canvas.addEventListener('webglcontextlost', this._onContextLost)
+      canvas.addEventListener('webglcontextrestored', this._onContextRestored)
+    }
 
     this._initialized = true
     console.log('[libbitsub] WebGL2 renderer initialized')
@@ -282,7 +351,7 @@ export class WebGL2Renderer {
    * Update canvas dimensions.
    */
   updateSize(width: number, height: number): void {
-    if (!this.gl || !this._canvas || width <= 0 || height <= 0) return
+    if (!this.gl || !this._canvas || width <= 0 || height <= 0 || this._isContextLost()) return
     if (
       width === this._width &&
       height === this._height &&
@@ -298,8 +367,10 @@ export class WebGL2Renderer {
     this._height = height
 
     this.gl.viewport(0, 0, width, height)
-    this.gl.useProgram(this.program)
-    this.gl.uniform2f(this.uResolution, width, height)
+    if (this.program) {
+      this.gl.useProgram(this.program)
+      this.gl.uniform2f(this.uResolution, width, height)
+    }
   }
 
   private _ensureTexture(index: number, width: number, height: number): TextureInfo {
@@ -320,10 +391,10 @@ export class WebGL2Renderer {
     }
 
     // Grow monotonically on both axes so width/height fluctuations don't thrash reallocation.
-    const capacityWidth =
-      existing && !shrink ? Math.max(existing.capacityWidth, nextPooledDim(width)) : nextPooledDim(width)
-    const capacityHeight =
-      existing && !shrink ? Math.max(existing.capacityHeight, nextPooledDim(height)) : nextPooledDim(height)
+    const targetW = nextPooledDim(width, this._maxTextureSize)
+    const targetH = nextPooledDim(height, this._maxTextureSize)
+    const capacityWidth = existing && !shrink ? Math.max(existing.capacityWidth, targetW) : targetW
+    const capacityHeight = existing && !shrink ? Math.max(existing.capacityHeight, targetH) : targetH
     const texture = gl.createTexture()
     if (!texture) throw new Error('Failed to create WebGL2 texture')
 
@@ -369,7 +440,7 @@ export class WebGL2Renderer {
     shiftY: number,
     opacity: number
   ): void {
-    if (!this.gl || !this.program || !this._canvas) return
+    if (!this.gl || !this.program || !this._canvas || this._isContextLost()) return
 
     const gl = this.gl
     gl.useProgram(this.program)
@@ -412,8 +483,12 @@ export class WebGL2Renderer {
 
       const invCapW = 1 / info.capacityWidth
       const invCapH = 1 / info.capacityHeight
+      const minU = 0.5 * invCapW
+      const minV = 0.5 * invCapH
+      const maxU = Math.max(minU, (width - 0.5) * invCapW)
+      const maxV = Math.max(minV, (height - 0.5) * invCapH)
       gl.uniform2f(this.uUvScale, width * invCapW, height * invCapH)
-      gl.uniform4f(this.uUvBounds, 0.5 * invCapW, 0.5 * invCapH, (width - 0.5) * invCapW, (height - 0.5) * invCapH)
+      gl.uniform4f(this.uUvBounds, minU, minV, maxU, maxV)
 
       // Calculate scaled position and size (mirrors WebGPU renderer maths)
       const scaledWidth = width * scaleX
@@ -442,7 +517,7 @@ export class WebGL2Renderer {
    * Clear the canvas.
    */
   clear(): void {
-    if (!this.gl) return
+    if (!this.gl || this._isContextLost()) return
     this.gl.clearColor(0, 0, 0, 0)
     this.gl.clear(this.gl.COLOR_BUFFER_BIT)
   }
@@ -497,8 +572,9 @@ export class WebGL2Renderer {
    * Destroy all GPU resources.
    */
   destroy(): void {
+    this._detachContextListeners()
     const gl = this.gl
-    if (gl) {
+    if (gl && !this._isContextLost()) {
       for (const info of this.textures) {
         if (info) gl.deleteTexture(info.texture)
       }
@@ -510,9 +586,16 @@ export class WebGL2Renderer {
     this.premulScratch = null
     this.program = null
     this.vao = null
+    this.uResolution = null
+    this.uDestRect = null
+    this.uUvScale = null
+    this.uUvBounds = null
+    this.uTexture = null
+    this.uOpacity = null
     this.gl = null
     this._canvas = null
     this._initialized = false
+    this._contextLost = false
     this._width = 0
     this._height = 0
   }

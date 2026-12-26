@@ -1628,13 +1628,15 @@ abstract class BaseVideoSubtitleRenderer {
 
       this.tempCtx.putImageData(comp.pixelData, 0, 0)
 
-      // Clear a 1px transparent guard border when drawing a sub-rect of a larger scratch canvas
-      // so scaled drawImage linear filtering never bleeds stale pixels from a previous larger cue.
+      // Clear up to a 2px transparent guard border when drawing a sub-rect of a larger scratch canvas
+      // so scaled drawImage filtering (bilinear or bicubic) never bleeds stale pixels from prior cues.
       if (cw < this.tempCanvas.width && typeof this.tempCtx.clearRect === 'function') {
-        this.tempCtx.clearRect(cw, 0, 1, Math.min(ch + 1, this.tempCanvas.height))
+        const rightPad = Math.min(2, this.tempCanvas.width - cw)
+        this.tempCtx.clearRect(cw, 0, rightPad, Math.min(ch + 2, this.tempCanvas.height))
       }
       if (ch < this.tempCanvas.height && typeof this.tempCtx.clearRect === 'function') {
-        this.tempCtx.clearRect(0, ch, Math.min(cw + 1, this.tempCanvas.width), 1)
+        const bottomPad = Math.min(2, this.tempCanvas.height - ch)
+        this.tempCtx.clearRect(0, ch, Math.min(cw + 2, this.tempCanvas.width), bottomPad)
       }
 
       // Calculate position with scale and offset applied
@@ -1658,11 +1660,12 @@ abstract class BaseVideoSubtitleRenderer {
     this.ctx.restore()
 
     if (dirtyMaxX > dirtyMinX && dirtyMaxY > dirtyMinY) {
-      // Inflate by 2px on each edge for subpixel/filtering safety and clamp to canvas bounds.
-      const cx = Math.max(0, Math.floor(dirtyMinX) - 2)
-      const cy = Math.max(0, Math.floor(dirtyMinY) - 2)
-      const cx2 = Math.min(this.canvas.width, Math.ceil(dirtyMaxX) + 2)
-      const cy2 = Math.min(this.canvas.height, Math.ceil(dirtyMaxY) + 2)
+      // Inflate by 4px on each edge to cover fractional DPR coordinates and multi-tap
+      // resampling filter support, clamped strictly to canvas bounds.
+      const cx = Math.max(0, Math.floor(dirtyMinX) - 4)
+      const cy = Math.max(0, Math.floor(dirtyMinY) - 4)
+      const cx2 = Math.min(this.canvas.width, Math.ceil(dirtyMaxX) + 4)
+      const cy2 = Math.min(this.canvas.height, Math.ceil(dirtyMaxY) + 4)
       if (cx2 > cx && cy2 > cy) {
         this.lastDirtyRect = { x: cx, y: cy, width: cx2 - cx, height: cy2 - cy }
       }

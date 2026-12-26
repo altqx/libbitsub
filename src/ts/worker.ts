@@ -236,10 +236,12 @@ function presentFrameToOffscreen(surface, frame, canvasWidth, canvasHeight, sett
             : new Uint8ClampedArray(comp.rgba.buffer, comp.rgba.byteOffset, comp.rgba.byteLength);
         surface.bufferCtx.putImageData(new ImageData(pixels, comp.width, comp.height), 0, 0);
         if (comp.width < surface.buffer.width) {
-            surface.bufferCtx.clearRect(comp.width, 0, 1, Math.min(comp.height + 1, surface.buffer.height));
+            const rightPad = Math.min(2, surface.buffer.width - comp.width);
+            surface.bufferCtx.clearRect(comp.width, 0, rightPad, Math.min(comp.height + 2, surface.buffer.height));
         }
         if (comp.height < surface.buffer.height) {
-            surface.bufferCtx.clearRect(0, comp.height, Math.min(comp.width + 1, surface.buffer.width), 1);
+            const bottomPad = Math.min(2, surface.buffer.height - comp.height);
+            surface.bufferCtx.clearRect(0, comp.height, Math.min(comp.width + 2, surface.buffer.width), bottomPad);
         }
         const scaledWidth = comp.width * layout.scaleX;
         const scaledHeight = comp.height * layout.scaleY;
@@ -259,10 +261,10 @@ function presentFrameToOffscreen(surface, frame, canvasWidth, canvasHeight, sett
 
     ctx.restore();
     if (dirtyMaxX > dirtyMinX && dirtyMaxY > dirtyMinY) {
-        const cx = Math.max(0, Math.floor(dirtyMinX) - 2);
-        const cy = Math.max(0, Math.floor(dirtyMinY) - 2);
-        const cx2 = Math.min(canvas.width, Math.ceil(dirtyMaxX) + 2);
-        const cy2 = Math.min(canvas.height, Math.ceil(dirtyMaxY) + 2);
+        const cx = Math.max(0, Math.floor(dirtyMinX) - 4);
+        const cy = Math.max(0, Math.floor(dirtyMinY) - 4);
+        const cx2 = Math.min(canvas.width, Math.ceil(dirtyMaxX) + 4);
+        const cy2 = Math.min(canvas.height, Math.ceil(dirtyMaxY) + 4);
         if (cx2 > cx && cy2 > cy) {
             surface.lastDirtyRect = { x: cx, y: cy, width: cx2 - cx, height: cy2 - cy };
         }

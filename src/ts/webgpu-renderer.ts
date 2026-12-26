@@ -89,14 +89,17 @@ const SHRINK_MIN_PIXELS = 1024 * 1024 // 4 MiB RGBA threshold before reclaiming 
 const SUBTITLE_TEXTURE_FORMAT: GPUTextureFormat = 'rgba8unorm'
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
 
-function nextPooledDim(needed: number): number {
-  if (needed <= 64) return 64
-  if (needed <= 2048) {
+function nextPooledDim(needed: number, maxDim = Number.POSITIVE_INFINITY): number {
+  let target: number
+  if (needed <= 64) target = 64
+  else if (needed <= 2048) {
     let dim = 64
     while (dim < needed) dim <<= 1
-    return dim
+    target = dim
+  } else {
+    target = (needed + 63) & ~63
   }
-  return (needed + 63) & ~63
+  return maxDim > 0 && Number.isFinite(maxDim) ? Math.max(needed, Math.min(maxDim, target)) : target
 }
 
 function premultiplyRgbaInto(src: Uint8ClampedArray, dst: Uint8Array): void {
@@ -198,6 +201,7 @@ export class WebGPURenderer {
   private readonly quadDataScratch = new Float32Array(12)
   private premulScratch: Uint8Array | null = null
   private _copyExternalImageSupported = false
+  private _maxTextureDimension2D = Number.POSITIVE_INFINITY
 
   private _canvas: HTMLCanvasElement | null = null
   private _initPromise: Promise<void> | null = null
@@ -244,9 +248,20 @@ export class WebGPURenderer {
       throw new Error('No WebGPU adapter found')
     }
 
-    this.device = await adapter.requestDevice()
+    const device = await adapter.requestDevice()
+    this.device = device
     this.format = navigator.gpu.getPreferredCanvasFormat()
-    this._copyExternalImageSupported = typeof this.device.queue?.copyExternalImageToTexture === 'function'
+    this._copyExternalImageSupported = typeof device.queue?.copyExternalImageToTexture === 'function'
+    const maxDim = device.limits?.maxTextureDimension2D
+    this._maxTextureDimension2D =
+      typeof maxDim === 'number' && Number.isFinite(maxDim) && maxDim > 0 ? maxDim : Number.POSITIVE_INFINITY
+
+    if (device.lost && typeof device.lost.then === 'function') {
+      void device.lost.then(() => {
+        if (this.device !== device) return
+        this._resetDeviceResources()
+      })
+    }
 
     // Create shader modules
     const vertexModule = this.device.createShaderModule({
@@ -448,10 +463,10 @@ export class WebGPURenderer {
     }
 
     // Grow monotonically on both axes so width/height fluctuations don't thrash reallocation.
-    const capacityWidth =
-      existing && !shrink ? Math.max(existing.capacityWidth, nextPooledDim(width)) : nextPooledDim(width)
-    const capacityHeight =
-      existing && !shrink ? Math.max(existing.capacityHeight, nextPooledDim(height)) : nextPooledDim(height)
+    const targetW = nextPooledDim(width, this._maxTextureDimension2D)
+    const targetH = nextPooledDim(height, this._maxTextureDimension2D)
+    const capacityWidth = existing && !shrink ? Math.max(existing.capacityWidth, targetW) : targetW
+    const capacityHeight = existing && !shrink ? Math.max(existing.capacityHeight, targetH) : targetH
 
     const next = this.createTextureInfo(capacityWidth, capacityHeight, wantCopyExternalImage)
     this.textures[index] = next
@@ -533,8 +548,13 @@ export class WebGPURenderer {
 
       if (width <= 0 || height <= 0) continue
 
+      const colorSpace = (pixelData as { colorSpace?: string }).colorSpace
+      const isSrgbImageData = !colorSpace || colorSpace === 'srgb'
       const canCopyExternal =
-        this._copyExternalImageSupported && typeof ImageData !== 'undefined' && pixelData instanceof ImageData
+        this._copyExternalImageSupported &&
+        isSrgbImageData &&
+        typeof ImageData !== 'undefined' &&
+        pixelData instanceof ImageData
 
       const texInfo = this.ensureTexture(i, width, height, canCopyExternal)
       const quadBuffer = this.ensureQuadBuffer(i)
@@ -580,6 +600,10 @@ export class WebGPURenderer {
 
       const invCapW = 1 / texInfo.capacityWidth
       const invCapH = 1 / texInfo.capacityHeight
+      const minU = 0.5 * invCapW
+      const minV = 0.5 * invCapH
+      const maxU = Math.max(minU, (width - 0.5) * invCapW)
+      const maxV = Math.max(minV, (height - 0.5) * invCapH)
 
       // Update quad data buffer using reusable scratch array
       const quadData = this.quadDataScratch
@@ -591,10 +615,10 @@ export class WebGPURenderer {
       quadData[5] = height * invCapH
       quadData[6] = 0
       quadData[7] = 0
-      quadData[8] = 0.5 * invCapW
-      quadData[9] = 0.5 * invCapH
-      quadData[10] = (width - 0.5) * invCapW
-      quadData[11] = (height - 0.5) * invCapH
+      quadData[8] = minU
+      quadData[9] = minV
+      quadData[10] = maxU
+      quadData[11] = maxV
 
       this.device.queue.writeBuffer(quadBuffer, 0, quadData)
 
@@ -749,6 +773,23 @@ export class WebGPURenderer {
     return this._initialized
   }
 
+  private _resetDeviceResources(): void {
+    this.textures = []
+    this.pendingDestroyTextures = []
+    this.quadDataBuffers = []
+    this.uniformBuffer = null
+    this.pipeline = null
+    this.sampler = null
+    this.bindGroupLayout = null
+    this.premulScratch = null
+    this.device = null
+    this.context = null
+    this._initialized = false
+    this._initPromise = null
+    this._copyExternalImageSupported = false
+    this._maxTextureDimension2D = Number.POSITIVE_INFINITY
+  }
+
   /**
    * Destroy all resources.
    */
@@ -756,28 +797,19 @@ export class WebGPURenderer {
     for (const tex of this.textures) {
       tex?.texture.destroy()
     }
-    this.textures = []
-
     for (const tex of this.pendingDestroyTextures) {
       tex.destroy()
     }
-    this.pendingDestroyTextures = []
-
     this.uniformBuffer?.destroy()
     for (const buf of this.quadDataBuffers) {
       buf?.destroy()
     }
-    this.quadDataBuffers = []
-    this.premulScratch = null
 
-    this.device?.destroy()
-    this.device = null
-    this.context = null
+    const device = this.device
+    this._resetDeviceResources()
     this._canvas = null
-    this._initialized = false
-    this._initPromise = null
     this._lastCanvasWidth = 0
     this._lastCanvasHeight = 0
-    this._copyExternalImageSupported = false
+    device?.destroy()
   }
 }
