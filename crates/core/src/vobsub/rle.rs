@@ -4,6 +4,33 @@
 
 use super::{MAX_VOBSUB_IMAGE_PIXELS, SubtitlePacket, VobSubPalette};
 
+/// Fill a horizontal RGBA span `[x_start..x_end]` inside a pre-zeroed scanline.
+///
+/// Skips `[0, 0, 0, 0]` spans (already zero-initialized), uses `slice::fill` for
+/// monochrome RGBA bytes (e.g. opaque white), and fills 16-byte chunks otherwise.
+#[inline]
+pub(crate) fn fill_rgba_span(row: &mut [u8], x_start: usize, x_end: usize, color: [u8; 4]) {
+    if color == [0, 0, 0, 0] || x_start >= x_end {
+        return;
+    }
+    let Some(span) = row.get_mut(x_start * 4..x_end * 4) else {
+        return;
+    };
+    if color[0] == color[1] && color[1] == color[2] && color[2] == color[3] {
+        span.fill(color[0]);
+        return;
+    }
+    let [r, g, b, a] = color;
+    let quad = [r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a];
+    let mut chunks16 = span.chunks_exact_mut(16);
+    for chunk in &mut chunks16 {
+        chunk.copy_from_slice(&quad);
+    }
+    for px in chunks16.into_remainder().chunks_exact_mut(4) {
+        px.copy_from_slice(&color);
+    }
+}
+
 /// Decode VobSub RLE-encoded bitmap and render to RGBA.
 pub fn decode_vobsub_rle(
     packet: &SubtitlePacket,
@@ -28,13 +55,13 @@ pub fn decode_vobsub_rle(
         return Vec::new();
     };
 
-    // Allocate RGBA buffer
+    // Allocate zero-initialized RGBA buffer
     let mut rgba = vec![0u8; rgba_len];
 
     // Build 4-color lookup table with alpha
     let mut colors = [[0u8; 4]; 4];
     for (i, color) in colors.iter_mut().enumerate() {
-        let palette_color = palette.rgba[packet.color_indices[i] as usize];
+        let palette_color = palette.rgba[(packet.color_indices[i] & 0x0F) as usize];
         let alpha = ((packet.alpha_values[i] as u32 * 255) / 15) as u8;
 
         // Extract RGBA from packed u32 (little-endian: R, G, B, A)
@@ -76,6 +103,7 @@ fn decode_field(
 ) {
     let mut byte_pos = 0;
     let mut nibble_pos = 0; // 0 = high nibble, 1 = low nibble
+    let row_bytes_len = width * 4;
 
     let mut y = start_line;
     while y < height {
@@ -87,16 +115,14 @@ fn decode_field(
             nibble_pos = 0;
         }
 
+        let row_start = y * row_bytes_len;
+        let Some(row) = rgba.get_mut(row_start..row_start + row_bytes_len) else {
+            break;
+        };
+
         // Safety check
         if byte_pos >= field_data.len() {
-            // Fill remaining lines with transparent
-            while x < width {
-                let pixel_offset = (y * width + x) * 4;
-                if pixel_offset + 4 <= rgba.len() {
-                    rgba[pixel_offset..pixel_offset + 4].copy_from_slice(&colors[0]);
-                }
-                x += 1;
-            }
+            fill_rgba_span(row, 0, width, colors[0]);
             y += 2;
             continue;
         }
@@ -115,48 +141,27 @@ fn decode_field(
             if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
                 byte_pos += 1;
                 nibble_pos = 0;
-                while x < width {
-                    let pixel_offset = (y * width + x) * 4;
-                    if pixel_offset + 4 <= rgba.len() {
-                        rgba[pixel_offset..pixel_offset + 4].copy_from_slice(&colors[0]);
-                    }
-                    x += 1;
-                }
+                fill_rgba_span(row, x, width, colors[0]);
+                x = width;
                 break;
             }
 
             // End of line (run_length == 0)
             if run_length == 0 {
-                let color = &colors[color_idx];
-                while x < width {
-                    let pixel_offset = (y * width + x) * 4;
-                    if pixel_offset + 4 <= rgba.len() {
-                        rgba[pixel_offset..pixel_offset + 4].copy_from_slice(color);
-                    }
-                    x += 1;
-                }
+                fill_rgba_span(row, x, width, colors[color_idx]);
+                x = width;
                 break;
             }
 
             // Fill pixels
             let end_x = (x + run_length).min(width);
-            let color = &colors[color_idx];
-            while x < end_x {
-                let pixel_offset = (y * width + x) * 4;
-                if pixel_offset + 4 <= rgba.len() {
-                    rgba[pixel_offset..pixel_offset + 4].copy_from_slice(color);
-                }
-                x += 1;
-            }
+            fill_rgba_span(row, x, end_x, colors[color_idx]);
+            x = end_x;
         }
 
         // Fill any remaining pixels
-        while x < width {
-            let pixel_offset = (y * width + x) * 4;
-            if pixel_offset + 4 <= rgba.len() {
-                rgba[pixel_offset..pixel_offset + 4].copy_from_slice(&colors[0]);
-            }
-            x += 1;
+        if x < width {
+            fill_rgba_span(row, x, width, colors[0]);
         }
 
         y += 2;
@@ -166,7 +171,8 @@ fn decode_field(
 /// Read a VobSub RLE code using nibble-based positioning.
 ///
 /// Returns (color_index, run_length, new_byte_pos, new_nibble_pos).
-fn read_rle_code(
+#[inline]
+pub(crate) fn read_rle_code(
     data: &[u8],
     mut byte_pos: usize,
     mut nibble_pos: usize,
@@ -297,6 +303,34 @@ mod tests {
 
         for pixel in rgba.chunks_exact(4) {
             assert_eq!(pixel, [0, 0, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn fill_rgba_span_handles_zero_monochrome_and_colored_runs_of_all_lengths() {
+        for color in [
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            [128, 128, 128, 128],
+            [12, 34, 56, 255],
+            [90, 80, 70, 0],
+        ] {
+            for len in 0..=21usize {
+                let mut row = vec![0u8; (len + 4) * 4];
+                fill_rgba_span(&mut row, 2, 2 + len, color);
+                for x in 0..(len + 4) {
+                    let expected = if (2..2 + len).contains(&x) {
+                        color
+                    } else {
+                        [0, 0, 0, 0]
+                    };
+                    assert_eq!(
+                        &row[x * 4..x * 4 + 4],
+                        &expected,
+                        "color={color:?} len={len} x={x}"
+                    );
+                }
+            }
         }
     }
 }

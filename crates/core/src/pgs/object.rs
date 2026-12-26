@@ -79,6 +79,124 @@ impl ObjectDefinitionSegment {
     }
 }
 
+/// Storage for an indexed ODS RLE payload.
+#[derive(Debug, Clone)]
+pub(crate) enum OdsData {
+    /// Byte range `[start..end)` inside `PgsParser::owned_buffer` (zero-copy).
+    Range(usize, usize),
+    /// Owned RLE bytes (used by incremental streaming `feed()`).
+    Owned(Vec<u8>),
+}
+
+impl OdsData {
+    #[inline]
+    pub fn as_slice<'a>(&'a self, backing: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Range(start, end) => backing.get(*start..*end).unwrap_or(&[]),
+            Self::Owned(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Range(start, end) => end.saturating_sub(*start),
+            Self::Owned(vec) => vec.len(),
+        }
+    }
+}
+
+/// Internal Object Definition Segment that avoids copying RLE payloads when
+/// backed by an owned PGS buffer.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedObjectSegment {
+    pub id: u16,
+    pub version: u8,
+    pub sequence_flag: u8,
+    pub data_length: u32,
+    pub width: u16,
+    pub height: u16,
+    pub data: OdsData,
+}
+
+impl IndexedObjectSegment {
+    /// Parse an ODS segment payload starting at `payload_start` within `buf`.
+    /// When `zero_copy` is true, stores a byte range into `buf` instead of copying.
+    #[inline]
+    pub fn parse_from_buffer(
+        buf: &[u8],
+        payload_start: usize,
+        length: usize,
+        zero_copy: bool,
+    ) -> Option<Self> {
+        let payload_end = payload_start.checked_add(length)?;
+        let payload = buf.get(payload_start..payload_end)?;
+        if length < 4 {
+            return None;
+        }
+
+        let id = u16::from_be_bytes([payload[0], payload[1]]);
+        let version = payload[2];
+        let sequence_flag = payload[3];
+        let is_first = (sequence_flag & 0x80) != 0;
+
+        let (data_length, width, height, data_offset) = if is_first {
+            if length < 11 {
+                return None;
+            }
+            let data_length =
+                ((payload[4] as u32) << 16) | ((payload[5] as u32) << 8) | (payload[6] as u32);
+            if data_length == 0 || (data_length as usize) > MAX_PGS_OBJECT_DATA_LEN {
+                return None;
+            }
+            let width = u16::from_be_bytes([payload[7], payload[8]]);
+            let height = u16::from_be_bytes([payload[9], payload[10]]);
+            (data_length, width, height, 11usize)
+        } else {
+            (0, 0, 0, 4usize)
+        };
+
+        let data = if zero_copy {
+            OdsData::Range(payload_start + data_offset, payload_end)
+        } else {
+            OdsData::Owned(payload[data_offset..].to_vec())
+        };
+
+        Some(Self {
+            id,
+            version,
+            sequence_flag,
+            data_length,
+            width,
+            height,
+            data,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn from_owned(seg: ObjectDefinitionSegment) -> Self {
+        Self {
+            id: seg.id,
+            version: seg.version,
+            sequence_flag: seg.sequence_flag,
+            data_length: seg.data_length,
+            width: seg.width,
+            height: seg.height,
+            data: OdsData::Owned(seg.data),
+        }
+    }
+
+    #[inline]
+    pub fn is_first_in_sequence(&self) -> bool {
+        (self.sequence_flag & 0x80) != 0
+    }
+
+    #[inline]
+    pub fn is_last_in_sequence(&self) -> bool {
+        (self.sequence_flag & 0x40) != 0
+    }
+}
+
 /// Assembled object from one or more ObjectDefinitionSegments.
 #[derive(Debug, Clone)]
 pub struct AssembledObject {
