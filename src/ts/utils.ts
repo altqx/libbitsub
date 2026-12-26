@@ -500,6 +500,14 @@ export class FrameCache extends Map<number, SubtitleData | null> {
     this.bytes = 0
     super.clear()
   }
+
+  /** Move an existing entry to the most-recently-used position without recounting bytes. */
+  touch(key: number): void {
+    if (!super.has(key)) return
+    const value = super.get(key)!
+    super.delete(key)
+    super.set(key, value)
+  }
 }
 
 function cachedFrameBytes(cache: Map<number, SubtitleData | null>): number {
@@ -537,6 +545,19 @@ export function spliceTimestamps(current: Float64Array, base: number, delta: Flo
   const view = new Float64Array(target.buffer, 0, length)
   view.set(delta, start)
   return view
+}
+
+/** Retrieve a cached frame and refresh its LRU recency. Returns undefined on cache miss. */
+export function getCachedFrame(state: WorkerRendererState, index: number): SubtitleData | null | undefined {
+  if (!state.frameCache.has(index)) return undefined
+  const value = state.frameCache.get(index) ?? null
+  if (state.frameCache instanceof FrameCache) {
+    state.frameCache.touch(index)
+  } else {
+    state.frameCache.delete(index)
+    state.frameCache.set(index, value)
+  }
+  return value
 }
 
 /** Store a frame in the cache and evict older entries when the limit is exceeded. */

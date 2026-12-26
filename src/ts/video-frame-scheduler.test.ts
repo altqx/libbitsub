@@ -483,3 +483,188 @@ describe('VideoFrameScheduler watchdog', () => {
     expect(f.animationFrames.cancelled).toEqual([1, 2])
   })
 })
+
+function createEventedVideoFixture(options: { frameAware?: boolean; paused?: boolean; ended?: boolean } = {}) {
+  const { frameAware = true, paused = true, ended = false } = options
+  let now = 0
+  let nextHandle = 1
+  const timers = new Map<number, () => void>()
+  const frames = new Map<number, VideoCallback>()
+  const listeners = new Map<string, Set<() => void>>()
+  const animationFrames = createAnimationFrames()
+  const ticks: number[] = []
+  let timerRequests = 0
+  let rafRequests = 0
+
+  const animScheduler = {
+    request(cb: AnimationCallback): number {
+      rafRequests++
+      return animationFrames.scheduler.request(cb)
+    },
+    cancel(handle: number): void {
+      animationFrames.scheduler.cancel(handle)
+    }
+  }
+
+  const timer = {
+    now: () => now,
+    request(callback: () => void) {
+      timerRequests++
+      const handle = nextHandle++
+      timers.set(handle, callback)
+      return handle as unknown as ReturnType<typeof setTimeout>
+    },
+    cancel(handle: ReturnType<typeof setTimeout>) {
+      timers.delete(handle as unknown as number)
+    }
+  }
+
+  const video = {
+    currentTime: 0,
+    paused,
+    seeking: false,
+    ended,
+    readyState: 4,
+    ...(frameAware
+      ? {
+          requestVideoFrameCallback(callback: VideoCallback) {
+            const handle = nextHandle++
+            frames.set(handle, callback)
+            return handle
+          },
+          cancelVideoFrameCallback(handle: number) {
+            frames.delete(handle)
+          }
+        }
+      : {}),
+    addEventListener(type: string, listener: () => void) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type)!.add(listener)
+    },
+    removeEventListener(type: string, listener: () => void) {
+      listeners.get(type)?.delete(listener)
+    }
+  }
+
+  const scheduler = new VideoFrameScheduler(
+    video,
+    frameAware,
+    (tick) => ticks.push(tick.mediaTime),
+    animScheduler,
+    timer
+  )
+
+  return {
+    scheduler,
+    video,
+    timers,
+    frames,
+    listeners,
+    animationFrames,
+    ticks,
+    getTimerRequests: () => timerRequests,
+    getRafRequests: () => rafRequests,
+    fire(type: string) {
+      for (const listener of [...(listeners.get(type) ?? [])]) listener()
+    },
+    frame(mediaTime?: number) {
+      const [handle, cb] = frames.entries().next().value!
+      frames.delete(handle)
+      cb(now, { mediaTime: mediaTime ?? video.currentTime, presentedFrames: 1 } as VideoFrameCallbackMetadata)
+    },
+    sample(progress = 0.25, elapsed = 250) {
+      now += elapsed
+      video.currentTime += progress
+      const [handle, cb] = timers.entries().next().value!
+      timers.delete(handle)
+      cb()
+    }
+  }
+}
+
+describe('VideoFrameScheduler idle suspension and healthy watchdog disarm', () => {
+  test('suspends animation-frame loop while paused or ended and resumes on play/playing', () => {
+    const f = createEventedVideoFixture({ frameAware: false, paused: true })
+    f.scheduler.start()
+
+    expect(f.scheduler.mode).toBe('animation-frame')
+    expect(f.animationFrames.callbacks.size).toBe(0)
+    expect(f.getRafRequests()).toBe(0)
+
+    // Resume playback
+    f.video.paused = false
+    f.fire('play')
+    expect(f.animationFrames.callbacks.size).toBe(1)
+    expect(f.getRafRequests()).toBe(1)
+
+    // Pause suspends rAF immediately
+    f.video.paused = true
+    f.fire('pause')
+    expect(f.animationFrames.callbacks.size).toBe(0)
+
+    // Resume via 'playing'
+    f.video.paused = false
+    f.fire('playing')
+    expect(f.animationFrames.callbacks.size).toBe(1)
+
+    // Ended suspends rAF immediately
+    f.video.ended = true
+    f.fire('ended')
+    expect(f.animationFrames.callbacks.size).toBe(0)
+
+    f.scheduler.stop()
+    for (const set of f.listeners.values()) {
+      expect(set.size).toBe(0)
+    }
+  })
+
+  test('suspends video-frame watchdog while paused and disarms once RVFC is healthy', () => {
+    const f = createEventedVideoFixture({ frameAware: true, paused: true })
+    f.scheduler.start()
+
+    // Paused: zero RVFC or watchdog timers armed
+    expect(f.frames.size).toBe(0)
+    expect(f.timers.size).toBe(0)
+    expect(f.getTimerRequests()).toBe(0)
+
+    // Play arms RVFC and initial watchdog
+    f.video.paused = false
+    f.fire('play')
+    expect(f.frames.size).toBe(1)
+    expect(f.timers.size).toBe(1)
+    expect(f.getTimerRequests()).toBe(1)
+
+    // First healthy RVFC frame disarms the watchdog completely
+    f.video.currentTime = 0.04
+    f.frame(0.04)
+    expect(f.ticks).toEqual([0.04])
+    expect(f.frames.size).toBe(1)
+    expect(f.timers.size).toBe(0)
+
+    // Subsequent healthy frames never re-arm the watchdog
+    for (let i = 0; i < 10; i++) {
+      f.video.currentTime += 0.04
+      f.frame()
+    }
+    expect(f.timers.size).toBe(0)
+    expect(f.getTimerRequests()).toBe(1)
+
+    // Seek while playing re-arms watchdog, and a stalled RVFC still falls back
+    f.fire('seeked')
+    expect(f.timers.size).toBe(1)
+    for (let i = 0; i < 4; i++) f.sample()
+    expect(f.scheduler.mode).toBe('animation-frame')
+    expect(f.timers.size).toBe(0)
+    expect(f.animationFrames.callbacks.size).toBe(1)
+
+    // Pausing after fallback suspends rAF cleanly
+    f.video.paused = true
+    f.fire('pause')
+    expect(f.animationFrames.callbacks.size).toBe(0)
+
+    f.scheduler.stop()
+    for (const set of f.listeners.values()) {
+      expect(set.size).toBe(0)
+    }
+  })
+})
