@@ -1829,8 +1829,9 @@ fn parse_vobsub_cues(
     sub_data: &[u8],
 ) -> (u16, u16, String, Vec<core::EncodeCue>) {
     let mut parser = core::VobSubParser::new();
-    parser.set_deband_enabled(false);
     parser.load_from_data(idx_content, sub_data.to_vec());
+    // Disable debanding AFTER load_from_data (which resets parser state via dispose()).
+    parser.set_deband_enabled(false);
     let lang = parser.language();
     let (w, h, cues) = core::cues_from_vobsub(&mut parser);
     (w, h, lang, cues)
@@ -1840,8 +1841,9 @@ fn parse_vobsub_mks_cues(
     mks_data: &[u8],
 ) -> Result<(u16, u16, String, Vec<core::EncodeCue>), JsValue> {
     let mut parser = core::VobSubParser::new();
-    parser.set_deband_enabled(false);
     parser.load_from_mks(mks_data).map_err(err_js)?;
+    // Disable debanding AFTER load_from_mks (which resets parser state via dispose()).
+    parser.set_deband_enabled(false);
     let lang = parser.language();
     let (w, h, cues) = core::cues_from_vobsub(&mut parser);
     Ok((w, h, lang, cues))

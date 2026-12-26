@@ -16,11 +16,7 @@ pub fn init() {
 }
 
 fn timestamps_to_array(timestamps: Vec<f64>) -> Float64Array {
-    let arr = Float64Array::new_with_length(timestamps.len() as u32);
-    for (index, timestamp) in timestamps.into_iter().enumerate() {
-        arr.set_index(index as u32, timestamp);
-    }
-    arr
+    Float64Array::from(timestamps.as_slice())
 }
 
 /// PGS subtitle parser and renderer exposed to JavaScript.
@@ -38,8 +34,8 @@ impl PgsParser {
         }
     }
 
-    pub fn parse(&mut self, data: &[u8]) -> usize {
-        self.inner.parse(data)
+    pub fn parse(&mut self, data: Vec<u8>) -> usize {
+        self.inner.parse_owned(data)
     }
 
     pub fn reset(&mut self) {
@@ -175,7 +171,7 @@ impl SubtitleComposition {
     }
 
     /// Pointer into WASM linear memory for zero-copy views.
-    /// Valid only while this `VobSubFrame` is alive and before any WASM memory growth.
+    /// Valid only while this `SubtitleComposition` is alive and before any WASM memory growth.
     #[wasm_bindgen(js_name = getRgbaPtr)]
     pub fn get_rgba_ptr(&self) -> u32 {
         self.inner.rgba.as_ptr() as usize as u32
@@ -213,7 +209,7 @@ impl SubtitleFrame {
 
     #[wasm_bindgen(js_name = getCompositionCount)]
     pub fn get_composition_count(&self) -> usize {
-        self.inner.composition_count()
+        self.inner.compositions.len()
     }
 
     #[wasm_bindgen(js_name = getCompositionX)]
@@ -263,7 +259,6 @@ impl SubtitleFrame {
             .get(index)
             .map_or(0, |c| c.rgba.len() as u32)
     }
-
     #[wasm_bindgen(js_name = getComposition)]
     pub fn get_composition(&self, index: usize) -> Option<SubtitleComposition> {
         self.inner
@@ -308,9 +303,9 @@ impl VobSubParser {
     }
 
     #[wasm_bindgen(js_name = loadFromMks)]
-    pub fn load_from_mks(&mut self, mks_data: &[u8]) -> Result<(), JsValue> {
+    pub fn load_from_mks(&mut self, mks_data: Vec<u8>) -> Result<(), JsValue> {
         self.inner
-            .load_from_mks(mks_data)
+            .load_from_mks_owned(mks_data)
             .map_err(|error| JsValue::from_str(&error))
     }
 
@@ -378,6 +373,11 @@ impl VobSubParser {
         self.inner.get_cue_end_time(index)
     }
 
+    #[wasm_bindgen(js_name = getCueEndTimes)]
+    pub fn get_cue_end_times(&mut self) -> Float64Array {
+        timestamps_to_array(self.inner.get_cue_end_times())
+    }
+
     #[wasm_bindgen(js_name = getCueDuration)]
     pub fn get_cue_duration(&mut self, index: usize) -> f64 {
         self.inner.get_cue_duration(index)
@@ -442,8 +442,8 @@ impl DvbParser {
         }
     }
 
-    pub fn parse(&mut self, data: &[u8]) -> usize {
-        self.inner.parse(data)
+    pub fn parse(&mut self, data: Vec<u8>) -> usize {
+        self.inner.parse_owned(data)
     }
 
     pub fn reset(&mut self) {
@@ -610,7 +610,7 @@ impl VobSubFrame {
     }
 
     /// Pointer into WASM linear memory for zero-copy views.
-    /// Valid only while this `VobSubFrame` is alive and before any WASM memory growth.
+    /// Valid only while this `SubtitleComposition` is alive and before any WASM memory growth.
     #[wasm_bindgen(js_name = getRgbaPtr)]
     pub fn get_rgba_ptr(&self) -> u32 {
         self.inner.rgba.as_ptr() as usize as u32
@@ -654,10 +654,10 @@ impl SubtitleRenderer {
     }
 
     #[wasm_bindgen(js_name = loadPgs)]
-    pub fn load_pgs(&mut self, data: &[u8]) -> usize {
+    pub fn load_pgs(&mut self, data: Vec<u8>) -> usize {
         self.dispose();
         let mut parser = core::PgsParser::new();
-        let count = parser.parse(data);
+        let count = parser.parse_owned(data);
         self.pgs_parser = Some(parser);
         self.format = Some(SubtitleFormat::Pgs);
         count
@@ -673,11 +673,11 @@ impl SubtitleRenderer {
     }
 
     #[wasm_bindgen(js_name = loadVobSubMks)]
-    pub fn load_vobsub_mks(&mut self, mks_data: &[u8]) -> Result<(), JsValue> {
+    pub fn load_vobsub_mks(&mut self, mks_data: Vec<u8>) -> Result<(), JsValue> {
         self.dispose();
         let mut parser = core::VobSubParser::new();
         parser
-            .load_from_mks(mks_data)
+            .load_from_mks_owned(mks_data)
             .map_err(|error| JsValue::from_str(&error))?;
         self.vobsub_parser = Some(parser);
         self.format = Some(SubtitleFormat::VobSub);
@@ -694,10 +694,10 @@ impl SubtitleRenderer {
     }
 
     #[wasm_bindgen(js_name = loadDvb)]
-    pub fn load_dvb(&mut self, data: &[u8]) -> usize {
+    pub fn load_dvb(&mut self, data: Vec<u8>) -> usize {
         self.dispose();
         let mut parser = core::DvbParser::new();
-        let count = parser.parse(data);
+        let count = parser.parse_owned(data);
         self.dvb_parser = Some(parser);
         self.format = Some(SubtitleFormat::Dvb);
         count

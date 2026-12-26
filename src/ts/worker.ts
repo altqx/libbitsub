@@ -34,8 +34,23 @@ const pgsParsers = new Map();
 const dvbParsers = new Map();
 const vobSubParsers = new Map();
 const offscreenSurfaces = new Map();
+const sessionEpochs = new Map();
 const OFFSCREEN_CACHE_MAX_FRAMES = 16;
 const OFFSCREEN_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
+function freeWasm(handle) {
+    if (handle && typeof handle.free === 'function') {
+        handle.free();
+    }
+}
+
+function checkAndUpdateEpoch(sessionId, epoch) {
+    if (epoch === undefined) return true;
+    const current = sessionEpochs.get(sessionId) || 0;
+    if (epoch < current) return false;
+    if (epoch > current) sessionEpochs.set(sessionId, epoch);
+    return true;
+}
 
 function buildPgsMetadata(parser) {
     return {
@@ -135,19 +150,20 @@ function detachOffscreenSurface(sessionId) {
 function disposeSession(sessionId) {
     const pgsParser = pgsParsers.get(sessionId);
     if (pgsParser) {
-        pgsParser.free();
+        freeWasm(pgsParser);
         pgsParsers.delete(sessionId);
     }
     const dvbParser = dvbParsers.get(sessionId);
     if (dvbParser) {
-        dvbParser.free();
+        freeWasm(dvbParser);
         dvbParsers.delete(sessionId);
     }
     const vobSubParser = vobSubParsers.get(sessionId);
     if (vobSubParser) {
-        vobSubParser.free();
+        freeWasm(vobSubParser);
         vobSubParsers.delete(sessionId);
     }
+    sessionEpochs.delete(sessionId);
     detachOffscreenSurface(sessionId);
 }
 
@@ -250,19 +266,49 @@ function getZeroCopyWasmImageData(ptr, len, width, height, fallbackGetRgba) {
     return new ImageData(clamped, width, height);
 }
 
+function displaySettingsEqual(a, b) {
+    if (!a || !b) return false;
+    return (
+        a.scale === b.scale &&
+        a.aspectMode === b.aspectMode &&
+        a.verticalOffset === b.verticalOffset &&
+        a.horizontalOffset === b.horizontalOffset &&
+        a.horizontalAlign === b.horizontalAlign &&
+        a.bottomPadding === b.bottomPadding &&
+        a.safeArea === b.safeArea &&
+        a.opacity === b.opacity
+    );
+}
+
+function clearOffscreenSurface(surface) {
+    if (surface.needsFullClear) {
+        surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
+        surface.needsFullClear = false;
+        surface.lastDirtyRect = null;
+    } else if (surface.lastDirtyRect) {
+        const d = surface.lastDirtyRect;
+        surface.ctx.clearRect(d.x, d.y, d.width, d.height);
+        surface.lastDirtyRect = null;
+    }
+}
+
 function drawSurfaceBufferGrowOnly(surface, imageData, width, height, dx, dy, dw, dh) {
     const buf = surface.buffer;
-    if (buf.width < width || buf.height < height) {
-        buf.width = Math.max(buf.width, width);
-        buf.height = Math.max(buf.height, height);
+    if (buf.width < width) {
+        buf.width = width <= 1 ? width : (width + 255) & ~255;
+    }
+    if (buf.height < height) {
+        buf.height = height <= 1 ? height : (height + 255) & ~255;
     }
     surface.bufferCtx.putImageData(imageData, 0, 0);
-    // Clear 1px right/bottom border outside (width, height) to prevent bilinear bleed.
-    if (buf.width > width) {
-        surface.bufferCtx.clearRect(width, 0, 1, Math.min(buf.height, height + 1));
+    // Clear 2px right/bottom border outside (width, height) to prevent bilinear bleed.
+    if (width < buf.width) {
+        const rightPad = Math.min(2, buf.width - width);
+        surface.bufferCtx.clearRect(width, 0, rightPad, Math.min(height + 2, buf.height));
     }
-    if (buf.height > height) {
-        surface.bufferCtx.clearRect(0, height, Math.min(buf.width, width + 1), 1);
+    if (height < buf.height) {
+        const bottomPad = Math.min(2, buf.height - height);
+        surface.bufferCtx.clearRect(0, height, Math.min(width + 2, buf.width), bottomPad);
     }
     surface.ctx.drawImage(buf, 0, 0, width, height, dx, dy, dw, dh);
 }
@@ -270,9 +316,22 @@ function drawSurfaceBufferGrowOnly(surface, imageData, width, height, dx, dy, dw
 function presentCachedEntryToOffscreen(surface, entry, canvasWidth, canvasHeight, settings) {
     const ctx = surface.ctx;
     const canvas = surface.canvas;
-    if (canvas.width !== canvasWidth) canvas.width = canvasWidth;
-    if (canvas.height !== canvasHeight) canvas.height = canvasHeight;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    let resized = false;
+    if (canvas.width !== canvasWidth) {
+        canvas.width = canvasWidth;
+        resized = true;
+    }
+    if (canvas.height !== canvasHeight) {
+        canvas.height = canvasHeight;
+        resized = true;
+    }
+    if (resized || !displaySettingsEqual(surface.lastSettings, settings)) {
+        surface.needsFullClear = true;
+        surface.lastDirtyRect = null;
+        surface.lastSettings = settings;
+    }
+
+    clearOffscreenSurface(surface);
 
     if (!entry || !entry.compositions || entry.compositions.length === 0) {
         return {
@@ -288,15 +347,38 @@ function presentCachedEntryToOffscreen(surface, entry, canvasWidth, canvasHeight
     ctx.save();
     ctx.globalAlpha = layout.opacity;
 
+    let dirtyMinX = Infinity;
+    let dirtyMinY = Infinity;
+    let dirtyMaxX = -Infinity;
+    let dirtyMaxY = -Infinity;
+
     for (const comp of entry.compositions) {
         const scaledWidth = comp.width * layout.scaleX;
         const scaledHeight = comp.height * layout.scaleY;
         const adjustedX = comp.x * layout.scaleX + layout.shiftX;
         const adjustedY = comp.y * layout.scaleY + layout.shiftY;
         ctx.drawImage(comp.canvas, adjustedX, adjustedY, scaledWidth, scaledHeight);
+
+        const x0 = Math.min(adjustedX, adjustedX + scaledWidth);
+        const y0 = Math.min(adjustedY, adjustedY + scaledHeight);
+        const x1 = Math.max(adjustedX, adjustedX + scaledWidth);
+        const y1 = Math.max(adjustedY, adjustedY + scaledHeight);
+        if (x0 < dirtyMinX) dirtyMinX = x0;
+        if (y0 < dirtyMinY) dirtyMinY = y0;
+        if (x1 > dirtyMaxX) dirtyMaxX = x1;
+        if (y1 > dirtyMaxY) dirtyMaxY = y1;
     }
 
     ctx.restore();
+    if (dirtyMaxX > dirtyMinX && dirtyMaxY > dirtyMinY) {
+        const cx = Math.max(0, Math.floor(dirtyMinX) - 4);
+        const cy = Math.max(0, Math.floor(dirtyMinY) - 4);
+        const cx2 = Math.min(canvas.width, Math.ceil(dirtyMaxX) + 4);
+        const cy2 = Math.min(canvas.height, Math.ceil(dirtyMaxY) + 4);
+        if (cx2 > cx && cy2 > cy) {
+            surface.lastDirtyRect = { x: cx, y: cy, width: cx2 - cx, height: cy2 - cy };
+        }
+    }
     return {
         status: 'rendered',
         width: entry.width,
@@ -424,14 +506,30 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
         // paint synchronously via grow-only surface.buffer from the zero-copy WASM view.
         const ctx = surface.ctx;
         const canvas = surface.canvas;
-        if (canvas.width !== canvasWidth) canvas.width = canvasWidth;
-        if (canvas.height !== canvasHeight) canvas.height = canvasHeight;
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        let resized = false;
+        if (canvas.width !== canvasWidth) {
+            canvas.width = canvasWidth;
+            resized = true;
+        }
+        if (canvas.height !== canvasHeight) {
+            canvas.height = canvasHeight;
+            resized = true;
+        }
+        if (resized || !displaySettingsEqual(surface.lastSettings, settings)) {
+            surface.needsFullClear = true;
+            surface.lastDirtyRect = null;
+            surface.lastSettings = settings;
+        }
+        clearOffscreenSurface(surface);
 
         const layoutFrame = { width: frameWidth, height: frameHeight, compositions: compMeta };
         const layout = computeOffscreenLayout(layoutFrame, canvas.width, canvas.height, settings);
         ctx.save();
         ctx.globalAlpha = layout.opacity;
+        let dirtyMinX = Infinity;
+        let dirtyMinY = Infinity;
+        let dirtyMaxX = -Infinity;
+        let dirtyMaxY = -Infinity;
         for (const m of compMeta) {
             const imageData = getZeroCopyWasmImageData(
                 m.ptr,
@@ -446,8 +544,26 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
             const adjustedX = m.x * layout.scaleX + layout.shiftX;
             const adjustedY = m.y * layout.scaleY + layout.shiftY;
             drawSurfaceBufferGrowOnly(surface, imageData, m.width, m.height, adjustedX, adjustedY, scaledWidth, scaledHeight);
+
+            const x0 = Math.min(adjustedX, adjustedX + scaledWidth);
+            const y0 = Math.min(adjustedY, adjustedY + scaledHeight);
+            const x1 = Math.max(adjustedX, adjustedX + scaledWidth);
+            const y1 = Math.max(adjustedY, adjustedY + scaledHeight);
+            if (x0 < dirtyMinX) dirtyMinX = x0;
+            if (y0 < dirtyMinY) dirtyMinY = y0;
+            if (x1 > dirtyMaxX) dirtyMaxX = x1;
+            if (y1 > dirtyMaxY) dirtyMaxY = y1;
         }
         ctx.restore();
+        if (dirtyMaxX > dirtyMinX && dirtyMaxY > dirtyMinY) {
+            const cx = Math.max(0, Math.floor(dirtyMinX) - 4);
+            const cy = Math.max(0, Math.floor(dirtyMinY) - 4);
+            const cx2 = Math.min(canvas.width, Math.ceil(dirtyMaxX) + 4);
+            const cy2 = Math.min(canvas.height, Math.ceil(dirtyMaxY) + 4);
+            if (cx2 > cx && cy2 > cy) {
+                surface.lastDirtyRect = { x: cx, y: cy, width: cx2 - cx, height: cy2 - cy };
+            }
+        }
         return {
             status: 'rendered',
             width: frameWidth,
@@ -456,7 +572,7 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
             bounds: getCompositionBounds(compMeta)
         };
     } finally {
-        rendered.free?.();
+        freeWasm(rendered);
     }
 }
 
@@ -490,7 +606,7 @@ function convertFrame(frame, isVobSub) {
             return { width: frame.screenWidth, height: frame.screenHeight, compositions, preTrimmed: true };
         }
 
-        const count = frame.compositionCount;
+        const count = typeof frame.getCompositionCount === 'function' ? frame.getCompositionCount() : frame.compositionCount;
         for (let i = 0; i < count; i++) {
             const width = frame.getCompositionWidth(i);
             const height = frame.getCompositionHeight(i);
@@ -509,7 +625,7 @@ function convertFrame(frame, isVobSub) {
 
         return { width: frame.width, height: frame.height, compositions, preTrimmed: true };
     } finally {
-        frame.free?.();
+        freeWasm(frame);
     }
 }
 
@@ -774,7 +890,19 @@ self.onmessage = async function(event) {
                 );
                 break;
             }
+            case 'setSessionEpoch': {
+                const current = sessionEpochs.get(request.sessionId) || 0;
+                if (request.epoch > current) {
+                    sessionEpochs.set(request.sessionId, request.epoch);
+                }
+                postResponse({ type: 'epochSet' }, [], _id);
+                break;
+            }
             case 'renderPgsAtIndex': {
+                if (!checkAndUpdateEpoch(request.sessionId, request.epoch)) {
+                    postResponse({ type: 'pgsFrame', frame: null, skipped: true }, [], _id);
+                    break;
+                }
                 const parser = pgsParsers.get(request.sessionId);
                 if (!parser) { postResponse({ type: 'pgsFrame', frame: null }, [], _id); break; }
                 const frame = parser.renderAtIndex(request.index);
@@ -785,6 +913,10 @@ self.onmessage = async function(event) {
                 break;
             }
             case 'renderDvbAtIndex': {
+                if (!checkAndUpdateEpoch(request.sessionId, request.epoch)) {
+                    postResponse({ type: 'dvbFrame', frame: null, skipped: true }, [], _id);
+                    break;
+                }
                 const parser = dvbParsers.get(request.sessionId);
                 if (!parser) { postResponse({ type: 'dvbFrame', frame: null }, [], _id); break; }
                 const frame = parser.renderAtIndex(request.index);
@@ -795,6 +927,10 @@ self.onmessage = async function(event) {
                 break;
             }
             case 'renderVobSubAtIndex': {
+                if (!checkAndUpdateEpoch(request.sessionId, request.epoch)) {
+                    postResponse({ type: 'vobSubFrame', frame: null, skipped: true }, [], _id);
+                    break;
+                }
                 const parser = vobSubParsers.get(request.sessionId);
                 if (!parser) { postResponse({ type: 'vobSubFrame', frame: null }, [], _id); break; }
                 const frame = parser.renderAtIndex(request.index);
@@ -821,20 +957,33 @@ self.onmessage = async function(event) {
             }
             case 'getPgsTimestamps': {
                 const parser = pgsParsers.get(request.sessionId);
-                postResponse({ type: 'pgsTimestamps', timestamps: parser ? parser.getTimestamps() : new Float64Array(0) }, [], _id);
+                const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
+                postResponse({ type: 'pgsTimestamps', timestamps }, [timestamps.buffer], _id);
                 break;
             }
             case 'getDvbTimestamps': {
                 const parser = dvbParsers.get(request.sessionId);
-                postResponse({ type: 'dvbTimestamps', timestamps: parser ? parser.getTimestamps() : new Float64Array(0) }, [], _id);
+                const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
+                postResponse({ type: 'dvbTimestamps', timestamps }, [timestamps.buffer], _id);
                 break;
             }
             case 'getVobSubTimestamps': {
                 const parser = vobSubParsers.get(request.sessionId);
                 const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
-                const endTimestamps = new Float64Array(timestamps.length);
-                for (let i = 0; i < timestamps.length; i++) endTimestamps[i] = parser.getCueEndTime(i);
-                postResponse({ type: 'vobSubTimestamps', timestamps, endTimestamps }, [], _id);
+                const endTimestamps = parser
+                    ? (typeof parser.getCueEndTimes === 'function'
+                        ? parser.getCueEndTimes()
+                        : (() => {
+                            const ends = new Float64Array(timestamps.length);
+                            for (let i = 0; i < timestamps.length; i++) ends[i] = parser.getCueEndTime(i);
+                            return ends;
+                        })())
+                    : new Float64Array(0);
+                postResponse(
+                    { type: 'vobSubTimestamps', timestamps, endTimestamps },
+                    [timestamps.buffer, endTimestamps.buffer],
+                    _id
+                );
                 break;
             }
             case 'clearPgsCache': {
@@ -858,30 +1007,33 @@ self.onmessage = async function(event) {
             case 'disposePgs': {
                 const parser = pgsParsers.get(request.sessionId);
                 if (parser) {
-                    parser.free();
+                    freeWasm(parser);
                     pgsParsers.delete(request.sessionId);
                 }
                 clearOffscreenSurfaceCache(request.sessionId);
+                sessionEpochs.delete(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
             case 'disposeDvb': {
                 const parser = dvbParsers.get(request.sessionId);
                 if (parser) {
-                    parser.free();
+                    freeWasm(parser);
                     dvbParsers.delete(request.sessionId);
                 }
                 clearOffscreenSurfaceCache(request.sessionId);
+                sessionEpochs.delete(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
             case 'disposeVobSub': {
                 const parser = vobSubParsers.get(request.sessionId);
                 if (parser) {
-                    parser.free();
+                    freeWasm(parser);
                     vobSubParsers.delete(request.sessionId);
                 }
                 clearOffscreenSurfaceCache(request.sessionId);
+                sessionEpochs.delete(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
@@ -926,7 +1078,10 @@ self.onmessage = async function(event) {
                     buffer,
                     bufferCtx,
                     frameCache: new Map(),
-                    frameCacheBytes: 0
+                    frameCacheBytes: 0,
+                    lastDirtyRect: null,
+                    needsFullClear: true,
+                    lastSettings: null
                 });
                 postResponse({ type: 'offscreenAttached' }, [], _id);
                 break;
@@ -936,8 +1091,12 @@ self.onmessage = async function(event) {
                 if (surface) {
                     const width = Math.max(1, request.width | 0);
                     const height = Math.max(1, request.height | 0);
-                    if (surface.canvas.width !== width) surface.canvas.width = width;
-                    if (surface.canvas.height !== height) surface.canvas.height = height;
+                    if (surface.canvas.width !== width || surface.canvas.height !== height) {
+                        surface.canvas.width = width;
+                        surface.canvas.height = height;
+                        surface.lastDirtyRect = null;
+                        surface.needsFullClear = true;
+                    }
                 }
                 postResponse({ type: 'offscreenResized' }, [], _id);
                 break;
@@ -951,11 +1110,17 @@ self.onmessage = async function(event) {
                 const surface = offscreenSurfaces.get(request.sessionId);
                 if (surface) {
                     surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
+                    surface.lastDirtyRect = null;
+                    surface.needsFullClear = false;
                 }
                 postResponse({ type: 'offscreenCleared' }, [], _id);
                 break;
             }
             case 'presentOffscreen': {
+                if (!checkAndUpdateEpoch(request.sessionId, request.epoch)) {
+                    postResponse({ type: 'offscreenPresented', status: 'empty', skipped: true, compositionCount: 0 }, [], _id);
+                    break;
+                }
                 const surface = offscreenSurfaces.get(request.sessionId);
                 if (!surface) {
                     postResponse({ type: 'offscreenPresented', status: 'failed', fatal: true, renderIssue: 'OFFSCREEN_SURFACE_MISSING' }, [], _id);
@@ -970,9 +1135,13 @@ self.onmessage = async function(event) {
                 };
 
                 if (request.index < 0) {
-                    if (surface.canvas.width !== canvasWidth) surface.canvas.width = canvasWidth;
-                    if (surface.canvas.height !== canvasHeight) surface.canvas.height = canvasHeight;
-                    surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
+                    if (surface.canvas.width !== canvasWidth || surface.canvas.height !== canvasHeight) {
+                        surface.canvas.width = canvasWidth;
+                        surface.canvas.height = canvasHeight;
+                        surface.needsFullClear = true;
+                        surface.lastDirtyRect = null;
+                    }
+                    clearOffscreenSurface(surface);
                     postResponse({ type: 'offscreenPresented', status: 'cleared', compositionCount: 0 }, [], _id);
                     break;
                 }
@@ -1029,9 +1198,13 @@ self.onmessage = async function(event) {
                 }
 
                 if (!rendered) {
-                    if (surface.canvas.width !== canvasWidth) surface.canvas.width = canvasWidth;
-                    if (surface.canvas.height !== canvasHeight) surface.canvas.height = canvasHeight;
-                    surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
+                    if (surface.canvas.width !== canvasWidth || surface.canvas.height !== canvasHeight) {
+                        surface.canvas.width = canvasWidth;
+                        surface.canvas.height = canvasHeight;
+                        surface.needsFullClear = true;
+                        surface.lastDirtyRect = null;
+                    }
+                    clearOffscreenSurface(surface);
                     postResponse({
                         type: 'offscreenPresented',
                         status: renderIssue ? 'failed' : 'empty',

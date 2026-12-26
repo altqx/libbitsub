@@ -470,9 +470,10 @@ export type WorkerRequest =
   | { type: 'attachVobSubData'; sessionId: string; subData: ArrayBuffer }
   | { type: 'loadVobSubMks'; sessionId: string; subData: ArrayBuffer }
   | { type: 'loadVobSubOnly'; sessionId: string; subData: ArrayBuffer }
-  | { type: 'renderPgsAtIndex'; sessionId: string; index: number }
-  | { type: 'renderDvbAtIndex'; sessionId: string; index: number }
-  | { type: 'renderVobSubAtIndex'; sessionId: string; index: number }
+  | { type: 'renderPgsAtIndex'; sessionId: string; index: number; epoch?: number }
+  | { type: 'renderDvbAtIndex'; sessionId: string; index: number; epoch?: number }
+  | { type: 'renderVobSubAtIndex'; sessionId: string; index: number; epoch?: number }
+  | { type: 'setSessionEpoch'; sessionId: string; epoch: number }
   | { type: 'findPgsIndex'; sessionId: string; timeMs: number }
   | { type: 'findDvbIndex'; sessionId: string; timeMs: number }
   | { type: 'findVobSubIndex'; sessionId: string; timeMs: number }
@@ -497,6 +498,7 @@ export type WorkerRequest =
       sessionId: string
       format: SubtitleFormatName
       index: number
+      epoch?: number
       canvasWidth: number
       canvasHeight: number
       displaySettings: WorkerOffscreenDisplaySettings
@@ -547,15 +549,16 @@ export type WorkerResponse =
       metadata: WorkerSessionMetadata
       timestamps: Float64Array
     }
-  | { type: 'pgsFrame'; frame: FrameData | null; renderIssue?: string }
-  | { type: 'dvbFrame'; frame: FrameData | null; renderIssue?: string }
-  | { type: 'vobSubFrame'; frame: FrameData | null; renderIssue?: string }
+  | { type: 'pgsFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
+  | { type: 'dvbFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
+  | { type: 'vobSubFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
+  | { type: 'epochSet' }
   | { type: 'pgsIndex'; index: number }
   | { type: 'dvbIndex'; index: number }
   | { type: 'vobSubIndex'; index: number }
   | { type: 'pgsTimestamps'; timestamps: Float64Array }
   | { type: 'dvbTimestamps'; timestamps: Float64Array }
-  | { type: 'vobSubTimestamps'; timestamps: Float64Array }
+  | { type: 'vobSubTimestamps'; timestamps: Float64Array; endTimestamps?: Float64Array }
   | { type: 'cleared' }
   | { type: 'disposed' }
   | { type: 'debandSet' }
@@ -568,6 +571,7 @@ export type WorkerResponse =
       status: WorkerOffscreenPresentStatus
       /** True only when the worker presentation infrastructure is unusable. */
       fatal?: boolean
+      skipped?: boolean
       renderIssue?: string
       width?: number
       height?: number
