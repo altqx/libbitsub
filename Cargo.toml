@@ -18,7 +18,7 @@ include = [
 ]
 
 [workspace]
-members = ["crates/core"]
+members = ["crates/core", "crates/encode-wasm"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
