@@ -41,6 +41,40 @@ import {
   trimTransparentImageData
 } from './utils'
 
+const CUE_METADATA_CACHE_LIMIT = 256
+
+function freeWasmHandle(handle: { free?: () => void } | null | undefined): void {
+  if (handle && typeof handle.free === 'function') {
+    handle.free()
+  }
+}
+
+function getBoundedCueMetadata(
+  cache: Map<number, SubtitleCueMetadata | null>,
+  index: number
+): SubtitleCueMetadata | null | undefined {
+  if (!cache.has(index)) return undefined
+  const value = cache.get(index) ?? null
+  cache.delete(index)
+  cache.set(index, value)
+  return value
+}
+
+function setBoundedCueMetadata(
+  cache: Map<number, SubtitleCueMetadata | null>,
+  index: number,
+  value: SubtitleCueMetadata | null,
+  limit = CUE_METADATA_CACHE_LIMIT
+): void {
+  if (cache.has(index)) cache.delete(index)
+  cache.set(index, value)
+  while (cache.size > limit) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
+}
+
 interface WasmPgsParserWithFeed extends WasmPgsParser {
   getTimestampsFrom(start: number): Float64Array
   reset(): void
@@ -194,13 +228,14 @@ export class PgsParser {
   }
 
   /** Get cue metadata for the given index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null {
+  getCueMetadata(index: number, renderedFrame?: SubtitleData | null): SubtitleCueMetadata | null {
     if (!this.parser || index < 0 || index >= this.count) return null
-    if (this.cueMetadataCache.has(index)) return this.cueMetadataCache.get(index) ?? null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
 
     const startTime = this.parser.getCueStartTime(index)
     const endTime = this.parser.getCueEndTime(index)
-    const frame = this.renderAtIndex(index)
+    const frame = renderedFrame !== undefined ? renderedFrame : this.renderAtIndex(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -216,7 +251,7 @@ export class PgsParser {
       compositionState: this.parser.getCueCompositionState(index)
     }
 
-    this.cueMetadataCache.set(index, cueMetadata)
+    setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
     return cueMetadata
   }
 
@@ -255,52 +290,60 @@ export class PgsParser {
    * Convert WASM frame to SubtitleData.
    */
   private convertFrame(frame: SubtitleFrame): SubtitleData {
-    const compositionData: SubtitleCompositionData[] = []
+    try {
+      const compositionData: SubtitleCompositionData[] = []
 
-    for (let i = 0; i < frame.compositionCount; i++) {
-      const comp = frame.getComposition(i)
-      if (!comp) continue
+      for (let i = 0; i < frame.compositionCount; i++) {
+        const comp = frame.getComposition(i)
+        if (!comp) continue
 
-      const rgba = comp.getRgba()
-      const expectedLength = comp.width * comp.height * 4
+        try {
+          const rgba = comp.getRgba()
+          const expectedLength = comp.width * comp.height * 4
 
-      // Validate buffer size
-      if (rgba.length !== expectedLength || comp.width === 0 || comp.height === 0) {
-        this.emitWarning(
-          createSubtitleWarning(
-            'INVALID_FRAME_DATA',
-            'Invalid PGS composition buffer dimensions during frame conversion.',
-            {
-              format: 'pgs',
-              details: {
-                expectedLength,
-                actualLength: rgba.length,
-                width: comp.width,
-                height: comp.height
-              }
-            }
-          )
-        )
-        continue
+          // Validate buffer size
+          if (rgba.length !== expectedLength || comp.width === 0 || comp.height === 0) {
+            this.emitWarning(
+              createSubtitleWarning(
+                'INVALID_FRAME_DATA',
+                'Invalid PGS composition buffer dimensions during frame conversion.',
+                {
+                  format: 'pgs',
+                  details: {
+                    expectedLength,
+                    actualLength: rgba.length,
+                    width: comp.width,
+                    height: comp.height
+                  }
+                }
+              )
+            )
+            continue
+          }
+
+          const trimmed = trimTransparentImageData(rgba, comp.width, comp.height)
+
+          if (!trimmed) {
+            continue
+          }
+
+          compositionData.push({
+            pixelData: trimmed.pixelData,
+            x: comp.x + trimmed.offsetX,
+            y: comp.y + trimmed.offsetY
+          })
+        } finally {
+          freeWasmHandle(comp)
+        }
       }
 
-      const trimmed = trimTransparentImageData(rgba, comp.width, comp.height)
-
-      if (!trimmed) {
-        continue
+      return {
+        width: frame.width,
+        height: frame.height,
+        compositionData
       }
-
-      compositionData.push({
-        pixelData: trimmed.pixelData,
-        x: comp.x + trimmed.offsetX,
-        y: comp.y + trimmed.offsetY
-      })
-    }
-
-    return {
-      width: frame.width,
-      height: frame.height,
-      compositionData
+    } finally {
+      freeWasmHandle(frame)
     }
   }
 
@@ -449,13 +492,14 @@ export class DvbParser {
     }
   }
 
-  getCueMetadata(index: number): SubtitleCueMetadata | null {
+  getCueMetadata(index: number, renderedFrame?: SubtitleData | null): SubtitleCueMetadata | null {
     if (!this.parser || index < 0 || index >= this.count) return null
-    if (this.cueMetadataCache.has(index)) return this.cueMetadataCache.get(index) ?? null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
 
     const startTime = this.parser.getCueStartTime(index)
     const endTime = this.parser.getCueEndTime(index)
-    const frame = this.renderAtIndex(index)
+    const frame = renderedFrame !== undefined ? renderedFrame : this.renderAtIndex(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -470,7 +514,7 @@ export class DvbParser {
       compositionState: this.parser.getCuePageState(index)
     }
 
-    this.cueMetadataCache.set(index, cueMetadata)
+    setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
     return cueMetadata
   }
 
@@ -497,48 +541,56 @@ export class DvbParser {
   }
 
   private convertFrame(frame: SubtitleFrame): SubtitleData {
-    const compositionData: SubtitleCompositionData[] = []
+    try {
+      const compositionData: SubtitleCompositionData[] = []
 
-    for (let i = 0; i < frame.compositionCount; i++) {
-      const comp = frame.getComposition(i)
-      if (!comp) continue
+      for (let i = 0; i < frame.compositionCount; i++) {
+        const comp = frame.getComposition(i)
+        if (!comp) continue
 
-      const rgba = comp.getRgba()
-      const expectedLength = comp.width * comp.height * 4
+        try {
+          const rgba = comp.getRgba()
+          const expectedLength = comp.width * comp.height * 4
 
-      if (rgba.length !== expectedLength || comp.width === 0 || comp.height === 0) {
-        this.emitWarning(
-          createSubtitleWarning(
-            'INVALID_FRAME_DATA',
-            'Invalid DVB composition buffer dimensions during frame conversion.',
-            {
-              format: 'dvb',
-              details: {
-                expectedLength,
-                actualLength: rgba.length,
-                width: comp.width,
-                height: comp.height
-              }
-            }
-          )
-        )
-        continue
+          if (rgba.length !== expectedLength || comp.width === 0 || comp.height === 0) {
+            this.emitWarning(
+              createSubtitleWarning(
+                'INVALID_FRAME_DATA',
+                'Invalid DVB composition buffer dimensions during frame conversion.',
+                {
+                  format: 'dvb',
+                  details: {
+                    expectedLength,
+                    actualLength: rgba.length,
+                    width: comp.width,
+                    height: comp.height
+                  }
+                }
+              )
+            )
+            continue
+          }
+
+          const trimmed = trimTransparentImageData(rgba, comp.width, comp.height)
+          if (!trimmed) continue
+
+          compositionData.push({
+            pixelData: trimmed.pixelData,
+            x: comp.x + trimmed.offsetX,
+            y: comp.y + trimmed.offsetY
+          })
+        } finally {
+          freeWasmHandle(comp)
+        }
       }
 
-      const trimmed = trimTransparentImageData(rgba, comp.width, comp.height)
-      if (!trimmed) continue
-
-      compositionData.push({
-        pixelData: trimmed.pixelData,
-        x: comp.x + trimmed.offsetX,
-        y: comp.y + trimmed.offsetY
-      })
-    }
-
-    return {
-      width: frame.width,
-      height: frame.height,
-      compositionData
+      return {
+        width: frame.width,
+        height: frame.height,
+        compositionData
+      }
+    } finally {
+      freeWasmHandle(frame)
     }
   }
 
@@ -715,13 +767,14 @@ export class VobSubParserLowLevel {
   }
 
   /** Get cue metadata for the given index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null {
+  getCueMetadata(index: number, renderedFrame?: SubtitleData | null): SubtitleCueMetadata | null {
     if (!this.parser || index < 0 || index >= this.count) return null
-    if (this.cueMetadataCache.has(index)) return this.cueMetadataCache.get(index) ?? null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
 
     const startTime = this.parser.getCueStartTime(index)
     const endTime = this.parser.getCueEndTime(index)
-    const frame = this.renderAtIndex(index)
+    const frame = renderedFrame !== undefined ? renderedFrame : this.renderAtIndex(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -738,7 +791,7 @@ export class VobSubParserLowLevel {
       filePosition: this.parser.getCueFilePosition(index)
     }
 
-    this.cueMetadataCache.set(index, cueMetadata)
+    setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
     return cueMetadata
   }
 
@@ -777,49 +830,57 @@ export class VobSubParserLowLevel {
    * Convert WASM frame to SubtitleData.
    */
   private convertFrame(frame: VobSubFrame): SubtitleData {
-    const rgba = frame.getRgba()
-    const expectedLength = frame.width * frame.height * 4
+    try {
+      const rgba = frame.getRgba()
+      const expectedLength = frame.width * frame.height * 4
 
-    // Validate buffer size
-    if (rgba.length !== expectedLength || frame.width === 0 || frame.height === 0) {
-      this.emitWarning(
-        createSubtitleWarning('INVALID_FRAME_DATA', 'Invalid VobSub frame buffer dimensions during frame conversion.', {
-          format: 'vobsub',
-          details: {
-            expectedLength,
-            actualLength: rgba.length,
-            width: frame.width,
-            height: frame.height
-          }
-        })
-      )
-      return {
-        width: frame.screenWidth,
-        height: frame.screenHeight,
-        compositionData: []
-      }
-    }
-
-    const trimmed = trimTransparentImageData(rgba, frame.width, frame.height)
-
-    if (!trimmed) {
-      return {
-        width: frame.screenWidth,
-        height: frame.screenHeight,
-        compositionData: []
-      }
-    }
-
-    return {
-      width: frame.screenWidth,
-      height: frame.screenHeight,
-      compositionData: [
-        {
-          pixelData: trimmed.pixelData,
-          x: frame.x + trimmed.offsetX,
-          y: frame.y + trimmed.offsetY
+      // Validate buffer size
+      if (rgba.length !== expectedLength || frame.width === 0 || frame.height === 0) {
+        this.emitWarning(
+          createSubtitleWarning(
+            'INVALID_FRAME_DATA',
+            'Invalid VobSub frame buffer dimensions during frame conversion.',
+            {
+              format: 'vobsub',
+              details: {
+                expectedLength,
+                actualLength: rgba.length,
+                width: frame.width,
+                height: frame.height
+              }
+            }
+          )
+        )
+        return {
+          width: frame.screenWidth,
+          height: frame.screenHeight,
+          compositionData: []
         }
-      ]
+      }
+
+      const trimmed = trimTransparentImageData(rgba, frame.width, frame.height)
+
+      if (!trimmed) {
+        return {
+          width: frame.screenWidth,
+          height: frame.screenHeight,
+          compositionData: []
+        }
+      }
+
+      return {
+        width: frame.screenWidth,
+        height: frame.screenHeight,
+        compositionData: [
+          {
+            pixelData: trimmed.pixelData,
+            x: frame.x + trimmed.offsetX,
+            y: frame.y + trimmed.offsetY
+          }
+        ]
+      }
+    } finally {
+      freeWasmHandle(frame)
     }
   }
 
@@ -1095,13 +1156,14 @@ export class UnifiedSubtitleParser {
   }
 
   /** Get cue metadata for the given index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null {
+  getCueMetadata(index: number, renderedFrame?: SubtitleData | null): SubtitleCueMetadata | null {
     if (!this.renderer || !this.format || index < 0 || index >= this.count) return null
-    if (this.cueMetadataCache.has(index)) return this.cueMetadataCache.get(index) ?? null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
 
     const startTime = this.renderer.getCueStartTime(index)
     const endTime = this.renderer.getCueEndTime(index)
-    const frame = this.renderAtIndex(index)
+    const frame = renderedFrame !== undefined ? renderedFrame : this.renderAtIndex(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -1117,7 +1179,7 @@ export class UnifiedSubtitleParser {
       trackId: this.format === 'vobsub' ? this.renderer.trackId || null : null
     }
 
-    this.cueMetadataCache.set(index, cueMetadata)
+    setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
     return cueMetadata
   }
 
@@ -1159,49 +1221,53 @@ export class UnifiedSubtitleParser {
    * Convert WASM result to SubtitleData.
    */
   private convertResult(result: RenderResult): SubtitleData {
-    const compositionData: SubtitleCompositionData[] = []
+    try {
+      const compositionData: SubtitleCompositionData[] = []
 
-    for (let i = 0; i < result.compositionCount; i++) {
-      const rgba = result.getCompositionRgba(i)
-      const width = result.getCompositionWidth(i)
-      const height = result.getCompositionHeight(i)
-      const expectedLength = width * height * 4
+      for (let i = 0; i < result.compositionCount; i++) {
+        const rgba = result.getCompositionRgba(i)
+        const width = result.getCompositionWidth(i)
+        const height = result.getCompositionHeight(i)
+        const expectedLength = width * height * 4
 
-      if (width > 0 && height > 0 && rgba.length === expectedLength) {
-        const trimmed = trimTransparentImageData(rgba, width, height)
+        if (width > 0 && height > 0 && rgba.length === expectedLength) {
+          const trimmed = trimTransparentImageData(rgba, width, height)
 
-        if (!trimmed) {
-          continue
-        }
+          if (!trimmed) {
+            continue
+          }
 
-        compositionData.push({
-          pixelData: trimmed.pixelData,
-          x: result.getCompositionX(i) + trimmed.offsetX,
-          y: result.getCompositionY(i) + trimmed.offsetY
-        })
-      } else if (width > 0 && height > 0) {
-        this.emitWarning(
-          createSubtitleWarning(
-            'INVALID_FRAME_DATA',
-            'Invalid unified subtitle render buffer dimensions during frame conversion.',
-            {
-              format: this.format ?? undefined,
-              details: {
-                expectedLength,
-                actualLength: rgba.length,
-                width,
-                height
+          compositionData.push({
+            pixelData: trimmed.pixelData,
+            x: result.getCompositionX(i) + trimmed.offsetX,
+            y: result.getCompositionY(i) + trimmed.offsetY
+          })
+        } else if (width > 0 && height > 0) {
+          this.emitWarning(
+            createSubtitleWarning(
+              'INVALID_FRAME_DATA',
+              'Invalid unified subtitle render buffer dimensions during frame conversion.',
+              {
+                format: this.format ?? undefined,
+                details: {
+                  expectedLength,
+                  actualLength: rgba.length,
+                  width,
+                  height
+                }
               }
-            }
+            )
           )
-        )
+        }
       }
-    }
 
-    return {
-      width: result.screenWidth,
-      height: result.screenHeight,
-      compositionData
+      return {
+        width: result.screenWidth,
+        height: result.screenHeight,
+        compositionData
+      }
+    } finally {
+      freeWasmHandle(result)
     }
   }
 
