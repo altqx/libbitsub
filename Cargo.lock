@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "libbitsub"
-version = "1.13.3"
+version = "2.0.0"
 dependencies = [
  "console_error_panic_hook",
  "dlmalloc",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "libbitsub-core"
-version = "1.13.3"
+version = "2.0.0"
 dependencies = [
  "byteorder",
  "fontdb",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "libbitsub-encode-wasm"
-version = "1.13.3"
+version = "2.0.0"
 dependencies = [
  "console_error_panic_hook",
  "dlmalloc",
