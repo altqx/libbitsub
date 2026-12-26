@@ -105,6 +105,7 @@ class FakeWorker {
 
 interface FakeVideo extends HTMLVideoElement {
   tick(mediaTime: number): void
+  fire(type: string): void
 }
 
 function createVideo(): FakeVideo {
@@ -119,6 +120,7 @@ function createVideo(): FakeVideo {
       canvas.parentNode = null
     }
   }
+  const listeners = new Map<string, Set<() => void>>()
   let callback: ((now: number, metadata: { mediaTime: number; presentedFrames: number }) => void) | null = null
   let presented = 0
 
@@ -129,8 +131,13 @@ function createVideo(): FakeVideo {
     videoWidth: 1920,
     videoHeight: 1080,
     parentElement: parent,
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type: string, listener: () => void) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type)!.add(listener)
+    },
+    removeEventListener(type: string, listener: () => void) {
+      listeners.get(type)?.delete(listener)
+    },
     getBoundingClientRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
     requestVideoFrameCallback(cb: typeof callback) {
       callback = cb
@@ -143,6 +150,9 @@ function createVideo(): FakeVideo {
       const pending = callback
       callback = null
       pending?.(0, { mediaTime, presentedFrames: ++presented })
+    },
+    fire(type: string) {
+      for (const listener of listeners.get(type) ?? []) listener()
     }
   } as unknown as FakeVideo
 }
@@ -305,6 +315,64 @@ describe('renderAtMediaTime', () => {
     renderer.renderAtMediaTime(0.3) // 0.3 + 1 = 1.3 s -> cue 1, cached
     expect(ctxCalls.drawImage).toBe(1)
     expect(renderer.getCurrentCueMetadata()?.index).toBe(1)
+
+    // Shifting timeOffset into a gap while playing clears on the next renderAtMediaTime.
+    ctxCalls.clearRect = 0
+    ctxCalls.drawImage = 0
+    renderer.timeOffset = 0.6
+    expect(renderer.getStats().currentIndex).toBe(-1)
+    renderer.renderAtMediaTime(0.5) // 0.5 + 0.6 = 1.1 s -> gap between cue 0 and cue 1
+    expect(ctxCalls.clearRect).toBe(1)
+    expect(ctxCalls.drawImage).toBe(0)
+    expect(renderer.getCurrentCueMetadata()).toBeNull()
+    renderer.dispose()
+  })
+
+  test('clears a visible VobSub cue when seeking into a gap or changing timeOffset into a gap while paused', async () => {
+    FakeWorker.holdRenders = false
+    const video = createVideo()
+    video.currentTime = 0.5
+    const cueChanges: Array<number | null> = []
+    const renderer = new renderers.VobSubRenderer({
+      video,
+      idxContent: 'id: en, index: 0',
+      subContent: new ArrayBuffer(8),
+      backend: 'canvas2d',
+      offscreenRender: false,
+      onEvent: (event) => {
+        if (event.type === 'cue-change') cueChanges.push(event.cue?.index ?? null)
+      }
+    })
+    await (renderer as unknown as { initPromise: Promise<void> }).initPromise
+    await settle()
+    expect(renderer.getCurrentCueMetadata()?.index).toBe(0)
+
+    // Seek while paused into the gap between cue 0 (ends 1.0s) and cue 1 (starts 1.2s).
+    ctxCalls.clearRect = 0
+    ctxCalls.drawImage = 0
+    video.currentTime = 1.1
+    video.fire('seeked')
+    expect(ctxCalls.clearRect).toBe(1)
+    expect(ctxCalls.drawImage).toBe(0)
+    expect(renderer.getCurrentCueMetadata()).toBeNull()
+    expect(renderer.getStats().currentIndex).toBe(-1)
+    expect(cueChanges.at(-1)).toBeNull()
+
+    // Return to cue 0 while paused, then push it into the same gap via timeOffset.
+    video.currentTime = 0.5
+    video.fire('seeked')
+    await settle()
+    expect(renderer.getCurrentCueMetadata()?.index).toBe(0)
+
+    ctxCalls.clearRect = 0
+    ctxCalls.drawImage = 0
+    renderer.timeOffset = 0.6 // 0.5 + 0.6 = 1.1s (gap)
+    expect(ctxCalls.clearRect).toBe(1)
+    expect(ctxCalls.drawImage).toBe(0)
+    expect(renderer.getCurrentCueMetadata()).toBeNull()
+    expect(renderer.getStats().currentIndex).toBe(-1)
+    expect(cueChanges.at(-1)).toBeNull()
+
     renderer.dispose()
   })
 })

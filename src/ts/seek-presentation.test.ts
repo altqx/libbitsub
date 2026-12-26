@@ -311,4 +311,39 @@ describe('PGS seek presentation', () => {
     expect(ctxCalls.clearRect).toBe(1)
     renderer.dispose()
   })
+
+  test('clears a visible PGS cue when seeking before the first cue or shifting timeOffset before it while paused', async () => {
+    FakeWorker.holdRenders = false
+    FakeWorker.held = []
+    const video = createVideo()
+    video.currentTime = 0.5
+    const renderer = await createRenderer(video)
+    await settle()
+    expect(renderer.getCurrentCueMetadata()?.index).toBe(0)
+
+    // Shift timeOffset so lookup lands before cue 0 (0.5 - 1.0 = -0.5s -> index -1).
+    ctxCalls.clearRect = 0
+    ctxCalls.drawImage = 0
+    renderer.timeOffset = -1
+    expect(ctxCalls.clearRect).toBeGreaterThan(0)
+    expect(ctxCalls.drawImage).toBe(0)
+    expect(renderer.getCurrentCueMetadata()).toBeNull()
+    expect(renderer.getStats().currentIndex).toBe(-1)
+
+    // Restore cue 0, then seek before cue 0 while paused.
+    renderer.timeOffset = 0
+    await settle()
+    expect(renderer.getCurrentCueMetadata()?.index).toBe(0)
+
+    ctxCalls.clearRect = 0
+    ctxCalls.drawImage = 0
+    video.currentTime = -0.5
+    video.fire('seeked')
+    expect(ctxCalls.clearRect).toBeGreaterThan(0)
+    expect(ctxCalls.drawImage).toBe(0)
+    expect(renderer.getCurrentCueMetadata()).toBeNull()
+    expect(renderer.getStats().currentIndex).toBe(-1)
+
+    renderer.dispose()
+  })
 })

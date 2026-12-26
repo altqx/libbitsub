@@ -187,6 +187,9 @@ export interface SubtitleRendererStats {
 
 const RENDER_TIME_WINDOW = 60
 
+/** Sentinel for `lastRenderedIndex` forcing re-evaluation even when the new cue index is -1. */
+const FORCE_RENDER_INDEX = -2
+
 /**
  * Base class for video-integrated subtitle renderers.
  * Handles canvas overlay, video sync, and subtitle fetching.
@@ -416,7 +419,7 @@ abstract class BaseVideoSubtitleRenderer {
     this._timeOffset = value
     this.invalidatePresentation()
     this.lastSynchronizedTime = null
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.lastRenderedTime = -1
     this.renderPausedFrame()
   }
@@ -513,7 +516,7 @@ abstract class BaseVideoSubtitleRenderer {
       minRenderTime: Math.round(minRenderTime * 100) / 100,
       lastRenderTime: Math.round(this.perfStats.lastRenderTime * 100) / 100,
       renderFps: this.perfStats.fpsTimestamps.length - this.perfStats.fpsHead,
-      currentIndex: this.lastRenderedIndex,
+      currentIndex: this.lastRenderedIndex >= 0 ? this.lastRenderedIndex : -1,
       syncMode: this.getSynchronizationMode()
     }
   }
@@ -579,7 +582,7 @@ abstract class BaseVideoSubtitleRenderer {
     this.lastDirtyRect = null
     this.canvasNeedsFullClear = true
     this.invalidatePresentation()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.lastRenderedTime = -1
     this.renderPausedFrame()
   }
@@ -590,7 +593,7 @@ abstract class BaseVideoSubtitleRenderer {
     this.lastDirtyRect = null
     this.canvasNeedsFullClear = true
     this.invalidatePresentation()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.lastRenderedTime = -1
     this.renderPausedFrame()
   }
@@ -637,7 +640,7 @@ abstract class BaseVideoSubtitleRenderer {
       return
     }
     this.invalidatePresentation()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.lastRenderedTime = -1
     this.renderPausedFrame()
   }
@@ -721,7 +724,7 @@ abstract class BaseVideoSubtitleRenderer {
     this.invalidatePresentation()
     this.cancelSeekWork()
     this.isLoaded = false
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.lastRenderedTime = -1
     this.lastRenderedData = null
     this.lastDirtyRect = null
@@ -869,7 +872,7 @@ abstract class BaseVideoSubtitleRenderer {
     this.loadedMetadataHandler = () => this.updateCanvasSize()
     this.seekedHandler = () => {
       this.invalidatePresentation()
-      this.lastRenderedIndex = -1
+      this.lastRenderedIndex = FORCE_RENDER_INDEX
       this.lastRenderedTime = -1
       this.lastSynchronizedTime = null
       this.lastRenderedData = null
@@ -1000,7 +1003,7 @@ abstract class BaseVideoSubtitleRenderer {
       sendToWorker({ type: 'detachOffscreenCanvas', sessionId: state.sessionId }).catch(() => {})
     }
     this.recreateCanvasForMainThreadFallback()
-    this.lastRenderedIndex = -2
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.lastRenderedTime = -1
     this.emitWarning(
       createSubtitleWarning(
@@ -1192,7 +1195,7 @@ abstract class BaseVideoSubtitleRenderer {
   private reconcileBackendPresentation(): void {
     if (this.disposed) return
     this.invalidatePresentation()
-    this.lastRenderedIndex = -2
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.lastRenderedTime = -1
     // Loading creates the temporary drawing canvas before starting presentation.
     if (this.frameScheduler) this.renderPausedFrame()
@@ -1481,7 +1484,7 @@ abstract class BaseVideoSubtitleRenderer {
       () => {
         if (!this.isCurrentPresentation(token)) return
         if (this.findCurrentIndex(this.getCurrentSynchronizationTime()) !== index) return
-        this.lastRenderedIndex = -1
+        this.lastRenderedIndex = FORCE_RENDER_INDEX
         this.renderAtMediaTime(this.getCurrentSynchronizationTime() - this.timeOffset)
       },
       () => {}
@@ -1938,7 +1941,7 @@ abstract class BaseVideoSubtitleRenderer {
             if (recovery) {
               void recovery.then((recovered) => {
                 if (!recovered || !this.isCurrentPresentation(token)) return
-                this.lastRenderedIndex = -1
+                this.lastRenderedIndex = FORCE_RENDER_INDEX
                 this.renderAtMediaTime(this.getCurrentSynchronizationTime() - this.timeOffset)
               })
               return
@@ -2325,6 +2328,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   private pgsParser: PgsParser | null = null
   private state = createWorkerState()
   private streamOperationQueue: Promise<void> = Promise.resolve()
+  private streamingLoadPartial = false
   private cachedTimestampsRef: Float64Array | null = null
   private cachedTimestampsLen = 0
   private cachedCueIndex = -1
@@ -2617,6 +2621,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     let indexedOnce = false
     let lastProgressLoaded = -1
     let lastProgressCues = -1
+    this.streamingLoadPartial = true
 
     const emitProgressDedup = (progress: AssetFetchProgress, indexedCues: number): void => {
       // Keep progress monotonic even if a mid-stream validator change triggers a clean restart.
@@ -2690,7 +2695,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
             this.state.renderIssues.clear()
             this.state.pendingRenders.clear()
             this.clearOffscreenFrameMetadata()
-            this.lastRenderedIndex = -1
+            this.lastRenderedIndex = FORCE_RENDER_INDEX
             this.lastRenderedTime = -1
             if (usedWorker && this.state.sessionId) {
               const resetRes = await sendToWorker({ type: 'resetPgs', sessionId: this.state.sessionId })
@@ -2771,6 +2776,8 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         }
         if (this.disposed) return
         if (finish.type === 'pgsProgress') {
+          this.streamingLoadPartial = false
+          this.cachedCueIndex = -1
           this.applyPgsIndexState(finish.metadata, finish.timestamps, false, true)
           this.state.workerReady = true
           this.isLoaded = true
@@ -2782,6 +2789,8 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         }
       } else if (this.pgsParser) {
         this.pgsParser.finishFeed()
+        this.streamingLoadPartial = false
+        this.cachedCueIndex = -1
         const metadata = this.pgsParser.getMetadata()
         this.state.timestamps = this.pgsParser.getTimestamps()
         this.state.metadata = metadata
@@ -2805,6 +2814,8 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         this.state.timestamps.length
       )
     } catch (error) {
+      this.streamingLoadPartial = false
+      this.cachedCueIndex = -1
       await parserReadyPromise.catch(() => {})
       if (this.disposed) {
         if (usedWorker) this.releaseWorkerSession(this.state)
@@ -2846,6 +2857,8 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         await this.ensureWorkerOffscreenAttached()
         if (!this.disposed) this.refreshStreamPresentation()
       }
+    } finally {
+      this.streamingLoadPartial = false
     }
   }
 
@@ -2930,6 +2943,9 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     const timeMs = time * 1000
 
     if (len > 0) {
+      if (this.streamingLoadPartial && timeMs >= timestamps[len - 1]) {
+        return -1
+      }
       if (this.cachedTimestampsRef === timestamps && this.cachedTimestampsLen === len && this.cachedCueIndex >= 0) {
         if (timeMs >= this.cachedCueStartMs && timeMs < this.cachedCueEndMs) {
           return this.cachedCueIndex
@@ -3038,7 +3054,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
     this.clearOffscreenFrameMetadata()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     if (this.state.useWorker && this.state.workerReady) {
       sendToWorker({ type: 'clearPgsCache', sessionId: this.state.sessionId! }).catch(() => {})
     }
@@ -3094,6 +3110,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
   dispose(): void {
     super.dispose()
+    this.streamingLoadPartial = false
     this.cachedTimestampsRef = null
     this.cachedCueIndex = -1
     this.state.frameCache.clear()
@@ -3942,7 +3959,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
         },
         this.state.timestamps.length
       )
-      this.lastRenderedIndex = -1
+      this.lastRenderedIndex = FORCE_RENDER_INDEX
       this.renderPausedFrame()
     })().finally(() => {
       this.onDemandFallbackPromise = null
@@ -4156,7 +4173,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     this.cachedTimestampsRef = null
     this.cachedCueEndsRef = null
     this.cachedCueIndex = -1
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.renderPausedFrame()
   }
 
@@ -4316,7 +4333,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
     this.clearOffscreenFrameMetadata()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     if (this.state.useWorker && this.state.workerReady) {
       sendToWorker({ type: 'clearVobSubCache', sessionId: this.state.sessionId! }).catch(() => {})
     }
@@ -4391,7 +4408,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     // Clear cache to force re-render with new settings
     this.state.frameCache.clear()
     this.clearOffscreenFrameMetadata()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
     this.renderPausedFrame()
   }
@@ -4407,7 +4424,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     // Clear cache to force re-render with new settings
     this.state.frameCache.clear()
     this.clearOffscreenFrameMetadata()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
     this.renderPausedFrame()
   }
@@ -4423,7 +4440,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     // Clear cache to force re-render with new settings
     this.state.frameCache.clear()
     this.clearOffscreenFrameMetadata()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
     this.renderPausedFrame()
   }
@@ -4464,6 +4481,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   private endTimestamps: Float64Array = new Float64Array(0)
   private state = createWorkerState()
   private streamOperationQueue: Promise<void> = Promise.resolve()
+  private streamingLoadPartial = false
   private cachedTimestampsRef: Float64Array | null = null
   private cachedEndTimestampsRef: Float64Array | null = null
   private cachedTimestampsLen = 0
@@ -4789,6 +4807,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     let indexedOnce = false
     let lastProgressLoaded = -1
     let lastProgressCues = -1
+    this.streamingLoadPartial = true
 
     const emitProgressDedup = (progress: AssetFetchProgress, indexedCues: number): void => {
       // Keep progress monotonic even if a mid-stream validator change triggers a clean restart.
@@ -4864,7 +4883,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
             this.state.renderIssues.clear()
             this.state.pendingRenders.clear()
             this.clearOffscreenFrameMetadata()
-            this.lastRenderedIndex = -1
+            this.lastRenderedIndex = FORCE_RENDER_INDEX
             this.lastRenderedTime = -1
             if (usedWorker && this.state.sessionId) {
               const resetRes = await sendToWorker({ type: 'resetDvb', sessionId: this.state.sessionId })
@@ -4952,6 +4971,8 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         }
         if (this.disposed) return
         if (finish.type === 'dvbProgress') {
+          this.streamingLoadPartial = false
+          this.cachedCueIndex = -1
           this.applyDvbIndexState(finish.metadata, finish.timestamps, finish.endTimestamps, false, true)
           this.state.workerReady = true
           this.isLoaded = true
@@ -4963,6 +4984,8 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         }
       } else if (this.dvbParser) {
         this.dvbParser.finishFeed()
+        this.streamingLoadPartial = false
+        this.cachedCueIndex = -1
         const metadata = this.dvbParser.getMetadata()
         this.state.timestamps = this.dvbParser.getTimestamps()
         this.endTimestamps = this.dvbParser.getEndTimestamps()
@@ -4987,6 +5010,8 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         this.state.timestamps.length
       )
     } catch (error) {
+      this.streamingLoadPartial = false
+      this.cachedCueIndex = -1
       await parserReadyPromise.catch(() => {})
       if (this.disposed) {
         if (usedWorker) this.releaseWorkerSession(this.state)
@@ -5029,6 +5054,8 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         await this.ensureWorkerOffscreenAttached()
         if (!this.disposed) this.refreshStreamPresentation()
       }
+    } finally {
+      this.streamingLoadPartial = false
     }
   }
 
@@ -5113,6 +5140,10 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     const ends = this.endTimestamps
     const len = timestamps.length
     const timeMs = time * 1000
+
+    if (len > 0 && this.streamingLoadPartial && timeMs >= timestamps[len - 1]) {
+      return -1
+    }
 
     if (len > 0 && ends.length === len) {
       if (
@@ -5229,7 +5260,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
     this.clearOffscreenFrameMetadata()
-    this.lastRenderedIndex = -1
+    this.lastRenderedIndex = FORCE_RENDER_INDEX
     if (this.state.useWorker && this.state.workerReady) {
       sendToWorker({ type: 'clearDvbCache', sessionId: this.state.sessionId! }).catch(() => {})
     }
@@ -5285,6 +5316,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
   dispose(): void {
     super.dispose()
+    this.streamingLoadPartial = false
     this.cachedTimestampsRef = null
     this.cachedEndTimestampsRef = null
     this.cachedCueIndex = -1

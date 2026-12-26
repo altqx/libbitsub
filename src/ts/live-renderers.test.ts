@@ -64,6 +64,17 @@ function makeVisiblePgsCue(pts90k: number): Uint8Array {
   return combined
 }
 
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0)
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.byteLength
+  }
+  return out
+}
+
 function createVideo(): HTMLVideoElement {
   const parent = {
     style: {} as CSSStyleDeclaration,
@@ -412,8 +423,8 @@ describe('live PGS/DVB renderers', () => {
 
   test('renders first streaming PGS cue progressively before EOF and avoids duplicate progress events', async () => {
     const originalFetch = globalThis.fetch
-    const firstCue = makeVisiblePgsCue(90_000)
-    const secondCue = pgsEndDisplaySet(360_000)
+    const firstChunk = concatBytes(makeVisiblePgsCue(90_000), pgsEndDisplaySet(360_000))
+    const secondChunk = pgsEndDisplaySet(720_000)
 
     let releaseSecondChunk!: () => void
     const secondChunkGate = new Promise<void>((resolve) => {
@@ -439,13 +450,13 @@ describe('live PGS/DVB renderers', () => {
         async pull(controller) {
           if (step === 0) {
             step = 1
-            controller.enqueue(firstCue)
+            controller.enqueue(firstChunk)
             return
           }
           if (step === 1) {
             step = 2
             await secondChunkGate
-            controller.enqueue(secondCue)
+            controller.enqueue(secondChunk)
             return
           }
           controller.close()
@@ -453,7 +464,7 @@ describe('live PGS/DVB renderers', () => {
       })
       return new Response(stream, {
         status: 200,
-        headers: { 'Content-Length': String(firstCue.byteLength + secondCue.byteLength) }
+        headers: { 'Content-Length': String(firstChunk.byteLength + secondChunk.byteLength) }
       })
     }) as typeof fetch
 
@@ -488,12 +499,237 @@ describe('live PGS/DVB renderers', () => {
       releaseSecondChunk()
       await loadedPromise
       expect(onLoadedCalled).toBe(true)
-      expect(renderer.getMetadata()?.cueCount).toBe(2)
+      expect(renderer.getMetadata()?.cueCount).toBe(3)
       // No duplicate consecutive loadedBytes at the same byte count
       expect(progressLoaded.length).toBeLessThanOrEqual(2)
-      expect(progressLoaded.at(-1)).toBe(firstCue.byteLength + secondCue.byteLength)
+      expect(progressLoaded.at(-1)).toBe(firstChunk.byteLength + secondChunk.byteLength)
     } finally {
       context2d.drawImage = origDraw
+      renderer.dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('does not flash earlier PGS cues while streaming when playback is past the indexed range', async () => {
+    const originalFetch = globalThis.fetch
+    // Pad middle chunks past ChunkCoalescer's 256 KiB batch threshold using O(1)-skipped PGS segments.
+    const filler = new Uint8Array(60_000)
+    const padChunk = (pts90k: number, data: Uint8Array): Uint8Array => {
+      const seg = new Uint8Array(13 + filler.length)
+      seg[0] = 0x50
+      seg[1] = 0x47
+      seg[2] = (pts90k >>> 24) & 0xff
+      seg[3] = (pts90k >>> 16) & 0xff
+      seg[4] = (pts90k >>> 8) & 0xff
+      seg[5] = pts90k & 0xff
+      seg[10] = 0x00
+      seg[11] = (filler.length >>> 8) & 0xff
+      seg[12] = filler.length & 0xff
+      return concatBytes(seg, seg, seg, seg, seg, data)
+    }
+
+    // Back-to-back visible cues without clearing display sets in between.
+    const chunk1 = concatBytes(makeVisiblePgsCue(1 * 90_000), makeVisiblePgsCue(3 * 90_000))
+    const chunk2 = padChunk(10 * 90_000, concatBytes(makeVisiblePgsCue(10 * 90_000), makeVisiblePgsCue(20 * 90_000)))
+    const chunk3 = padChunk(60 * 90_000, concatBytes(makeVisiblePgsCue(60 * 90_000), makeVisiblePgsCue(65 * 90_000)))
+    const chunk4 = makeVisiblePgsCue(120 * 90_000)
+
+    const gates = [0, 1, 2].map(() => {
+      let release!: () => void
+      const promise = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      return { promise, release }
+    })
+
+    const chunkIndexed: number[] = []
+    let notifyIndexed: (() => void) | null = null
+    const waitForCueCount = (target: number) =>
+      new Promise<void>((resolve) => {
+        if ((chunkIndexed.at(-1) ?? 0) >= target) {
+          resolve()
+          return
+        }
+        notifyIndexed = () => {
+          if ((chunkIndexed.at(-1) ?? 0) >= target) {
+            notifyIndexed = null
+            resolve()
+          }
+        }
+      })
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith('https://example.test/')) {
+        return originalFetch(input, init)
+      }
+      let step = 0
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (step === 0) {
+            step = 1
+            controller.enqueue(chunk1)
+            return
+          }
+          if (step === 1) {
+            step = 2
+            await gates[0].promise
+            controller.enqueue(chunk2)
+            return
+          }
+          if (step === 2) {
+            step = 3
+            await gates[1].promise
+            controller.enqueue(chunk3)
+            return
+          }
+          if (step === 3) {
+            step = 4
+            await gates[2].promise
+            controller.enqueue(chunk4)
+            return
+          }
+          controller.close()
+        }
+      })
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: {
+            'Content-Length': String(chunk1.byteLength + chunk2.byteLength + chunk3.byteLength + chunk4.byteLength)
+          }
+        })
+      )
+    }) as typeof fetch
+
+    const video = createVideo()
+    video.currentTime = 60.5
+    drawImageCalls = 0
+    const drawnCueStarts: Array<number | null> = []
+
+    let loadedDone!: () => void
+    const loadedPromise = new Promise<void>((resolve) => {
+      loadedDone = resolve
+    })
+
+    const renderer = new renderers.PgsRenderer({
+      video,
+      subUrl: 'https://example.test/mid-film.sup',
+      backend: 'canvas2d',
+      offscreenRender: false,
+      onEvent: (event) => {
+        if (event.type === 'indexed') {
+          chunkIndexed.push(event.metadata.cueCount)
+          notifyIndexed?.()
+        } else if (event.type === 'cue-change') {
+          drawnCueStarts.push(event.cue?.startTime ?? null)
+        }
+      },
+      onLoaded: () => loadedDone()
+    })
+
+    try {
+      await waitForCueCount(2)
+      expect(drawImageCalls).toBe(0)
+      expect(renderer.getCurrentCueMetadata()).toBeNull()
+
+      gates[0].release()
+      await waitForCueCount(4)
+      expect(drawImageCalls).toBe(0)
+      expect(renderer.getCurrentCueMetadata()).toBeNull()
+
+      // Chunk 3 brackets currentTime (60.5s is in [60s, 65s)): renders cue 4 progressively before EOF.
+      gates[1].release()
+      await waitForCueCount(6)
+      expect(drawImageCalls).toBe(1)
+      expect(renderer.getCurrentCueMetadata()?.startTime).toBe(60_000)
+      expect(drawnCueStarts).toEqual([60_000])
+
+      // Final chunk finishes without redrawing cue 4.
+      gates[2].release()
+      await loadedPromise
+      expect(drawImageCalls).toBe(1)
+      expect(renderer.getMetadata()?.cueCount).toBe(7)
+    } finally {
+      gates.forEach((g) => g.release())
+      renderer.dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('presents the final PGS cue at EOF when playback is after the last timestamp', async () => {
+    const originalFetch = globalThis.fetch
+    const chunk1 = makeVisiblePgsCue(10 * 90_000)
+    const chunk2 = makeVisiblePgsCue(20 * 90_000)
+
+    let releaseSecond!: () => void
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    let chunk1Indexed!: () => void
+    const chunk1IndexedPromise = new Promise<void>((resolve) => {
+      chunk1Indexed = resolve
+    })
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).startsWith('https://example.test/')) {
+        return originalFetch(input, init)
+      }
+      let step = 0
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (step === 0) {
+            step = 1
+            controller.enqueue(chunk1)
+            return
+          }
+          if (step === 1) {
+            step = 2
+            await secondGate
+            controller.enqueue(chunk2)
+            return
+          }
+          controller.close()
+        }
+      })
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: { 'Content-Length': String(chunk1.byteLength + chunk2.byteLength) }
+        })
+      )
+    }) as typeof fetch
+
+    const video = createVideo()
+    video.currentTime = 25
+    drawImageCalls = 0
+
+    let loadedDone!: () => void
+    const loadedPromise = new Promise<void>((resolve) => {
+      loadedDone = resolve
+    })
+
+    const renderer = new renderers.PgsRenderer({
+      video,
+      subUrl: 'https://example.test/after-last.sup',
+      backend: 'canvas2d',
+      offscreenRender: false,
+      onEvent: (event) => {
+        if (event.type === 'indexed' && event.metadata.cueCount >= 1) chunk1Indexed()
+      },
+      onLoaded: () => loadedDone()
+    })
+
+    try {
+      await chunk1IndexedPromise
+      expect(drawImageCalls).toBe(0)
+      expect(renderer.getCurrentCueMetadata()).toBeNull()
+
+      releaseSecond()
+      await loadedPromise
+      expect(drawImageCalls).toBe(1)
+      expect(renderer.getCurrentCueMetadata()?.startTime).toBe(20_000)
+    } finally {
+      releaseSecond()
       renderer.dispose()
       globalThis.fetch = originalFetch
     }
@@ -841,7 +1077,7 @@ describe('live PGS/DVB renderers', () => {
 
   test('disposing mid-stream after progressive first cue aborts cleanly without errors', async () => {
     const originalFetch = globalThis.fetch
-    const firstCue = makeVisiblePgsCue(90_000)
+    const firstChunk = concatBytes(makeVisiblePgsCue(90_000), pgsEndDisplaySet(360_000))
     let streamSignal: AbortSignal | undefined
     let firstPainted!: () => void
     const firstPaintedPromise = new Promise<void>((resolve) => {
@@ -861,7 +1097,7 @@ describe('live PGS/DVB renderers', () => {
         pull(controller) {
           if (!sent) {
             sent = true
-            controller.enqueue(firstCue)
+            controller.enqueue(firstChunk)
             return
           }
           return new Promise<void>((_resolve, reject) => {
@@ -1135,8 +1371,8 @@ describe('live PGS/DVB renderers', () => {
 
   test('worker init failure before chunk 1 transitions worker-offscreen to Canvas2D for progressive TTFC before EOF', async () => {
     const originalFetch = globalThis.fetch
-    const firstCue = makeVisiblePgsCue(90_000)
-    const secondCue = pgsEndDisplaySet(360_000)
+    const firstChunk = concatBytes(makeVisiblePgsCue(90_000), pgsEndDisplaySet(360_000))
+    const secondChunk = pgsEndDisplaySet(720_000)
     let releaseSecond!: () => void
     const secondGate = new Promise<void>((resolve) => {
       releaseSecond = resolve
@@ -1160,13 +1396,13 @@ describe('live PGS/DVB renderers', () => {
         async pull(controller) {
           if (step === 0) {
             step = 1
-            controller.enqueue(firstCue)
+            controller.enqueue(firstChunk)
             return
           }
           if (step === 1) {
             step = 2
             await secondGate
-            controller.enqueue(secondCue)
+            controller.enqueue(secondChunk)
             return
           }
           controller.close()
@@ -1203,7 +1439,7 @@ describe('live PGS/DVB renderers', () => {
 
       releaseSecond()
       await loadedPromise
-      expect(renderer.getMetadata()?.cueCount).toBe(2)
+      expect(renderer.getMetadata()?.cueCount).toBe(3)
     } finally {
       context2d.drawImage = origDraw
       getOrCreateSpy.mockRestore()
