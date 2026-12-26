@@ -165,6 +165,16 @@ export interface SubtitleCueBounds {
   height: number
 }
 
+/** Options for querying cue metadata. */
+export interface SubtitleCueMetadataOptions {
+  /**
+   * When `false`, skip pixel decoding when the cue is not already cached and
+   * return header-level timing/composition metadata (`bounds: null` if uncached).
+   * Defaults to `true` for full trimmed pixel bounds.
+   */
+  includeBounds?: boolean
+}
+
 /** Indexed cue timing and placement metadata. */
 export interface SubtitleCueMetadata {
   index: number
@@ -214,7 +224,9 @@ export interface OpenedSubtitles {
     options?: SubtitleFrameRenderOptions
   ): SubtitleRenderedFrameData | undefined
   /** Get cue metadata for a specific cue index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null
+  getCueMetadata(index: number, options?: SubtitleCueMetadataOptions): SubtitleCueMetadata | null
+  /** Get the cue end time in milliseconds without decoding pixels. */
+  getCueEndTime?(index: number): number
   /** Get the latest non-fatal render issue. */
   getLastRenderIssue(): string | null
   /** Clear parser-side caches. */
@@ -425,6 +437,8 @@ export interface FrameData {
   width: number
   height: number
   compositions: CompositionData[]
+  /** True when WASM already cropped transparent margins from every composition. */
+  preTrimmed?: boolean
 }
 
 /** Metadata describing a worker OffscreenCanvas session. */
@@ -477,9 +491,10 @@ export type WorkerRequest =
     }
   | { type: 'loadVobSubMks'; sessionId: string; subData: ArrayBuffer }
   | { type: 'loadVobSubOnly'; sessionId: string; subData: ArrayBuffer }
-  | { type: 'renderPgsAtIndex'; sessionId: string; index: number }
-  | { type: 'renderDvbAtIndex'; sessionId: string; index: number }
-  | { type: 'renderVobSubAtIndex'; sessionId: string; index: number }
+  | { type: 'renderPgsAtIndex'; sessionId: string; index: number; epoch?: number }
+  | { type: 'renderDvbAtIndex'; sessionId: string; index: number; epoch?: number }
+  | { type: 'renderVobSubAtIndex'; sessionId: string; index: number; epoch?: number }
+  | { type: 'setSessionEpoch'; sessionId: string; epoch: number }
   | { type: 'findPgsIndex'; sessionId: string; timeMs: number }
   | { type: 'findDvbIndex'; sessionId: string; timeMs: number }
   | { type: 'findVobSubIndex'; sessionId: string; timeMs: number }
@@ -504,6 +519,7 @@ export type WorkerRequest =
       sessionId: string
       format: SubtitleFormatName
       index: number
+      epoch?: number
       canvasWidth: number
       canvasHeight: number
       displaySettings: WorkerOffscreenDisplaySettings
@@ -562,15 +578,16 @@ export type WorkerResponse =
       refinedIndices: Uint32Array
       refinedEndTimes: Float64Array
     }
-  | { type: 'pgsFrame'; frame: FrameData | null; renderIssue?: string }
-  | { type: 'dvbFrame'; frame: FrameData | null; renderIssue?: string }
-  | { type: 'vobSubFrame'; frame: FrameData | null; renderIssue?: string }
+  | { type: 'pgsFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
+  | { type: 'dvbFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
+  | { type: 'vobSubFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
+  | { type: 'epochSet' }
   | { type: 'pgsIndex'; index: number }
   | { type: 'dvbIndex'; index: number }
   | { type: 'vobSubIndex'; index: number }
   | { type: 'pgsTimestamps'; timestamps: Float64Array }
   | { type: 'dvbTimestamps'; timestamps: Float64Array }
-  | { type: 'vobSubTimestamps'; timestamps: Float64Array }
+  | { type: 'vobSubTimestamps'; timestamps: Float64Array; endTimestamps?: Float64Array }
   | { type: 'cleared' }
   | { type: 'disposed' }
   | { type: 'debandSet' }
@@ -583,6 +600,7 @@ export type WorkerResponse =
       status: WorkerOffscreenPresentStatus
       /** True only when the worker presentation infrastructure is unusable. */
       fatal?: boolean
+      skipped?: boolean
       renderIssue?: string
       width?: number
       height?: number

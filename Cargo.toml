@@ -37,7 +37,7 @@ libbitsub-core = { version = "1.13.3", path = "crates/core", default-features = 
 wasm-bindgen-test = "0.3.72"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

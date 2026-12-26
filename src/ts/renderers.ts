@@ -49,6 +49,7 @@ import {
   createWorkerSessionId,
   createWorkerState,
   detectSubtitleFormat,
+  getCachedFrame,
   getSubtitleBounds,
   isMksSource,
   setCacheLimit as applyCacheLimit,
@@ -114,6 +115,33 @@ interface OffscreenFrameMetadata {
   compositionCount: number
 }
 
+interface WorkerRenderDispatchResult {
+  frame: SubtitleData | null
+  renderIssue: string | null
+  skipped?: boolean
+}
+
+type WorkerRenderDispatcher = (index: number, epoch: number) => Promise<WorkerRenderDispatchResult>
+
+interface QueuedUrgentWorkerRender {
+  index: number
+  generation: number
+  promise: Promise<SubtitleData | null>
+  resolve: (frame: SubtitleData | null) => void
+  dispatchWorker: WorkerRenderDispatcher
+}
+
+interface QueuedOffscreenPresent {
+  time: number
+  index: number
+  token: number
+  epoch: number
+  sessionId: string
+  canvasWidth: number
+  canvasHeight: number
+  displaySettings: SubtitleDisplaySettings
+}
+
 function createTransferableBuffer(data: Uint8Array, preserveSource: boolean): ArrayBuffer {
   if (
     !preserveSource &&
@@ -174,7 +202,7 @@ abstract class BaseVideoSubtitleRenderer {
   private readonly devicePixelRatioCap: number | null
   private readonly backendOption: SubtitleRendererBackend | 'auto'
   protected ctx: CanvasRenderingContext2D | null = null
-  private frameScheduler: VideoFrameScheduler | null = null
+  protected frameScheduler: VideoFrameScheduler | null = null
   protected isLoaded: boolean = false
   protected lastRenderedIndex: number = -1
   protected lastRenderedTime: number = -1
@@ -196,15 +224,24 @@ abstract class BaseVideoSubtitleRenderer {
   protected prefetchBefore: number = 0
   protected prefetchAfter: number = 0
   protected streamingLoad: boolean = true
-  protected rangeRequests: boolean = true
+  protected rangeRequests: boolean = false
+  protected allowRangeResume: boolean = true
   protected maxSubtitleBytes?: number
+  private hasEmittedLoaded = false
   /** Aborted on dispose to cancel in-flight subtitle downloads. */
-  private readonly lifecycle = new AbortController()
+  protected readonly lifecycle = new AbortController()
   protected onEvent?: (event: SubtitleRendererEvent) => void
   protected onWarning?: (warning: SubtitleDiagnosticWarning) => void
   protected currentRendererBackend: SubtitleRendererBackend | null = null
-  protected readonly debug: boolean
+  protected debug: boolean
   protected lastRenderInfo: SubtitleLastRenderInfo | null = null
+  protected lastDirtyRect: { x: number; y: number; width: number; height: number } | null = null
+  protected canvasNeedsFullClear = true
+  private canvasSizedOnce = false
+  private lastCanvasStyleLeft = ''
+  private lastCanvasStyleTop = ''
+  private lastCanvasStyleWidth = ''
+  private lastCanvasStyleHeight = ''
 
   private loadedMetadataHandler: (() => void) | null = null
   private seekedHandler: (() => void) | null = null
@@ -222,6 +259,10 @@ abstract class BaseVideoSubtitleRenderer {
   protected useWebGL2: boolean = false
   protected onWebGL2Fallback?: () => void
 
+  private static readonly RENDER_TIME_WINDOW = 60
+  private static readonly OFFSCREEN_METADATA_CACHE_LIMIT = 256
+  private static readonly PREFETCH_BATCH_SIZE = 4
+
   protected readonly offscreenRenderOption: boolean
   protected readonly frameAwareSync: boolean
   protected pendingWorkerOffscreen = false
@@ -229,6 +270,14 @@ abstract class BaseVideoSubtitleRenderer {
   protected canvasPixelWidth = 1
   protected canvasPixelHeight = 1
   private presentationToken = 0
+  protected seekGeneration = 0
+  protected prefetchToken = 0
+  private urgentRenderInFlight = false
+  private queuedUrgentRender: QueuedUrgentWorkerRender | null = null
+  private activePrefetchCount = 0
+  private pendingSessionEpochSync = false
+  private offscreenPresentInFlight = false
+  private queuedOffscreenPresent: QueuedOffscreenPresent | null = null
   private offscreenAttachPromise: Promise<void> | null = null
   private offscreenTransferPending = false
   private offscreenFrameMetadata = new Map<number, OffscreenFrameMetadata>()
@@ -239,9 +288,12 @@ abstract class BaseVideoSubtitleRenderer {
   protected perfStats = {
     framesRendered: 0,
     framesDropped: 0,
-    renderTimes: [] as number[],
+    renderTimes: new Float64Array(BaseVideoSubtitleRenderer.RENDER_TIME_WINDOW),
+    renderTimeCount: 0,
+    renderTimeHead: 0,
     lastRenderTime: 0,
     fpsTimestamps: [] as number[],
+    fpsHead: 0,
     lastFrameTime: 0
   }
 
@@ -272,13 +324,25 @@ abstract class BaseVideoSubtitleRenderer {
     this.prefetchBefore = Math.max(0, Math.floor(options.prefetchWindow?.before ?? 0))
     this.prefetchAfter = Math.max(0, Math.floor(options.prefetchWindow?.after ?? 0))
     this.streamingLoad = options.streamingLoad !== false
-    this.rangeRequests = options.rangeRequests !== false
+    this.rangeRequests = options.rangeRequests === true
+    this.allowRangeResume = options.rangeRequests !== false
     this.maxSubtitleBytes = options.maxSubtitleBytes
   }
 
   /** Fetch options bound to this renderer's lifetime and download budget. */
-  protected fetchOptions(preferRange: boolean, onProgress?: (progress: AssetFetchProgress) => void): AssetFetchOptions {
-    return { preferRange, onProgress, signal: this.lifecycle.signal, maxBytes: this.maxSubtitleBytes }
+  protected fetchOptions(
+    preferRange: boolean,
+    onProgress?: (progress: AssetFetchProgress) => void,
+    extra?: Partial<AssetFetchOptions>
+  ): AssetFetchOptions {
+    return {
+      preferRange,
+      allowResume: this.allowRangeResume,
+      onProgress,
+      signal: this.lifecycle.signal,
+      maxBytes: this.maxSubtitleBytes,
+      ...extra
+    }
   }
 
   /** AbortSignal tied to this renderer's lifetime (aborted on dispose). */
@@ -395,19 +459,40 @@ abstract class BaseVideoSubtitleRenderer {
     return this.cacheLimit
   }
 
+  private evictExpiredFpsTimestamps(now: number): void {
+    const ts = this.perfStats.fpsTimestamps
+    let head = this.perfStats.fpsHead
+    const len = ts.length
+    while (head < len && now - ts[head] >= 1000) {
+      head++
+    }
+    this.perfStats.fpsHead = head
+    if (head > 0 && (head === len || (head >= 64 && head * 2 >= len))) {
+      this.perfStats.fpsTimestamps = head === len ? [] : ts.slice(head)
+      this.perfStats.fpsHead = 0
+    }
+  }
+
   /** Get base stats common to all renderers */
   protected getBaseStats(): Omit<
     SubtitleRendererStats,
     'usingWorker' | 'cachedFrames' | 'pendingRenders' | 'totalEntries'
   > {
     const now = performance.now()
-    // Clean up old FPS timestamps (keep last second)
-    this.perfStats.fpsTimestamps = this.perfStats.fpsTimestamps.filter((t) => now - t < 1000)
+    this.evictExpiredFpsTimestamps(now)
 
     const renderTimes = this.perfStats.renderTimes
-    const avgRenderTime = renderTimes.length > 0 ? renderTimes.reduce((a, b) => a + b, 0) / renderTimes.length : 0
-    const maxRenderTime = renderTimes.length > 0 ? Math.max(...renderTimes) : 0
-    const minRenderTime = renderTimes.length > 0 ? Math.min(...renderTimes) : 0
+    const count = this.perfStats.renderTimeCount
+    let sum = 0
+    let maxRenderTime = 0
+    let minRenderTime = count > 0 ? Number.POSITIVE_INFINITY : 0
+    for (let i = 0; i < count; i++) {
+      const value = renderTimes[i]
+      sum += value
+      if (value > maxRenderTime) maxRenderTime = value
+      if (value < minRenderTime) minRenderTime = value
+    }
+    const avgRenderTime = count > 0 ? sum / count : 0
 
     return {
       framesRendered: this.perfStats.framesRendered,
@@ -416,7 +501,7 @@ abstract class BaseVideoSubtitleRenderer {
       maxRenderTime: Math.round(maxRenderTime * 100) / 100,
       minRenderTime: Math.round(minRenderTime * 100) / 100,
       lastRenderTime: Math.round(this.perfStats.lastRenderTime * 100) / 100,
-      renderFps: this.perfStats.fpsTimestamps.length,
+      renderFps: this.perfStats.fpsTimestamps.length - this.perfStats.fpsHead,
       currentIndex: this.lastRenderedIndex,
       syncMode: this.getSynchronizationMode()
     }
@@ -428,38 +513,71 @@ abstract class BaseVideoSubtitleRenderer {
     return supportsFrameAwareSync(this.video, this.frameAwareSync) ? 'video-frame' : 'animation-frame'
   }
 
+  /** Update prefetch window around the active cue in-place. */
+  setPrefetchWindow(window?: { before?: number; after?: number }): void {
+    this.prefetchBefore = Math.max(0, Math.floor(window?.before ?? 0))
+    this.prefetchAfter = Math.max(0, Math.floor(window?.after ?? 0))
+  }
+
+  /** Enable or disable debug diagnostics capture in-place. */
+  setDebug(debug: boolean): void {
+    this.debug = Boolean(debug)
+  }
+
   /** Set display settings and force re-render */
   setDisplaySettings(settings: Partial<SubtitleDisplaySettings>): void {
-    const nextSettings = {
-      ...this.displaySettings,
-      ...settings
+    const prev = this.displaySettings
+    const scale = Math.max(0.1, Math.min(3.0, settings.scale ?? prev.scale))
+    const rawAspect = settings.aspectMode ?? prev.aspectMode
+    const aspectMode =
+      rawAspect === 'stretch' || rawAspect === 'contain' || rawAspect === 'cover'
+        ? rawAspect
+        : DEFAULT_DISPLAY_SETTINGS.aspectMode
+    const verticalOffset = Math.max(-50, Math.min(50, settings.verticalOffset ?? prev.verticalOffset))
+    const horizontalOffset = Math.max(-50, Math.min(50, settings.horizontalOffset ?? prev.horizontalOffset))
+    const horizontalAlign = settings.horizontalAlign ?? prev.horizontalAlign
+    const bottomPadding = Math.max(0, Math.min(50, settings.bottomPadding ?? prev.bottomPadding))
+    const safeArea = Math.max(0, Math.min(25, settings.safeArea ?? prev.safeArea))
+    const opacity = Math.max(0, Math.min(1, settings.opacity ?? prev.opacity))
+
+    if (
+      scale === prev.scale &&
+      aspectMode === prev.aspectMode &&
+      verticalOffset === prev.verticalOffset &&
+      horizontalOffset === prev.horizontalOffset &&
+      horizontalAlign === prev.horizontalAlign &&
+      bottomPadding === prev.bottomPadding &&
+      safeArea === prev.safeArea &&
+      opacity === prev.opacity
+    ) {
+      return
     }
 
-    nextSettings.scale = Math.max(0.1, Math.min(3.0, nextSettings.scale))
-    if (!['stretch', 'contain', 'cover'].includes(nextSettings.aspectMode)) {
-      nextSettings.aspectMode = DEFAULT_DISPLAY_SETTINGS.aspectMode
+    this.displaySettings = {
+      scale,
+      aspectMode,
+      verticalOffset,
+      horizontalOffset,
+      horizontalAlign,
+      bottomPadding,
+      safeArea,
+      opacity
     }
-    nextSettings.verticalOffset = Math.max(-50, Math.min(50, nextSettings.verticalOffset))
-    nextSettings.horizontalOffset = Math.max(-50, Math.min(50, nextSettings.horizontalOffset))
-    nextSettings.bottomPadding = Math.max(0, Math.min(50, nextSettings.bottomPadding))
-    nextSettings.safeArea = Math.max(0, Math.min(25, nextSettings.safeArea))
-    nextSettings.opacity = Math.max(0, Math.min(1, nextSettings.opacity))
 
-    const changed = JSON.stringify(nextSettings) !== JSON.stringify(this.displaySettings)
-    this.displaySettings = nextSettings
-
-    // Force re-render if settings changed
-    if (changed) {
-      this.invalidatePresentation()
-      this.lastRenderedIndex = -1
-      this.lastRenderedTime = -1
-      this.renderPausedFrame()
-    }
+    // Force re-render when settings changed
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
+    this.invalidatePresentation()
+    this.lastRenderedIndex = -1
+    this.lastRenderedTime = -1
+    this.renderPausedFrame()
   }
 
   /** Reset display settings to defaults */
   resetDisplaySettings(): void {
     this.displaySettings = { ...DEFAULT_DISPLAY_SETTINGS }
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
     this.invalidatePresentation()
     this.lastRenderedIndex = -1
     this.lastRenderedTime = -1
@@ -487,8 +605,26 @@ abstract class BaseVideoSubtitleRenderer {
     }
   }
 
-  /** Re-run cue selection after a live stream mutation. */
+  /** Optional cue end-time lookup (ms) used to avoid unnecessary metadata rebuilds on live appends. */
+  protected getCueEndTime(_index: number): number | null {
+    return null
+  }
+
+  /** Re-run cue selection after a live stream mutation only if the active cue at currentTime changed. */
   protected refreshStreamPresentation(): void {
+    if (this.disposed || !this.isLoaded) return
+    const currentTime = this.video.currentTime + this.timeOffset
+    const nextIndex = this.findCurrentIndex(currentTime)
+    if (nextIndex === this.lastRenderedIndex) {
+      if (nextIndex >= 0 && this.currentCueMetadata) {
+        const nextEndTime = this.getCueEndTime(nextIndex)
+        if (nextEndTime !== null && nextEndTime !== this.currentCueMetadata.endTime) {
+          const updated = this.buildCueMetadata(nextIndex)
+          if (updated) this.currentCueMetadata = updated
+        }
+      }
+      return
+    }
     this.invalidatePresentation()
     this.lastRenderedIndex = -1
     this.lastRenderedTime = -1
@@ -498,6 +634,7 @@ abstract class BaseVideoSubtitleRenderer {
   /** Clear the currently presented cue after a live stream reset. */
   protected clearStreamPresentation(): void {
     this.invalidatePresentation()
+    this.queuedOffscreenPresent = null
     this.lastSynchronizedTime = null
     this.lastRenderedIndex = -1
     this.lastRenderedTime = -1
@@ -505,6 +642,8 @@ abstract class BaseVideoSubtitleRenderer {
     this.lastCueIndex = null
     this.currentCueMetadata = null
     this.lastRenderInfo = null
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
     this.offscreenFrameMetadata.clear()
 
     const state = this.getWorkerRendererState()
@@ -523,10 +662,10 @@ abstract class BaseVideoSubtitleRenderer {
 
   /** Initialize the renderer. */
   protected async init(): Promise<void> {
-    await initWasm()
+    await Promise.resolve()
     if (this.disposed) return
     this.createCanvas()
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await Promise.resolve()
     if (this.disposed) return
     await this.loadSubtitles()
     // Loading may have created parsers or worker sessions after dispose() ran;
@@ -535,6 +674,82 @@ abstract class BaseVideoSubtitleRenderer {
     await this.ensureWorkerOffscreenAttached()
     if (this.disposed) return this.dispose()
     this.startRenderLoop()
+  }
+
+  /** Start presentation as soon as the first streaming cues are indexed without waiting for EOF. */
+  protected activateProgressivePresentation(): void {
+    if (this.disposed || !this.canvas) return
+    if (this.pendingWorkerOffscreen) {
+      const state = this.getWorkerRendererState()
+      if (state.useWorker && state.workerReady && state.sessionId) {
+        void this.ensureWorkerOffscreenAttached().then(() => {
+          if (!this.disposed) this.startRenderLoop()
+        })
+        return
+      }
+      if (!state.useWorker) {
+        // Worker already fell back to main-thread rendering: immediately transition
+        // pending worker-offscreen to Canvas2D so first cues paint before EOF.
+        void this.ensureWorkerOffscreenAttached()
+        if (!this.disposed) this.startRenderLoop()
+        return
+      }
+      return
+    }
+    if (!this.offscreenTransferPending) {
+      this.startRenderLoop()
+    }
+  }
+
+  /**
+   * Clean up partial progressive presentation state before retrying with a full-buffer fallback.
+   * Recreates a transferred OffscreenCanvas element so the replacement session or main-thread
+   * Canvas2D fallback can present cleanly without touching a detached canvas.
+   */
+  protected resetProgressiveStateForFallback(workerFailed: boolean): void {
+    this.invalidatePresentation()
+    this.cancelSeekWork()
+    this.isLoaded = false
+    this.lastRenderedIndex = -1
+    this.lastRenderedTime = -1
+    this.lastRenderedData = null
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
+    this.offscreenFrameMetadata.clear()
+
+    if (!this.useWorkerOffscreen && !this.offscreenTransferPending) {
+      if (workerFailed && this.pendingWorkerOffscreen) {
+        this.pendingWorkerOffscreen = false
+        this.initCanvas2D()
+        this.updateCanvasSize()
+      }
+      return
+    }
+
+    const state = this.getWorkerRendererState()
+    if (state.sessionId) {
+      sendToWorker({ type: 'detachOffscreenCanvas', sessionId: state.sessionId }).catch(() => {})
+    }
+    this.useWorkerOffscreen = false
+    this.offscreenTransferPending = false
+    this.offscreenAttachPromise = null
+
+    if (this.disposed) return
+
+    if (workerFailed || !state.useWorker) {
+      this.pendingWorkerOffscreen = false
+      this.recreateCanvasForMainThreadFallback()
+    } else if (this.ownsCanvas) {
+      // A canvas transferred via transferControlToOffscreen() cannot be transferred twice;
+      // replace it with a fresh owned canvas so the replacement worker session can attach.
+      this.removeOwnedCanvas()
+      this.canvas = document.createElement('canvas')
+      this.ownsCanvas = true
+      this.canvasSizedOnce = false
+      this.mountOverlayCanvas(this.canvas)
+      this.pendingWorkerOffscreen = true
+      this.updateCanvasSize()
+    }
   }
 
   protected shouldPreferWorkerOffscreen(): boolean {
@@ -647,7 +862,6 @@ abstract class BaseVideoSubtitleRenderer {
       this.lastRenderedTime = -1
       this.lastSynchronizedTime = null
       this.lastRenderedData = null
-      this.offscreenFrameMetadata.clear()
       this.onSeek()
       this.renderPausedFrame()
     }
@@ -714,7 +928,7 @@ abstract class BaseVideoSubtitleRenderer {
         throw new Error('Worker OffscreenCanvas attach failed')
       }
       if (this.disposed) {
-        await sendToWorker({ type: 'detachOffscreenCanvas', sessionId })
+        await sendToWorker({ type: 'detachOffscreenCanvas', sessionId }).catch(() => {})
         return
       }
 
@@ -727,6 +941,7 @@ abstract class BaseVideoSubtitleRenderer {
         width: this.canvasPixelWidth,
         height: this.canvasPixelHeight
       })
+      if (this.disposed) return
     } catch (error) {
       this.offscreenTransferPending = false
       this.useWorkerOffscreen = false
@@ -750,6 +965,7 @@ abstract class BaseVideoSubtitleRenderer {
     this.removeOwnedCanvas()
     this.canvas = document.createElement('canvas')
     this.ownsCanvas = true
+    this.canvasSizedOnce = false
     this.mountOverlayCanvas(this.canvas)
     this.initCanvas2D()
     this.updateCanvasSize()
@@ -766,6 +982,8 @@ abstract class BaseVideoSubtitleRenderer {
     this.invalidatePresentation()
     this.useWorkerOffscreen = false
     this.pendingWorkerOffscreen = false
+    this.offscreenPresentInFlight = false
+    this.queuedOffscreenPresent = null
     this.offscreenFrameMetadata.clear()
     if (state.sessionId) {
       sendToWorker({ type: 'detachOffscreenCanvas', sessionId: state.sessionId }).catch(() => {})
@@ -786,7 +1004,23 @@ abstract class BaseVideoSubtitleRenderer {
   }
 
   protected getOffscreenFrameMetadata(index: number): OffscreenFrameMetadata | null {
-    return this.offscreenFrameMetadata.get(index) ?? null
+    if (!this.offscreenFrameMetadata.has(index)) return null
+    const value = this.offscreenFrameMetadata.get(index)!
+    this.offscreenFrameMetadata.delete(index)
+    this.offscreenFrameMetadata.set(index, value)
+    return value
+  }
+
+  protected setOffscreenFrameMetadata(index: number, meta: OffscreenFrameMetadata): void {
+    if (this.offscreenFrameMetadata.has(index)) {
+      this.offscreenFrameMetadata.delete(index)
+    }
+    this.offscreenFrameMetadata.set(index, meta)
+    while (this.offscreenFrameMetadata.size > BaseVideoSubtitleRenderer.OFFSCREEN_METADATA_CACHE_LIMIT) {
+      const oldestKey = this.offscreenFrameMetadata.keys().next().value
+      if (oldestKey === undefined) break
+      this.offscreenFrameMetadata.delete(oldestKey)
+    }
   }
 
   protected clearOffscreenFrameMetadata(): void {
@@ -806,9 +1040,10 @@ abstract class BaseVideoSubtitleRenderer {
     }
   }
 
-  protected setParserMetadata(metadata: SubtitleParserMetadata | null): void {
+  protected setParserMetadata(metadata: SubtitleParserMetadata | null, emitLoaded = true): void {
     this.parserMetadata = metadata
-    if (metadata) {
+    if (metadata && emitLoaded && !this.hasEmittedLoaded) {
+      this.hasEmittedLoaded = true
       this.emitEvent({ type: 'loaded', format: this.format, metadata })
     }
   }
@@ -818,6 +1053,7 @@ abstract class BaseVideoSubtitleRenderer {
   }
 
   protected emitCacheChange(cachedFrames: number, pendingRenders: number): void {
+    if (!this.onEvent) return
     this.emitEvent({ type: 'cache-change', cachedFrames, pendingRenders, cacheLimit: this.cacheLimit })
   }
 
@@ -933,6 +1169,8 @@ abstract class BaseVideoSubtitleRenderer {
   private initCanvas2D(): void {
     if (this.disposed || !this.canvas) return
     this.ctx = this.canvas.getContext('2d')
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
     this.useWebGPU = false
     this.useWebGL2 = false
     this.emitRendererBackend('canvas2d')
@@ -958,23 +1196,23 @@ abstract class BaseVideoSubtitleRenderer {
     return this.devicePixelRatioCap === null ? devicePixelRatio : Math.min(devicePixelRatio, this.devicePixelRatioCap)
   }
 
-  private getCanvasMountOffset(): { x: number; y: number } {
+  private getCanvasMountOffset(videoRect?: DOMRect): { x: number; y: number } {
     if (!this.overlayContainer) return { x: 0, y: 0 }
 
     const containerElement = this.getContainerElement(this.overlayContainer)
     if (typeof containerElement.getBoundingClientRect !== 'function') return { x: 0, y: 0 }
 
-    const videoRect = this.video.getBoundingClientRect()
+    const rect = videoRect ?? this.video.getBoundingClientRect()
     const containerRect = containerElement.getBoundingClientRect()
     return {
-      x: (videoRect.left ?? videoRect.x) - (containerRect.left ?? containerRect.x),
-      y: (videoRect.top ?? videoRect.y) - (containerRect.top ?? containerRect.y)
+      x: (rect.left ?? rect.x) - (containerRect.left ?? containerRect.x),
+      y: (rect.top ?? rect.y) - (containerRect.top ?? containerRect.y)
     }
   }
 
   /** Calculate the actual video content bounds, accounting for letterboxing/pillarboxing */
-  protected getVideoContentBounds(): { x: number; y: number; width: number; height: number } {
-    const rect = this.video.getBoundingClientRect()
+  protected getVideoContentBounds(videoRect?: DOMRect): { x: number; y: number; width: number; height: number } {
+    const rect = videoRect ?? this.video.getBoundingClientRect()
     const videoWidth = this.video.videoWidth || rect.width
     const videoHeight = this.video.videoHeight || rect.height
 
@@ -1014,24 +1252,63 @@ abstract class BaseVideoSubtitleRenderer {
   protected updateCanvasSize(): void {
     if (!this.canvas) return
 
-    const bounds = this.getVideoContentBounds()
+    // Read video layout once and share it across bounds & mount-offset calculations.
+    const videoRect = this.video.getBoundingClientRect()
+    const bounds = this.getVideoContentBounds(videoRect)
     const width = bounds.width > 0 ? bounds.width : this.video.videoWidth || 1920
     const height = bounds.height > 0 ? bounds.height : this.video.videoHeight || 1080
 
     const pixelRatio = this.getDevicePixelRatio()
     const pixelWidth = Math.max(1, width * pixelRatio)
     const pixelHeight = Math.max(1, height * pixelRatio)
+
+    const mountOffset = this.getCanvasMountOffset(videoRect)
+    const styleLeft = `${mountOffset.x + bounds.x}px`
+    const styleTop = `${mountOffset.y + bounds.y}px`
+    const styleWidth = `${bounds.width}px`
+    const styleHeight = `${bounds.height}px`
+
+    const offscreenMode = this.useWorkerOffscreen || this.pendingWorkerOffscreen || this.offscreenTransferPending
+    const pixelSizeChanged =
+      !this.canvasSizedOnce ||
+      pixelWidth !== this.canvasPixelWidth ||
+      pixelHeight !== this.canvasPixelHeight ||
+      (!offscreenMode && (this.canvas.width !== pixelWidth || this.canvas.height !== pixelHeight))
+
+    const styleChanged =
+      !this.canvasSizedOnce ||
+      styleLeft !== this.lastCanvasStyleLeft ||
+      styleTop !== this.lastCanvasStyleTop ||
+      styleWidth !== this.lastCanvasStyleWidth ||
+      styleHeight !== this.lastCanvasStyleHeight
+
+    if (!pixelSizeChanged && !styleChanged) {
+      return
+    }
+
+    this.canvasSizedOnce = true
+
+    if (styleChanged) {
+      this.canvas.style.left = styleLeft
+      this.canvas.style.top = styleTop
+      this.canvas.style.width = styleWidth
+      this.canvas.style.height = styleHeight
+      this.lastCanvasStyleLeft = styleLeft
+      this.lastCanvasStyleTop = styleTop
+      this.lastCanvasStyleWidth = styleWidth
+      this.lastCanvasStyleHeight = styleHeight
+    }
+
+    if (!pixelSizeChanged) {
+      return
+    }
+
     this.canvasPixelWidth = pixelWidth
     this.canvasPixelHeight = pixelHeight
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
 
-    // Position canvas to match video content area
-    const mountOffset = this.getCanvasMountOffset()
-    this.canvas.style.left = `${mountOffset.x + bounds.x}px`
-    this.canvas.style.top = `${mountOffset.y + bounds.y}px`
-    this.canvas.style.width = `${bounds.width}px`
-    this.canvas.style.height = `${bounds.height}px`
-
-    if (this.useWorkerOffscreen || this.pendingWorkerOffscreen || this.offscreenTransferPending) {
+    if (offscreenMode) {
       const state = this.getWorkerRendererState()
       if (this.useWorkerOffscreen && state.sessionId && state.workerReady) {
         sendToWorker({
@@ -1065,7 +1342,7 @@ abstract class BaseVideoSubtitleRenderer {
   protected abstract renderAtTime(time: number): SubtitleData | undefined
   protected abstract findCurrentIndex(time: number): number
   protected abstract renderAtIndex(index: number): SubtitleData | undefined
-  protected abstract buildCueMetadata(index: number): SubtitleCueMetadata | null
+  protected abstract buildCueMetadata(index: number, frameData?: SubtitleData | null): SubtitleCueMetadata | null
   protected abstract getWorkerRendererState(): WorkerRendererState
 
   /** Check if a render is pending for the given index (async loading in progress) */
@@ -1073,7 +1350,8 @@ abstract class BaseVideoSubtitleRenderer {
 
   /** Start the render loop. */
   protected startRenderLoop(): void {
-    if (!this.useWorkerOffscreen) {
+    if (this.disposed || this.frameScheduler) return
+    if (!this.useWorkerOffscreen && !this.pendingWorkerOffscreen && !this.offscreenTransferPending) {
       this.tempCanvas = document.createElement('canvas')
       this.tempCtx = this.tempCanvas.getContext('2d')
     }
@@ -1081,7 +1359,9 @@ abstract class BaseVideoSubtitleRenderer {
     this.frameScheduler = new VideoFrameScheduler(this.video, this.frameAwareSync, (tick) =>
       this.renderSynchronizedFrame(tick)
     )
-    this.renderPausedFrame()
+    if (!this.pendingWorkerOffscreen && !this.offscreenTransferPending) {
+      this.renderPausedFrame()
+    }
     this.frameScheduler.start()
   }
 
@@ -1113,6 +1393,7 @@ abstract class BaseVideoSubtitleRenderer {
     const currentIndex = this.findCurrentIndex(currentTime)
     if (currentIndex === this.lastRenderedIndex) return
 
+    this.prefetchToken++
     const cacheHit =
       !this.useWorkerOffscreen && currentIndex >= 0 && this.getWorkerRendererState().frameCache.has(currentIndex)
     const workerOffscreenPresent = this.useWorkerOffscreen
@@ -1135,25 +1416,33 @@ abstract class BaseVideoSubtitleRenderer {
       this.emitWarning(outcome.warning)
     }
 
-    const cue = currentIndex >= 0 ? this.buildCueMetadata(currentIndex) : null
+    const cue =
+      currentIndex >= 0
+        ? this.buildCueMetadata(currentIndex, outcome.status === 'pending' ? undefined : outcome.data)
+        : null
     this.emitCueChange(cue)
-    this.recordLastRenderInfo({
-      time: currentTime,
-      index: currentIndex,
-      status: outcome.status,
-      backend: this.currentRendererBackend,
-      usingWorker: this.getCacheStats().usingWorker,
-      cacheHit,
-      renderDuration: Math.round(renderTime * 100) / 100,
-      frameWidth: outcome.data?.width ?? null,
-      frameHeight: outcome.data?.height ?? null,
-      compositionCount: outcome.data?.compositionData.length ?? 0,
-      cue,
-      cache: this.getCacheStats(),
-      capturedAt: endTime
-    })
-    this.emitEvent({ type: 'stats', stats: this.getStats() })
-    if (currentIndex >= 0 && (this.prefetchBefore > 0 || this.prefetchAfter > 0)) {
+    if (this.debug) {
+      const cacheStats = this.getCacheStats()
+      this.recordLastRenderInfo({
+        time: currentTime,
+        index: currentIndex,
+        status: outcome.status,
+        backend: this.currentRendererBackend,
+        usingWorker: cacheStats.usingWorker,
+        cacheHit,
+        renderDuration: Math.round(renderTime * 100) / 100,
+        frameWidth: outcome.data?.width ?? null,
+        frameHeight: outcome.data?.height ?? null,
+        compositionCount: outcome.data?.compositionData.length ?? 0,
+        cue,
+        cache: cacheStats,
+        capturedAt: endTime
+      })
+    }
+    if (this.onEvent) {
+      this.emitEvent({ type: 'stats', stats: this.getStats() })
+    }
+    if (currentIndex >= 0 && outcome.status !== 'pending' && (this.prefetchBefore > 0 || this.prefetchAfter > 0)) {
       const prefetch = (this as unknown as { prefetchAroundTime?: (time: number) => Promise<void> }).prefetchAroundTime
       prefetch?.call(this, currentTime).catch(() => {})
     }
@@ -1188,14 +1477,270 @@ abstract class BaseVideoSubtitleRenderer {
     )
   }
 
+  protected cancelQueuedUrgentRender(): void {
+    const queued = this.queuedUrgentRender
+    if (!queued) return
+    this.queuedUrgentRender = null
+    const state = this.getWorkerRendererState()
+    if (state.pendingRenders.get(queued.index) === queued.promise) {
+      state.pendingRenders.delete(queued.index)
+    }
+    queued.resolve(null)
+  }
+
+  private scheduleSessionEpochSync(): void {
+    if (this.pendingSessionEpochSync || this.disposed) return
+    const state = this.getWorkerRendererState()
+    if (!state.useWorker || !state.workerReady || !state.sessionId) return
+    this.pendingSessionEpochSync = true
+    queueMicrotask(() => {
+      this.pendingSessionEpochSync = false
+      if (this.disposed) return
+      const currentState = this.getWorkerRendererState()
+      if (!currentState.useWorker || !currentState.workerReady || !currentState.sessionId) return
+      sendToWorker({
+        type: 'setSessionEpoch',
+        sessionId: currentState.sessionId,
+        epoch: this.seekGeneration
+      }).catch(() => {})
+    })
+  }
+
+  /**
+   * Cancel pending worker/prefetch work on seek, reset, or settings change
+   * without wiping the LRU frame cache.
+   */
+  protected cancelSeekWork(): void {
+    this.seekGeneration++
+    this.prefetchToken++
+    this.queuedOffscreenPresent = null
+    this.cancelQueuedUrgentRender()
+
+    const state = this.getWorkerRendererState()
+    const hadPending = state.pendingRenders.size > 0
+    if (hadPending) {
+      state.pendingRenders.clear()
+      this.emitCacheChange(state.frameCache.size, 0)
+    }
+
+    if (this.urgentRenderInFlight || this.offscreenPresentInFlight || this.activePrefetchCount > 0) {
+      this.scheduleSessionEpochSync()
+    }
+  }
+
+  protected requestUrgentWorkerRender(
+    index: number,
+    dispatchWorker: WorkerRenderDispatcher
+  ): Promise<SubtitleData | null> {
+    const state = this.getWorkerRendererState()
+    const existing = state.pendingRenders.get(index)
+    if (existing) {
+      this.watchPendingRender(index, existing)
+      return existing
+    }
+
+    const generation = this.seekGeneration
+
+    if (this.urgentRenderInFlight) {
+      this.cancelQueuedUrgentRender()
+
+      let resolveQueued!: (frame: SubtitleData | null) => void
+      const queuedPromise = new Promise<SubtitleData | null>((resolve) => {
+        resolveQueued = resolve
+      })
+      this.queuedUrgentRender = {
+        index,
+        generation,
+        promise: queuedPromise,
+        resolve: resolveQueued,
+        dispatchWorker
+      }
+      state.pendingRenders.set(index, queuedPromise)
+      this.emitCacheChange(state.frameCache.size, state.pendingRenders.size)
+      this.watchPendingRender(index, queuedPromise)
+      return queuedPromise
+    }
+
+    const renderPromise = this.dispatchUrgentWorkerRender(index, generation, dispatchWorker)
+    this.watchPendingRender(index, renderPromise)
+    return renderPromise
+  }
+
+  private dispatchUrgentWorkerRender(
+    index: number,
+    generation: number,
+    dispatchWorker: WorkerRenderDispatcher,
+    existingPromise?: Promise<SubtitleData | null>,
+    resolveExisting?: (frame: SubtitleData | null) => void
+  ): Promise<SubtitleData | null> {
+    const state = this.getWorkerRendererState()
+    this.urgentRenderInFlight = true
+
+    let resolveOuter!: (frame: SubtitleData | null) => void
+    const renderPromise =
+      existingPromise ??
+      new Promise<SubtitleData | null>((resolve) => {
+        resolveOuter = resolve
+      })
+    const settleOuter = resolveExisting ?? resolveOuter
+
+    if (!existingPromise) {
+      state.pendingRenders.set(index, renderPromise)
+      this.emitCacheChange(state.frameCache.size, state.pendingRenders.size)
+    }
+
+    void dispatchWorker(index, generation)
+      .then(
+        ({ frame, renderIssue, skipped }) => {
+          const valid = !this.disposed && generation === this.seekGeneration && !skipped
+          if (valid) {
+            setCachedFrame(state, index, frame, renderIssue)
+          }
+          if (state.pendingRenders.get(index) === renderPromise) {
+            state.pendingRenders.delete(index)
+            this.emitCacheChange(state.frameCache.size, state.pendingRenders.size)
+          }
+          settleOuter(valid ? frame : null)
+        },
+        () => {
+          if (state.pendingRenders.get(index) === renderPromise) {
+            state.pendingRenders.delete(index)
+            this.emitCacheChange(state.frameCache.size, state.pendingRenders.size)
+          }
+          settleOuter(null)
+        }
+      )
+      .finally(() => {
+        this.urgentRenderInFlight = false
+        this.drainQueuedUrgentRender()
+      })
+
+    return renderPromise
+  }
+
+  private drainQueuedUrgentRender(): void {
+    if (this.disposed || this.urgentRenderInFlight || !this.queuedUrgentRender) return
+    const next = this.queuedUrgentRender
+    this.queuedUrgentRender = null
+    const state = this.getWorkerRendererState()
+    if (next.generation !== this.seekGeneration || !state.useWorker || !state.workerReady || !state.sessionId) {
+      if (state.pendingRenders.get(next.index) === next.promise) {
+        state.pendingRenders.delete(next.index)
+      }
+      next.resolve(null)
+      return
+    }
+    this.dispatchUrgentWorkerRender(next.index, next.generation, next.dispatchWorker, next.promise, next.resolve)
+  }
+
+  protected buildPrefetchOrder(currentIndex: number, before: number, after: number, total: number): number[] {
+    if (total <= 0 || this.cacheLimit <= 0) return []
+    const maxCount = Math.max(0, this.cacheLimit - 1)
+    if (maxCount === 0) return []
+
+    const indices: number[] = []
+    // Prefetch forward first so Rust PGS indexed_cache advances sequentially without epoch replay.
+    const forwardEnd = Math.min(total - 1, currentIndex + Math.max(0, after))
+    for (let index = currentIndex + 1; index <= forwardEnd && indices.length < maxCount; index++) {
+      indices.push(index)
+    }
+
+    // Then prefetch backward cues in ascending order for sequential epoch decoding.
+    const backwardStart = Math.max(0, currentIndex - Math.max(0, before))
+    for (let index = backwardStart; index < currentIndex && indices.length < maxCount; index++) {
+      indices.push(index)
+    }
+
+    return indices
+  }
+
+  protected async prefetchIndices(
+    indices: number[],
+    renderSync: (index: number) => void,
+    dispatchWorker: WorkerRenderDispatcher
+  ): Promise<void> {
+    if (this.disposed || indices.length === 0 || this.cacheLimit <= 0) return
+
+    const state = this.getWorkerRendererState()
+    const token = ++this.prefetchToken
+    const generation = this.seekGeneration
+
+    if (!state.useWorker || !state.workerReady || !state.sessionId) {
+      for (const index of indices) {
+        if (this.disposed || token !== this.prefetchToken || generation !== this.seekGeneration) return
+        if (state.frameCache.has(index)) continue
+        renderSync(index)
+      }
+      return
+    }
+
+    const batchSize = BaseVideoSubtitleRenderer.PREFETCH_BATCH_SIZE
+    for (let offset = 0; offset < indices.length; offset += batchSize) {
+      if (this.disposed || token !== this.prefetchToken || generation !== this.seekGeneration) return
+      const batchPromises: Array<Promise<SubtitleData | null>> = []
+
+      for (let i = offset; i < Math.min(offset + batchSize, indices.length); i++) {
+        const index = indices[i]
+        if (state.frameCache.has(index)) continue
+        const existing = state.pendingRenders.get(index)
+        if (existing) {
+          batchPromises.push(existing)
+          continue
+        }
+
+        this.activePrefetchCount++
+        let resolvePrefetch!: (frame: SubtitleData | null) => void
+        const prefetchPromise = new Promise<SubtitleData | null>((resolve) => {
+          resolvePrefetch = resolve
+        })
+        state.pendingRenders.set(index, prefetchPromise)
+        this.emitCacheChange(state.frameCache.size, state.pendingRenders.size)
+
+        void dispatchWorker(index, generation)
+          .then(
+            ({ frame, renderIssue, skipped }) => {
+              const valid = !this.disposed && generation === this.seekGeneration && !skipped
+              if (valid) {
+                setCachedFrame(state, index, frame, renderIssue)
+              }
+              if (state.pendingRenders.get(index) === prefetchPromise) {
+                state.pendingRenders.delete(index)
+                this.emitCacheChange(state.frameCache.size, state.pendingRenders.size)
+              }
+              resolvePrefetch(valid ? frame : null)
+            },
+            () => {
+              if (state.pendingRenders.get(index) === prefetchPromise) {
+                state.pendingRenders.delete(index)
+                this.emitCacheChange(state.frameCache.size, state.pendingRenders.size)
+              }
+              resolvePrefetch(null)
+            }
+          )
+          .finally(() => {
+            this.activePrefetchCount = Math.max(0, this.activePrefetchCount - 1)
+          })
+
+        batchPromises.push(prefetchPromise)
+      }
+
+      if (batchPromises.length > 0) {
+        await Promise.all(batchPromises)
+      }
+    }
+  }
+
   private recordRenderPerformance(renderTime: number, capturedAt: number, countAsDropped = true): void {
     this.perfStats.lastRenderTime = renderTime
-    this.perfStats.renderTimes.push(renderTime)
-    if (this.perfStats.renderTimes.length > 60) {
-      this.perfStats.renderTimes.shift()
+    const windowSize = BaseVideoSubtitleRenderer.RENDER_TIME_WINDOW
+    this.perfStats.renderTimes[this.perfStats.renderTimeHead] = renderTime
+    this.perfStats.renderTimeHead = (this.perfStats.renderTimeHead + 1) % windowSize
+    if (this.perfStats.renderTimeCount < windowSize) {
+      this.perfStats.renderTimeCount++
     }
     this.perfStats.framesRendered++
     this.perfStats.fpsTimestamps.push(capturedAt)
+    this.evictExpiredFpsTimestamps(capturedAt)
     if (countAsDropped && renderTime > 16.67) {
       this.perfStats.framesDropped++
     }
@@ -1215,22 +1760,27 @@ abstract class BaseVideoSubtitleRenderer {
     this.recordRenderPerformance(renderTime, completedAt, false)
     const cue = index >= 0 ? this.buildCueMetadata(index) : null
     this.emitCueChange(cue)
-    this.recordLastRenderInfo({
-      time,
-      index,
-      status,
-      backend: this.currentRendererBackend,
-      usingWorker: this.getCacheStats().usingWorker,
-      cacheHit: false,
-      renderDuration: Math.round(renderTime * 100) / 100,
-      frameWidth: width,
-      frameHeight: height,
-      compositionCount,
-      cue,
-      cache: this.getCacheStats(),
-      capturedAt: completedAt
-    })
-    this.emitEvent({ type: 'stats', stats: this.getStats() })
+    if (this.debug) {
+      const cacheStats = this.getCacheStats()
+      this.recordLastRenderInfo({
+        time,
+        index,
+        status,
+        backend: this.currentRendererBackend,
+        usingWorker: cacheStats.usingWorker,
+        cacheHit: false,
+        renderDuration: Math.round(renderTime * 100) / 100,
+        frameWidth: width,
+        frameHeight: height,
+        compositionCount,
+        cue,
+        cache: cacheStats,
+        capturedAt: completedAt
+      })
+    }
+    if (this.onEvent) {
+      this.emitEvent({ type: 'stats', stats: this.getStats() })
+    }
   }
 
   /** Render a subtitle frame to the canvas. */
@@ -1311,9 +1861,35 @@ abstract class BaseVideoSubtitleRenderer {
       return { status: 'pending', data: null, warning: null }
     }
 
-    const token = this.getPresentationToken()
-    const sessionId = state.sessionId
+    const request: QueuedOffscreenPresent = {
+      time,
+      index,
+      token: this.getPresentationToken(),
+      epoch: this.seekGeneration,
+      sessionId: state.sessionId,
+      canvasWidth: this.canvasPixelWidth,
+      canvasHeight: this.canvasPixelHeight,
+      displaySettings: { ...this.displaySettings }
+    }
+
+    if (this.offscreenPresentInFlight) {
+      this.queuedOffscreenPresent = request
+    } else {
+      this.dispatchOffscreenPresent(request)
+    }
+
+    if (index < 0) {
+      this.lastRenderedData = null
+      return { status: 'cleared', data: null, warning: null }
+    }
+
+    return { status: 'pending', data: null, warning: null }
+  }
+
+  private dispatchOffscreenPresent(request: QueuedOffscreenPresent): void {
+    const { time, index, token, epoch, sessionId, canvasWidth, canvasHeight, displaySettings } = request
     const startedAt = performance.now()
+    this.offscreenPresentInFlight = true
     const prepPromise = index >= 0 ? this.prepareCueForOffscreen(index) : null
 
     const runPresent = () =>
@@ -1322,9 +1898,10 @@ abstract class BaseVideoSubtitleRenderer {
         sessionId,
         format: this.format,
         index,
-        canvasWidth: this.canvasPixelWidth,
-        canvasHeight: this.canvasPixelHeight,
-        displaySettings: { ...this.displaySettings }
+        epoch,
+        canvasWidth,
+        canvasHeight,
+        displaySettings
       })
 
     void (
@@ -1332,6 +1909,7 @@ abstract class BaseVideoSubtitleRenderer {
     )
       .then((response) => {
         if (!response || !this.isCurrentPresentation(token)) return
+        if (response.type === 'offscreenPresented' && response.skipped) return
         if (response.type === 'error') {
           this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
           this.fallbackFromWorkerOffscreen(response.message)
@@ -1382,7 +1960,7 @@ abstract class BaseVideoSubtitleRenderer {
         }
 
         if (index >= 0) {
-          this.offscreenFrameMetadata.set(index, {
+          this.setOffscreenFrameMetadata(index, {
             width: response.width ?? null,
             height: response.height ?? null,
             bounds: response.bounds ?? null,
@@ -1413,13 +1991,15 @@ abstract class BaseVideoSubtitleRenderer {
         this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
         this.fallbackFromWorkerOffscreen(error instanceof Error ? error.message : String(error))
       })
-
-    if (index < 0) {
-      this.lastRenderedData = null
-      return { status: 'cleared', data: null, warning: null }
-    }
-
-    return { status: 'pending', data: null, warning: null }
+      .finally(() => {
+        this.offscreenPresentInFlight = false
+        if (this.disposed || !this.useWorkerOffscreen || !this.queuedOffscreenPresent) return
+        const next = this.queuedOffscreenPresent
+        this.queuedOffscreenPresent = null
+        if (this.isCurrentPresentation(next.token)) {
+          this.dispatchOffscreenPresent(next)
+        }
+      })
   }
 
   protected computeLayout(data: SubtitleData): SubtitleRenderLayout {
@@ -1554,8 +2134,21 @@ abstract class BaseVideoSubtitleRenderer {
   private renderFrameCanvas2D(data: SubtitleData | undefined, index: number): void {
     if (!this.ctx || !this.canvas) return
 
-    // Clear canvas
-    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height)
+    // Clear only the previous frame's dirty bounding box when known; fall back to
+    // full clear after resize, reset, init, or display-settings changes.
+    if (this.canvasNeedsFullClear) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height)
+      this.canvasNeedsFullClear = false
+      this.lastDirtyRect = null
+    } else if (this.lastDirtyRect) {
+      this.ctx.clearRect(
+        this.lastDirtyRect.x,
+        this.lastDirtyRect.y,
+        this.lastDirtyRect.width,
+        this.lastDirtyRect.height
+      )
+      this.lastDirtyRect = null
+    }
 
     // If no subtitle at this index, we're done
     if (index < 0 || !data || data.compositionData.length === 0) {
@@ -1571,28 +2164,76 @@ abstract class BaseVideoSubtitleRenderer {
     this.ctx.save()
     this.ctx.globalAlpha = layout.opacity
 
+    if (!this.tempCanvas) {
+      this.tempCanvas = document.createElement('canvas')
+      this.tempCtx = this.tempCanvas.getContext('2d')
+    }
+
+    let dirtyMinX = Number.POSITIVE_INFINITY
+    let dirtyMinY = Number.POSITIVE_INFINITY
+    let dirtyMaxX = Number.NEGATIVE_INFINITY
+    let dirtyMaxY = Number.NEGATIVE_INFINITY
+
     for (const comp of data.compositionData) {
       if (!this.tempCanvas || !this.tempCtx) continue
 
-      // Resize temp canvas if needed
-      if (this.tempCanvas.width !== comp.pixelData.width || this.tempCanvas.height !== comp.pixelData.height) {
-        this.tempCanvas.width = comp.pixelData.width
-        this.tempCanvas.height = comp.pixelData.height
+      const cw = comp.pixelData.width
+      const ch = comp.pixelData.height
+      if (cw <= 0 || ch <= 0) continue
+
+      // Grow-only scratch canvas (rounded up to 256px buckets after initial sizing)
+      // avoids repeated 2D backing-store reallocations as cue dimensions fluctuate.
+      if (this.tempCanvas.width < cw) {
+        this.tempCanvas.width = cw <= 1 ? cw : (cw + 255) & ~255
+      }
+      if (this.tempCanvas.height < ch) {
+        this.tempCanvas.height = ch <= 1 ? ch : (ch + 255) & ~255
       }
 
       this.tempCtx.putImageData(comp.pixelData, 0, 0)
 
+      // Clear up to a 2px transparent guard border when drawing a sub-rect of a larger scratch canvas
+      // so scaled drawImage filtering (bilinear or bicubic) never bleeds stale pixels from prior cues.
+      if (cw < this.tempCanvas.width && typeof this.tempCtx.clearRect === 'function') {
+        const rightPad = Math.min(2, this.tempCanvas.width - cw)
+        this.tempCtx.clearRect(cw, 0, rightPad, Math.min(ch + 2, this.tempCanvas.height))
+      }
+      if (ch < this.tempCanvas.height && typeof this.tempCtx.clearRect === 'function') {
+        const bottomPad = Math.min(2, this.tempCanvas.height - ch)
+        this.tempCtx.clearRect(0, ch, Math.min(cw + 2, this.tempCanvas.width), bottomPad)
+      }
+
       // Calculate position with scale and offset applied
-      // Center the scaled content horizontally
-      const scaledWidth = comp.pixelData.width * layout.scaleX
-      const scaledHeight = comp.pixelData.height * layout.scaleY
+      const scaledWidth = cw * layout.scaleX
+      const scaledHeight = ch * layout.scaleY
       const adjustedX = comp.x * layout.scaleX + layout.shiftX
       const adjustedY = comp.y * layout.scaleY + layout.shiftY
 
-      this.ctx.drawImage(this.tempCanvas, adjustedX, adjustedY, scaledWidth, scaledHeight)
+      this.ctx.drawImage(this.tempCanvas, 0, 0, cw, ch, adjustedX, adjustedY, scaledWidth, scaledHeight)
+
+      const x0 = Math.min(adjustedX, adjustedX + scaledWidth)
+      const y0 = Math.min(adjustedY, adjustedY + scaledHeight)
+      const x1 = Math.max(adjustedX, adjustedX + scaledWidth)
+      const y1 = Math.max(adjustedY, adjustedY + scaledHeight)
+      if (x0 < dirtyMinX) dirtyMinX = x0
+      if (y0 < dirtyMinY) dirtyMinY = y0
+      if (x1 > dirtyMaxX) dirtyMaxX = x1
+      if (y1 > dirtyMaxY) dirtyMaxY = y1
     }
 
     this.ctx.restore()
+
+    if (dirtyMaxX > dirtyMinX && dirtyMaxY > dirtyMinY) {
+      // Inflate by 4px on each edge to cover fractional DPR coordinates and multi-tap
+      // resampling filter support, clamped strictly to canvas bounds.
+      const cx = Math.max(0, Math.floor(dirtyMinX) - 4)
+      const cy = Math.max(0, Math.floor(dirtyMinY) - 4)
+      const cx2 = Math.min(this.canvas.width, Math.ceil(dirtyMaxX) + 4)
+      const cy2 = Math.min(this.canvas.height, Math.ceil(dirtyMaxY) + 4)
+      if (cx2 > cx && cy2 > cy) {
+        this.lastDirtyRect = { x: cx, y: cy, width: cx2 - cx, height: cy2 - cy }
+      }
+    }
   }
 
   /** Dispose of all resources. */
@@ -1600,6 +2241,13 @@ abstract class BaseVideoSubtitleRenderer {
     this.disposed = true
     this.lifecycle.abort()
     this.invalidatePresentation()
+    this.seekGeneration++
+    this.prefetchToken++
+    this.queuedOffscreenPresent = null
+    this.offscreenPresentInFlight = false
+    this.urgentRenderInFlight = false
+    this.cancelQueuedUrgentRender()
+    this.subContent = undefined
 
     this.frameScheduler?.stop()
     this.frameScheduler = null
@@ -1641,6 +2289,9 @@ abstract class BaseVideoSubtitleRenderer {
     this.tempCanvas = null
     this.tempCtx = null
     this.lastRenderedData = null
+    this.lastDirtyRect = null
+    this.canvasNeedsFullClear = true
+    this.canvasSizedOnce = false
     this.currentCueMetadata = null
     this.parserMetadata = null
     this.lastRenderInfo = null
@@ -1651,6 +2302,7 @@ abstract class BaseVideoSubtitleRenderer {
     this.pendingWorkerOffscreen = false
     this.offscreenTransferPending = false
     this.offscreenAttachPromise = null
+    this.hasEmittedLoaded = false
   }
 }
 
@@ -1662,7 +2314,11 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   private pgsParser: PgsParser | null = null
   private state = createWorkerState()
   private streamOperationQueue: Promise<void> = Promise.resolve()
-  private streamGeneration = 0
+  private cachedTimestampsRef: Float64Array | null = null
+  private cachedTimestampsLen = 0
+  private cachedCueIndex = -1
+  private cachedCueStartMs = 0
+  private cachedCueEndMs = 0
   private onLoading?: () => void
   private onLoaded?: () => void
   private onError?: (error: Error) => void
@@ -1685,6 +2341,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         const data = new Uint8Array(this.subContent)
         this.emitLoadProgress('pgs', this.memoryProgress(data.byteLength), 0)
         await this.loadPgsBuffer(data, true)
+        this.subContent = undefined
         this.onLoaded?.()
         return
       }
@@ -1780,7 +2437,10 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
       }
     }
 
+    await initWasm()
+    if (this.disposed) return
     await this.yieldToMain()
+    if (this.disposed) return
     this.pgsParser = new PgsParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
     this.pgsParser.reset()
     const metadata = this.pgsParser.getMetadata()
@@ -1868,7 +2528,9 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   /** Reset the PGS stream while keeping the renderer and canvas ready for more chunks. */
   reset(): Promise<void> {
     return this.enqueueStreamOperation(async () => {
-      this.streamGeneration++
+      this.cancelSeekWork()
+      this.cachedTimestampsRef = null
+      this.cachedCueIndex = -1
       try {
         if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
           const response = await sendToWorker({ type: 'resetPgs', sessionId: this.state.sessionId })
@@ -1887,7 +2549,8 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         this.clearStreamPresentation()
         this.emitCacheChange(0, 0)
       } finally {
-        this.streamGeneration++
+        this.seekGeneration++
+        this.prefetchToken++
       }
     })
   }
@@ -1939,66 +2602,132 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
   private async loadPgsStreaming(url: string): Promise<void> {
     let usedWorker = false
+    let workerFailed = false
     let indexedOnce = false
+    let lastProgressLoaded = -1
+    let lastProgressCues = -1
 
-    if (this.state.useWorker) {
-      try {
-        this.state.sessionId = createWorkerSessionId()
-        await getOrCreateWorker()
-        this.emitWorkerState(true, false, this.state.sessionId)
-        const begin = await sendToWorker({ type: 'beginPgs', sessionId: this.state.sessionId })
-        if (begin.type === 'error') throw new Error(begin.message)
-        usedWorker = true
-      } catch (workerError) {
-        this.state.useWorker = false
-        usedWorker = false
-        this.emitWorkerState(false, false, this.state.sessionId, true)
-        this.releaseWorkerSession(this.state)
-        this.emitWarning(
-          createSubtitleWarning(
-            'WORKER_FALLBACK',
-            'PGS worker initialization failed, falling back to main-thread rendering.',
-            {
-              format: 'pgs',
-              details: { reason: workerError instanceof Error ? workerError.message : String(workerError) }
-            }
+    const emitProgressDedup = (progress: AssetFetchProgress, indexedCues: number): void => {
+      // Keep progress monotonic even if a mid-stream validator change triggers a clean restart.
+      if (progress.loaded < lastProgressLoaded) return
+      if (progress.loaded === lastProgressLoaded && indexedCues === lastProgressCues) return
+      lastProgressLoaded = progress.loaded
+      lastProgressCues = indexedCues
+      this.emitLoadProgress('pgs', progress, indexedCues)
+    }
+
+    // Overlap worker / main-thread parser startup with the HTTP fetch so network RTT
+    // is not serialized behind worker initialization and WASM compilation.
+    const parserReadyPromise = (async (): Promise<void> => {
+      if (this.state.useWorker) {
+        try {
+          this.state.sessionId = createWorkerSessionId()
+          await getOrCreateWorker()
+          if (this.disposed) return
+          this.emitWorkerState(true, false, this.state.sessionId)
+          const begin = await sendToWorker({ type: 'beginPgs', sessionId: this.state.sessionId })
+          if (this.disposed) {
+            this.releaseWorkerSession(this.state)
+            return
+          }
+          if (begin.type === 'error') throw new Error(begin.message)
+          usedWorker = true
+        } catch (workerError) {
+          if (this.disposed) return
+          this.state.useWorker = false
+          usedWorker = false
+          this.emitWorkerState(false, false, this.state.sessionId, true)
+          this.releaseWorkerSession(this.state)
+          this.emitWarning(
+            createSubtitleWarning(
+              'WORKER_FALLBACK',
+              'PGS worker initialization failed, falling back to main-thread rendering.',
+              {
+                format: 'pgs',
+                details: { reason: workerError instanceof Error ? workerError.message : String(workerError) }
+              }
+            )
           )
-        )
+        }
       }
-    }
 
-    if (!usedWorker) {
-      await this.yieldToMain()
-      this.pgsParser = new PgsParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
-      this.pgsParser.reset()
-    }
+      if (!usedWorker && !this.disposed) {
+        await initWasm()
+        if (this.disposed) return
+        await this.yieldToMain()
+        if (this.disposed) return
+        this.pgsParser = new PgsParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
+        this.pgsParser.reset()
+      }
+    })()
 
     try {
-      const { data, strategy, rangeSupported, total } = await fetchSubtitleAsset(
+      const { byteLength, strategy, rangeSupported, total } = await fetchSubtitleAsset(
         url,
-        this.fetchOptions(this.rangeRequests, (progress) =>
-          this.emitLoadProgress('pgs', progress, this.state.timestamps.length)
-        ),
+        this.fetchOptions(this.rangeRequests, undefined, {
+          assemble: false,
+          onReset: async () => {
+            if (this.disposed) return
+            await parserReadyPromise
+            if (this.disposed) return
+            indexedOnce = false
+            this.cancelSeekWork()
+            this.cachedTimestampsRef = null
+            this.cachedCueIndex = -1
+            this.state.timestamps = new Float64Array(0)
+            this.state.frameCache.clear()
+            this.state.renderIssues.clear()
+            this.state.pendingRenders.clear()
+            this.clearOffscreenFrameMetadata()
+            this.lastRenderedIndex = -1
+            this.lastRenderedTime = -1
+            if (usedWorker && this.state.sessionId) {
+              const resetRes = await sendToWorker({ type: 'resetPgs', sessionId: this.state.sessionId })
+              if (resetRes.type === 'error') {
+                workerFailed = true
+                throw new Error(resetRes.message)
+              }
+            } else if (this.pgsParser) {
+              this.pgsParser.reset()
+            }
+          }
+        }),
         async (chunk, progress) => {
-          if (chunk.byteLength === 0) return
+          if (chunk.byteLength === 0 || this.disposed) return
+
+          await parserReadyPromise
+          if (this.disposed) return
 
           if (usedWorker && this.state.sessionId) {
-            const transferable = createTransferableBuffer(chunk, true)
-            const response = await sendToWorker({
-              type: 'appendPgs',
-              sessionId: this.state.sessionId,
-              data: transferable
-            })
+            // With assemble: false, chunk is owned exclusively by this callback and can transfer zero-copy.
+            const transferable = createTransferableBuffer(chunk, false)
+            let response: Awaited<ReturnType<typeof sendToWorker>>
+            try {
+              response = await sendToWorker({
+                type: 'appendPgs',
+                sessionId: this.state.sessionId,
+                data: transferable
+              })
+            } catch (err) {
+              workerFailed = true
+              throw err
+            }
+            if (this.disposed) return
             if (response.type === 'pgsProgress') {
               const timestamps = this.mergePgsTimestamps(response)
               if (response.added > 0 || !indexedOnce) {
                 this.applyPgsIndexState(response.metadata, timestamps, true, true)
                 indexedOnce = true
+                if (this.isLoaded) {
+                  this.activateProgressivePresentation()
+                  if (this.frameScheduler) this.refreshStreamPresentation()
+                }
               } else {
                 this.state.timestamps = timestamps
                 this.state.metadata = response.metadata
               }
             } else if (response.type === 'error') {
+              workerFailed = true
               throw new Error(response.message)
             }
           } else if (this.pgsParser) {
@@ -2007,21 +2736,37 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
               const metadata = this.pgsParser.getMetadata()
               this.applyPgsIndexState(metadata, this.pgsParser.getTimestamps(), true, false)
               indexedOnce = true
+              if (this.isLoaded) {
+                this.activateProgressivePresentation()
+                if (this.frameScheduler) this.refreshStreamPresentation()
+              }
             }
           }
 
-          this.emitLoadProgress('pgs', progress, this.state.timestamps.length)
+          emitProgressDedup(progress, this.state.timestamps.length)
         }
       )
 
+      await parserReadyPromise
+      if (this.disposed) return
+
       if (usedWorker && this.state.sessionId) {
-        const finish = await sendToWorker({ type: 'finishPgs', sessionId: this.state.sessionId })
+        let finish: Awaited<ReturnType<typeof sendToWorker>>
+        try {
+          finish = await sendToWorker({ type: 'finishPgs', sessionId: this.state.sessionId })
+        } catch (err) {
+          workerFailed = true
+          throw err
+        }
+        if (this.disposed) return
         if (finish.type === 'pgsProgress') {
           this.applyPgsIndexState(finish.metadata, finish.timestamps, false, true)
           this.state.workerReady = true
           this.isLoaded = true
           this.emitWorkerState(true, true, this.state.sessionId)
+          if (this.frameScheduler) this.refreshStreamPresentation()
         } else if (finish.type === 'error') {
+          workerFailed = true
           throw new Error(finish.message)
         }
       } else if (this.pgsParser) {
@@ -2035,13 +2780,13 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         if (metadata.cueCount === 0) {
           this.state.renderIssues.set(-1, 'INVALID_SUBTITLE_DATA')
         }
+        if (this.frameScheduler) this.refreshStreamPresentation()
       }
 
-      this.emitLoadProgress(
-        'pgs',
+      emitProgressDedup(
         {
-          loaded: data.byteLength,
-          total: total ?? data.byteLength,
+          loaded: byteLength,
+          total: total ?? byteLength,
           ratio: 1,
           rangeSupported,
           strategy: strategy as AssetFetchStrategy
@@ -2049,25 +2794,55 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         this.state.timestamps.length
       )
     } catch (error) {
-      if (usedWorker) {
+      await parserReadyPromise.catch(() => {})
+      if (this.disposed) {
+        if (usedWorker) this.releaseWorkerSession(this.state)
+        throw error
+      }
+      if (workerFailed && usedWorker) {
         this.state.useWorker = false
         this.emitWorkerState(false, false, this.state.sessionId, true)
+        this.resetProgressiveStateForFallback(true)
         this.releaseWorkerSession(this.state)
+      } else if (usedWorker) {
+        // Keep healthy worker enabled; detach/reset any partial progressive session before fallback.
+        this.resetProgressiveStateForFallback(false)
+        this.releaseWorkerSession(this.state)
+      } else {
+        this.resetProgressiveStateForFallback(false)
       }
-      if (this.disposed) throw error
+      const isLimitError = error instanceof Error && /byte limit/.test(error.message)
+      if (!workerFailed && (!this.rangeRequests || isLimitError)) {
+        throw error
+      }
+      this.state.timestamps = new Float64Array(0)
+      this.state.frameCache.clear()
+      this.state.renderIssues.clear()
+      this.state.pendingRenders.clear()
+      this.pgsParser?.dispose()
+      this.pgsParser = null
       this.emitWarning(
         createSubtitleWarning('RANGE_FALLBACK', 'Progressive PGS load failed; retrying with a full buffer fetch.', {
           format: 'pgs',
           details: { reason: error instanceof Error ? error.message : String(error) }
         })
       )
-      const { data } = await fetchSubtitleAsset(url, this.fetchOptions(this.rangeRequests))
+      const { data } = await fetchSubtitleAsset(url, this.fetchOptions(false, undefined, { assemble: true }))
+      if (this.disposed) return
       await this.loadPgsBuffer(data, false)
+      if (this.disposed) return
+      if (this.frameScheduler) {
+        await this.ensureWorkerOffscreenAttached()
+        if (!this.disposed) this.refreshStreamPresentation()
+      }
     }
   }
 
   private async loadOnMainThread(data: Uint8Array): Promise<void> {
+    await initWasm()
+    if (this.disposed) return
     await this.yieldToMain()
+    if (this.disposed) return
 
     this.pgsParser = new PgsParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
 
@@ -2078,9 +2853,13 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
           : (cb: () => void) => setTimeout(cb, 0)
 
       scheduleTask(() => {
-        const count = this.pgsParser!.load(data)
-        this.state.timestamps = this.pgsParser!.getTimestamps()
-        this.state.metadata = this.pgsParser!.getMetadata()
+        if (this.disposed || !this.pgsParser) {
+          resolve()
+          return
+        }
+        const count = this.pgsParser.load(data)
+        this.state.timestamps = this.pgsParser.getTimestamps()
+        this.state.metadata = this.pgsParser.getMetadata()
         this.isLoaded = true
         this.setParserMetadata(this.state.metadata)
         this.emitIndexed('pgs', this.state.metadata, false)
@@ -2090,6 +2869,11 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         resolve()
       })
     })
+  }
+
+  protected override getCueEndTime(index: number): number | null {
+    if (index < 0 || index >= this.state.timestamps.length) return null
+    return this.state.timestamps[index + 1] ?? this.state.timestamps[index] + 5000
   }
 
   protected getWorkerRendererState(): WorkerRendererState {
@@ -2112,48 +2896,74 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     return index < 0 ? undefined : this.renderAtIndex(index)
   }
 
-  protected findCurrentIndex(time: number): number {
-    if (this.state.useWorker && this.state.workerReady) {
-      return binarySearchTimestamp(this.state.timestamps, time * 1000)
+  private readonly dispatchPgsWorkerRender: WorkerRenderDispatcher = async (index, epoch) => {
+    const response = await sendToWorker({
+      type: 'renderPgsAtIndex',
+      sessionId: this.state.sessionId!,
+      index,
+      epoch
+    })
+    if (response.type === 'pgsFrame') {
+      return {
+        frame: response.frame ? convertFrameData(response.frame) : null,
+        renderIssue: response.renderIssue?.trim() || null,
+        skipped: response.skipped
+      }
     }
-    return this.pgsParser?.findIndexAtTimestamp(time) ?? -1
+    return { frame: null, renderIssue: null }
+  }
+
+  protected findCurrentIndex(time: number): number {
+    const timestamps = this.state.timestamps
+    const len = timestamps.length
+    const timeMs = time * 1000
+
+    if (len > 0) {
+      if (this.cachedTimestampsRef === timestamps && this.cachedTimestampsLen === len && this.cachedCueIndex >= 0) {
+        if (timeMs >= this.cachedCueStartMs && timeMs < this.cachedCueEndMs) {
+          return this.cachedCueIndex
+        }
+        const nextIdx = this.cachedCueIndex + 1
+        if (nextIdx < len && timeMs >= timestamps[nextIdx]) {
+          const nextEnd = nextIdx + 1 < len ? timestamps[nextIdx + 1] : Number.POSITIVE_INFINITY
+          if (timeMs < nextEnd) {
+            this.cachedCueIndex = nextIdx
+            this.cachedCueStartMs = timestamps[nextIdx]
+            this.cachedCueEndMs = nextEnd
+            return nextIdx
+          }
+        }
+      } else if (timeMs < timestamps[0]) {
+        return -1
+      }
+    }
+
+    const index =
+      this.state.useWorker && this.state.workerReady
+        ? binarySearchTimestamp(timestamps, timeMs)
+        : (this.pgsParser?.findIndexAtTimestamp(time) ?? -1)
+
+    if (index >= 0 && index < len) {
+      this.cachedTimestampsRef = timestamps
+      this.cachedTimestampsLen = len
+      this.cachedCueIndex = index
+      this.cachedCueStartMs = timestamps[index]
+      this.cachedCueEndMs = index + 1 < len ? timestamps[index + 1] : Number.POSITIVE_INFINITY
+    } else {
+      this.cachedCueIndex = -1
+    }
+
+    return index
   }
 
   protected renderAtIndex(index: number): SubtitleData | undefined {
-    if (this.state.frameCache.has(index)) {
-      return this.state.frameCache.get(index) ?? undefined
+    const cached = getCachedFrame(this.state, index)
+    if (cached !== undefined) {
+      return cached ?? undefined
     }
 
     if (this.state.useWorker && this.state.workerReady) {
-      if (!this.state.pendingRenders.has(index)) {
-        const generation = this.streamGeneration
-        const renderTask = sendToWorker({
-          type: 'renderPgsAtIndex',
-          sessionId: this.state.sessionId!,
-          index
-        }).then((response) => {
-          if (response.type === 'pgsFrame') {
-            return {
-              frame: response.frame ? convertFrameData(response.frame) : null,
-              renderIssue: response.renderIssue?.trim() || null
-            }
-          }
-
-          return { frame: null, renderIssue: null }
-        })
-
-        const renderPromise = renderTask.then(({ frame }) => frame)
-
-        this.state.pendingRenders.set(index, renderPromise)
-        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
-        renderTask.then(({ frame, renderIssue }) => {
-          if (generation !== this.streamGeneration || this.disposed) return
-          setCachedFrame(this.state, index, frame, renderIssue)
-          this.state.pendingRenders.delete(index)
-          this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
-        })
-      }
-      this.watchPendingRender(index, this.state.pendingRenders.get(index)!)
+      this.requestUrgentWorkerRender(index, this.dispatchPgsWorkerRender)
       // Return undefined to indicate async loading in progress
       return undefined
     }
@@ -2164,9 +2974,15 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     return rendered ?? undefined
   }
 
-  protected buildCueMetadata(index: number): SubtitleCueMetadata | null {
+  protected buildCueMetadata(index: number, frameData?: SubtitleData | null): SubtitleCueMetadata | null {
     if (this.pgsParser) {
-      return this.pgsParser.getCueMetadata(index)
+      const resolvedFrame =
+        frameData !== undefined
+          ? frameData
+          : this.state.frameCache.has(index)
+            ? (this.state.frameCache.get(index) ?? null)
+            : undefined
+      return this.pgsParser.getCueMetadata(index, resolvedFrame)
     }
 
     const metadata = this.state.metadata
@@ -2174,7 +2990,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
     const startTime = this.state.timestamps[index]
     const endTime = this.state.timestamps[index + 1] ?? startTime + 5000
-    const frame = this.state.frameCache.get(index) ?? null
+    const frame = frameData !== undefined ? frameData : (this.state.frameCache.get(index) ?? null)
     const offscreenFrame = this.getOffscreenFrameMetadata(index)
 
     return {
@@ -2195,14 +3011,8 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   }
 
   protected onSeek(): void {
-    this.state.frameCache.clear()
-    this.state.renderIssues.clear()
-    this.state.pendingRenders.clear()
-    this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
-    if (this.state.useWorker && this.state.workerReady) {
-      sendToWorker({ type: 'clearPgsCache', sessionId: this.state.sessionId! }).catch(() => {})
-    }
-    this.pgsParser?.clearCache()
+    // Keep decoded frames in the LRU cache across seeks; only cancel stale pending work.
+    this.cancelSeekWork()
   }
 
   setCacheLimit(limit: number): void {
@@ -2212,6 +3022,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
   clearFrameCache(): void {
     this.invalidatePresentation()
+    this.cancelSeekWork()
     this.state.frameCache.clear()
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
@@ -2228,20 +3039,34 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   async prefetchRange(startIndex: number, endIndex: number): Promise<void> {
     const safeStart = Math.max(0, Math.min(startIndex, endIndex))
     const safeEnd = Math.min(Math.max(startIndex, endIndex), this.state.timestamps.length - 1)
-
+    const indices: number[] = []
     for (let index = safeStart; index <= safeEnd; index++) {
-      if (this.state.frameCache.has(index)) continue
-      const result = this.renderAtIndex(index)
-      if (result === undefined && this.state.pendingRenders.has(index)) {
-        await this.state.pendingRenders.get(index)
-      }
+      indices.push(index)
     }
+    await this.prefetchIndices(
+      indices,
+      (index) => {
+        const rendered = this.pgsParser?.renderAtIndex(index) ?? null
+        setCachedFrame(this.state, index, rendered, this.pgsParser?.getLastRenderIssue() ?? null)
+        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+      },
+      this.dispatchPgsWorkerRender
+    )
   }
 
   async prefetchAroundTime(time: number, before = this.prefetchBefore, after = this.prefetchAfter): Promise<void> {
     const currentIndex = this.findCurrentIndex(time)
     if (currentIndex < 0) return
-    await this.prefetchRange(currentIndex - before, currentIndex + after)
+    const indices = this.buildPrefetchOrder(currentIndex, before, after, this.state.timestamps.length)
+    await this.prefetchIndices(
+      indices,
+      (index) => {
+        const rendered = this.pgsParser?.renderAtIndex(index) ?? null
+        setCachedFrame(this.state, index, rendered, this.pgsParser?.getLastRenderIssue() ?? null)
+        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+      },
+      this.dispatchPgsWorkerRender
+    )
   }
 
   /** Get performance statistics for PGS renderer */
@@ -2257,8 +3082,9 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   }
 
   dispose(): void {
-    this.streamGeneration++
     super.dispose()
+    this.cachedTimestampsRef = null
+    this.cachedCueIndex = -1
     this.state.frameCache.clear()
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
@@ -2284,6 +3110,12 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   // Cue end times (ms) for the main-thread index lookup in worker mode; starts live in state.timestamps
   private cueEnds: Float64Array | null = null
+  private cachedTimestampsRef: Float64Array | null = null
+  private cachedCueEndsRef: Float64Array | null = null
+  private cachedCueIndex = -1
+  private cachedCueStartMs = 0
+  private cachedCueEndMs = 0
+  private cachedNextStartMs = Number.POSITIVE_INFINITY
 
   // IDX-guided on-demand HTTP Range loading state
   private onDemandActive = false
@@ -2329,17 +3161,23 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
         const subData = new Uint8Array(this.subContent)
         this.emitLoadProgress('vobsub', this.memoryProgress(subData.byteLength), 0)
         await this.loadVobSubBuffer(subData, this.idxContent, useMksSource, true)
+        this.subContent = undefined
+        this.idxContent = undefined
         this.onLoaded?.()
         return
       }
 
       if (useMksSource) {
         await this.loadVobSubMksStreaming()
+        this.subContent = undefined
+        this.idxContent = undefined
         this.onLoaded?.()
         return
       }
 
       await this.loadVobSubIdxSubStreaming()
+      this.subContent = undefined
+      this.idxContent = undefined
       this.onLoaded?.()
     } catch (error) {
       if (this.disposed) return
@@ -2358,7 +3196,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
   ): void {
     this.state.metadata = metadata
     this.state.timestamps = timestamps
-    this.setParserMetadata(metadata)
+    this.setParserMetadata(metadata, renderable)
     this.emitIndexed('vobsub', metadata, partial)
     if (renderable && !this.isLoaded && timestamps.length > 0) {
       this.isLoaded = true
@@ -2489,211 +3327,276 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
   }
 
   private async loadVobSubIdxSubStreaming(): Promise<void> {
-    const canProbeRange = Boolean(!this.subContent && this.subUrl && this.rangeRequests && this.streamingLoad)
-    const probePromise: Promise<RangeProbeResult | null> = canProbeRange
-      ? probeRangeSupport(this.subUrl!, this.fetchOptions(true)).catch(() => null)
-      : Promise.resolve(null)
-
-    let idxData = this.idxContent
-    if (!idxData) {
-      if (!this.idxUrl) {
-        throw createSubtitleDiagnosticError('MISSING_INPUT', 'No IDX content or URL provided.', { format: 'vobsub' })
-      }
-      idxData = await fetchSubtitleText(
-        this.idxUrl,
-        this.fetchOptions(false, (progress) => this.emitLoadProgress('vobsub', progress, 0))
-      )
+    if (!this.idxContent && !this.idxUrl) {
+      throw createSubtitleDiagnosticError('MISSING_INPUT', 'No IDX content or URL provided.', { format: 'vobsub' })
     }
-    if (this.disposed) return
-    this.onDemandIdxData = idxData
+    if (!this.subContent && !this.subUrl) {
+      throw createSubtitleDiagnosticError('MISSING_INPUT', 'No SUB content or URL provided.', { format: 'vobsub' })
+    }
 
-    let filePositions: Float64Array = new Float64Array(0)
-    let usedWorker = await this.ensureVobSubWorkerSession()
-    if (usedWorker && this.state.sessionId) {
-      try {
-        const idxResponse = await sendToWorker({
-          type: 'loadVobSubIdx',
-          sessionId: this.state.sessionId,
-          idxContent: idxData
-        })
-        if (idxResponse.type === 'vobSubProgress') {
-          if (idxResponse.count === 0) {
-            throw createSubtitleDiagnosticError('BAD_IDX', 'IDX metadata did not yield any subtitle timestamps.', {
-              format: 'vobsub'
+    // Link a child AbortController to renderer disposal so an early IDX failure cancels parallel SUB work.
+    const parallelAbort = new AbortController()
+    const onDisposeAbort = () => parallelAbort.abort(this.lifecycle.signal.reason)
+    if (this.lifecycle.signal.aborted) {
+      parallelAbort.abort(this.lifecycle.signal.reason)
+    } else {
+      this.lifecycle.signal.addEventListener('abort', onDisposeAbort, { once: true })
+    }
+
+    const canProbeRange = Boolean(!this.subContent && this.subUrl && this.allowRangeResume && this.streamingLoad)
+
+    try {
+      const idxPromise = this.idxContent
+        ? Promise.resolve(this.idxContent)
+        : fetchSubtitleText(
+            this.idxUrl!,
+            this.fetchOptions(false, (progress) => this.emitLoadProgress('vobsub', progress, 0), {
+              signal: parallelAbort.signal
             })
+          )
+
+      const workerSessionPromise = this.ensureVobSubWorkerSession()
+
+      // When range probing is eligible, probe .sub in parallel with .idx so >= 1 MiB Range-capable
+      // servers skip downloading the entire .sub file; otherwise parallelize the full .sub fetch.
+      const probePromise: Promise<RangeProbeResult | null> = canProbeRange
+        ? probeRangeSupport(this.subUrl!, this.fetchOptions(true, undefined, { signal: parallelAbort.signal })).catch(
+            () => null
+          )
+        : Promise.resolve(null)
+
+      const parallelSubPromise = canProbeRange
+        ? null
+        : this.subContent
+          ? Promise.resolve({
+              data: new Uint8Array(this.subContent),
+              total: this.subContent.byteLength,
+              rangeSupported: false,
+              strategy: 'memory' as AssetFetchStrategy
+            })
+          : fetchSubtitleAsset(
+              this.subUrl!,
+              this.fetchOptions(
+                false,
+                (progress) => this.emitLoadProgress('vobsub', progress, this.state.timestamps.length),
+                { signal: parallelAbort.signal }
+              )
+            )
+      // Prevent unhandled rejections if idxPromise or worker setup throws before parallelSubPromise is awaited.
+      parallelSubPromise?.catch(() => {})
+
+      const idxData = await idxPromise
+      if (this.disposed) return
+      this.onDemandIdxData = idxData
+
+      let filePositions: Float64Array = new Float64Array(0)
+      let usedWorker = await workerSessionPromise
+      if (this.disposed) return
+
+      if (usedWorker && this.state.sessionId) {
+        try {
+          const idxResponse = await sendToWorker({
+            type: 'loadVobSubIdx',
+            sessionId: this.state.sessionId,
+            idxContent: idxData
+          })
+          if (idxResponse.type === 'vobSubProgress') {
+            if (idxResponse.count === 0) {
+              throw createSubtitleDiagnosticError('BAD_IDX', 'IDX metadata did not yield any subtitle timestamps.', {
+                format: 'vobsub'
+              })
+            }
+            filePositions = idxResponse.filePositions ?? new Float64Array(0)
+            this.applyVobSubIndexState(idxResponse.metadata, idxResponse.timestamps, true, false, true)
+            this.state.workerReady = true
+            this.emitWorkerState(true, true, this.state.sessionId)
+          } else if (idxResponse.type === 'error') {
+            throw new Error(idxResponse.message)
           }
-          filePositions = idxResponse.filePositions ?? new Float64Array(0)
-          this.applyVobSubIndexState(idxResponse.metadata, idxResponse.timestamps, true, false, true)
+        } catch (error) {
+          if (error instanceof SubtitleDiagnosticError && error.code === 'BAD_IDX') {
+            throw error
+          }
+          usedWorker = false
+          this.state.useWorker = false
+          this.emitWorkerState(false, false, this.state.sessionId, true)
+          this.releaseWorkerSession(this.state)
+          this.emitWarning(
+            createSubtitleWarning(
+              'WORKER_FALLBACK',
+              'VobSub worker IDX load failed, falling back to main-thread rendering.',
+              {
+                format: 'vobsub',
+                details: { reason: error instanceof Error ? error.message : String(error) }
+              }
+            )
+          )
+        }
+      }
+
+      if (!usedWorker) {
+        await initWasm()
+        if (this.disposed) return
+        await this.yieldToMain()
+        if (this.disposed) return
+        this.vobsubParser = new VobSubParserLowLevel({
+          debug: this.debug,
+          onWarning: (warning) => this.emitWarning(warning)
+        })
+        this.vobsubParser.loadFromIdx(idxData)
+        filePositions = this.vobsubParser.getCueFilePositions()
+        this.applyVobSubIndexState(
+          this.vobsubParser.getMetadata(),
+          this.vobsubParser.getTimestamps(),
+          true,
+          false,
+          false
+        )
+      }
+
+      const probe = await probePromise
+      if (this.disposed) return
+
+      const canActivateOnDemand =
+        canProbeRange &&
+        probe !== null &&
+        probe.supportsRange &&
+        probe.confirmedPartial === true &&
+        probe.size !== null &&
+        probe.size >= ON_DEMAND_VOBSUB_MIN_BYTES &&
+        areFilePositionsValidForOnDemand(filePositions, probe.size)
+
+      if (canActivateOnDemand) {
+        const totalBytes = probe!.size!
+        if (usedWorker && this.state.sessionId) {
+          const sizeResp = await sendToWorker({
+            type: 'setVobSubTotalSize',
+            sessionId: this.state.sessionId,
+            totalBytes
+          })
+          if (sizeResp.type === 'error') {
+            throw new Error(sizeResp.message)
+          }
+        } else {
+          this.vobsubParser?.setSubTotalSize(totalBytes)
+        }
+        if (this.disposed) return
+
+        this.onDemandActive = true
+        this.onDemandTotalBytes = totalBytes
+        this.onDemandEtag = probe!.etag ?? null
+        this.onDemandFilePositions = filePositions
+        this.onDemandFetchedRanges = []
+        this.onDemandInFlight = []
+        this.onDemandFallbackPromise = null
+        this.onDemandBytesFetched = 0
+        this.cueEnds = this.buildDefaultCueEnds(this.state.timestamps)
+        this.cachedTimestampsRef = null
+        this.cachedCueEndsRef = null
+        this.cachedCueIndex = -1
+
+        this.isLoaded = true
+        if (usedWorker) {
           this.state.workerReady = true
           this.emitWorkerState(true, true, this.state.sessionId)
-        } else if (idxResponse.type === 'error') {
-          throw new Error(idxResponse.message)
         }
-      } catch (error) {
-        if (error instanceof SubtitleDiagnosticError && error.code === 'BAD_IDX') {
-          throw error
+        if (this.state.metadata) {
+          this.setParserMetadata(this.state.metadata)
+          this.emitIndexed('vobsub', this.state.metadata, false)
         }
-        usedWorker = false
-        this.state.useWorker = false
-        this.emitWorkerState(false, false, this.state.sessionId, true)
-        this.releaseWorkerSession(this.state)
-        this.emitWarning(
-          createSubtitleWarning(
-            'WORKER_FALLBACK',
-            'VobSub worker IDX load failed, falling back to main-thread rendering.',
-            {
-              format: 'vobsub',
-              details: { reason: error instanceof Error ? error.message : String(error) }
-            }
-          )
+        this.emitLoadProgress(
+          'vobsub',
+          {
+            loaded: 0,
+            total: totalBytes,
+            ratio: 0,
+            rangeSupported: true,
+            strategy: 'range-chunks'
+          },
+          this.state.timestamps.length
         )
-      }
-    }
 
-    if (!usedWorker) {
-      await this.yieldToMain()
-      if (this.disposed) return
-      this.vobsubParser = new VobSubParserLowLevel({
-        debug: this.debug,
-        onWarning: (warning) => this.emitWarning(warning)
-      })
-      this.vobsubParser.loadFromIdx(idxData)
-      filePositions = this.vobsubParser.getCueFilePositions()
-      this.applyVobSubIndexState(this.vobsubParser.getMetadata(), this.vobsubParser.getTimestamps(), true, false, false)
-    }
-
-    const probe = await probePromise
-    if (this.disposed) return
-
-    const canActivateOnDemand =
-      canProbeRange &&
-      probe !== null &&
-      probe.supportsRange &&
-      probe.confirmedPartial === true &&
-      probe.size !== null &&
-      probe.size >= ON_DEMAND_VOBSUB_MIN_BYTES &&
-      areFilePositionsValidForOnDemand(filePositions, probe.size)
-
-    if (canActivateOnDemand) {
-      const totalBytes = probe!.size!
-      if (usedWorker && this.state.sessionId) {
-        const sizeResp = await sendToWorker({
-          type: 'setVobSubTotalSize',
-          sessionId: this.state.sessionId,
-          totalBytes
-        })
-        if (sizeResp.type === 'error') {
-          throw new Error(sizeResp.message)
+        // Kick off the initial coalesced Range fetch around the current playback position
+        // in parallel with backend/offscreen setup so TTFC completes in 2 RTTs total.
+        const initialIndex = this.findCurrentIndex(this.video.currentTime + this.timeOffset)
+        if (initialIndex >= 0) {
+          void this.ensureOnDemandCueLoaded(initialIndex, false).catch(() => {})
         }
-      } else {
-        this.vobsubParser?.setSubTotalSize(totalBytes)
-      }
-      if (this.disposed) return
-
-      this.onDemandActive = true
-      this.onDemandTotalBytes = totalBytes
-      this.onDemandEtag = probe!.etag ?? null
-      this.onDemandFilePositions = filePositions
-      this.onDemandFetchedRanges = []
-      this.onDemandInFlight = []
-      this.onDemandFallbackPromise = null
-      this.onDemandBytesFetched = 0
-      this.cueEnds = this.buildDefaultCueEnds(this.state.timestamps)
-
-      this.isLoaded = true
-      if (usedWorker) {
-        this.state.workerReady = true
-        this.emitWorkerState(true, true, this.state.sessionId)
-      }
-      if (this.state.metadata) {
-        this.setParserMetadata(this.state.metadata)
-        this.emitIndexed('vobsub', this.state.metadata, false)
-      }
-      this.emitLoadProgress(
-        'vobsub',
-        {
-          loaded: 0,
-          total: totalBytes,
-          ratio: 0,
-          rangeSupported: true,
-          strategy: 'range-chunks'
-        },
-        this.state.timestamps.length
-      )
-
-      // Kick off the initial coalesced Range fetch around the current playback position
-      // in parallel with backend/offscreen setup so TTFC completes in 2 RTTs total.
-      const initialIndex = this.findCurrentIndex(this.video.currentTime + this.timeOffset)
-      if (initialIndex >= 0) {
-        void this.ensureOnDemandCueLoaded(initialIndex, false).catch(() => {})
-      }
-      return
-    }
-
-    let subData: Uint8Array
-    if (this.subContent) {
-      subData = new Uint8Array(this.subContent)
-      this.emitLoadProgress('vobsub', this.memoryProgress(subData.byteLength), this.state.timestamps.length)
-    } else {
-      if (!this.subUrl) {
-        throw createSubtitleDiagnosticError('MISSING_INPUT', 'No SUB content or URL provided.', { format: 'vobsub' })
-      }
-      // If our upfront probe already confirmed the server does not support Range,
-      // skip probing a second time and stream directly via a single GET.
-      const preferRangeForFull = probe !== null ? probe.supportsRange : this.rangeRequests && this.streamingLoad
-      const fetched = await fetchSubtitleAsset(
-        this.subUrl,
-        this.fetchOptions(preferRangeForFull, (progress) =>
-          this.emitLoadProgress('vobsub', progress, this.state.timestamps.length)
-        )
-      )
-      subData = fetched.data
-      this.emitLoadProgress(
-        'vobsub',
-        {
-          loaded: subData.byteLength,
-          total: fetched.total ?? subData.byteLength,
-          ratio: 1,
-          rangeSupported: fetched.rangeSupported,
-          strategy: fetched.strategy
-        },
-        this.state.timestamps.length
-      )
-    }
-
-    if (usedWorker && this.state.sessionId) {
-      const transferable = createTransferableBuffer(subData, Boolean(this.subContent))
-      const attachResponse = await sendToWorker({
-        type: 'attachVobSubData',
-        sessionId: this.state.sessionId,
-        subData: transferable
-      })
-      if (attachResponse.type === 'vobSubProgress') {
-        this.applyVobSubIndexState(attachResponse.metadata, attachResponse.timestamps, false, true, true)
-        this.state.workerReady = true
-        await this.loadCueTable()
-        this.isLoaded = true
-        this.emitWorkerState(true, true, this.state.sessionId)
         return
-      } else if (attachResponse.type === 'error') {
-        throw new Error(attachResponse.message)
       }
-    }
 
-    if (!this.vobsubParser) {
-      this.vobsubParser = new VobSubParserLowLevel({
-        debug: this.debug,
-        onWarning: (warning) => this.emitWarning(warning)
-      })
-      this.vobsubParser.loadFromIdx(idxData)
+      // If our upfront probe already confirmed the server does not support Range (or we didn't opt in
+      // to range-chunk downloads), stream directly via a single GET without probing a second time.
+      const preferRangeForFull = probe !== null ? this.rangeRequests && probe.supportsRange : false
+      const fetched = parallelSubPromise
+        ? await parallelSubPromise
+        : await fetchSubtitleAsset(
+            this.subUrl!,
+            this.fetchOptions(
+              preferRangeForFull,
+              (progress) => this.emitLoadProgress('vobsub', progress, this.state.timestamps.length),
+              { signal: parallelAbort.signal }
+            )
+          )
+      if (this.disposed) return
+      const subData = fetched.data
+      if (this.subContent) {
+        this.emitLoadProgress('vobsub', this.memoryProgress(subData.byteLength), this.state.timestamps.length)
+      } else {
+        this.emitLoadProgress(
+          'vobsub',
+          {
+            loaded: subData.byteLength,
+            total: fetched.total ?? subData.byteLength,
+            ratio: 1,
+            rangeSupported: fetched.rangeSupported,
+            strategy: fetched.strategy
+          },
+          this.state.timestamps.length
+        )
+      }
+
+      if (usedWorker && this.state.sessionId) {
+        const transferable = createTransferableBuffer(subData, Boolean(this.subContent))
+        const attachResponse = await sendToWorker({
+          type: 'attachVobSubData',
+          sessionId: this.state.sessionId,
+          subData: transferable
+        })
+        if (attachResponse.type === 'vobSubProgress') {
+          this.applyVobSubIndexState(attachResponse.metadata, attachResponse.timestamps, false, true, true)
+          this.state.workerReady = true
+          await this.loadCueTable()
+          this.isLoaded = true
+          this.emitWorkerState(true, true, this.state.sessionId)
+          return
+        } else if (attachResponse.type === 'error') {
+          throw new Error(attachResponse.message)
+        }
+      }
+
+      if (!this.vobsubParser) {
+        await initWasm()
+        if (this.disposed) return
+        this.vobsubParser = new VobSubParserLowLevel({
+          debug: this.debug,
+          onWarning: (warning) => this.emitWarning(warning)
+        })
+        this.vobsubParser.loadFromIdx(idxData)
+      }
+      this.vobsubParser.attachSubData(subData)
+      const metadata = this.vobsubParser.getMetadata()
+      this.state.timestamps = this.vobsubParser.getTimestamps()
+      this.state.metadata = metadata
+      this.isLoaded = true
+      this.setParserMetadata(metadata)
+      this.emitIndexed('vobsub', metadata, false)
+    } catch (error) {
+      parallelAbort.abort(error)
+      throw error
+    } finally {
+      this.lifecycle.signal.removeEventListener('abort', onDisposeAbort)
     }
-    this.vobsubParser.attachSubData(subData)
-    const metadata = this.vobsubParser.getMetadata()
-    this.state.timestamps = this.vobsubParser.getTimestamps()
-    this.state.metadata = metadata
-    this.isLoaded = true
-    this.setParserMetadata(metadata)
-    this.emitIndexed('vobsub', metadata, false)
   }
 
   private buildDefaultCueEnds(starts: Float64Array): Float64Array {
@@ -2912,17 +3815,25 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
               this.cueEnds[cueIdx] = endTime
             }
           }
+          if (resp.refinedIndices.length > 0) {
+            this.cachedCueIndex = -1
+          }
         }
       } else if (this.vobsubParser) {
         this.vobsubParser.addSubRange(receivedStart, fetchResult.data)
         if (this.cueEnds) {
+          let refinedAny = false
           for (let i = win.cueStartIndex; i <= win.cueEndIndex && i < this.cueEnds.length; i++) {
             if (this.vobsubParser.hasSubRangeForCue(i)) {
               const endTime = this.vobsubParser.getCueEndTime(i)
               if (Number.isFinite(endTime) && endTime >= 0) {
                 this.cueEnds[i] = endTime
+                refinedAny = true
               }
             }
+          }
+          if (refinedAny) {
+            this.cachedCueIndex = -1
           }
         }
       }
@@ -3048,7 +3959,10 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
   }
 
   private async loadOnMainThread(subData: Uint8Array, idxData?: string, useMksSource: boolean = false): Promise<void> {
+    await initWasm()
+    if (this.disposed) return
     await this.yieldToMain()
+    if (this.disposed) return
 
     this.vobsubParser = new VobSubParserLowLevel({
       debug: this.debug,
@@ -3062,16 +3976,20 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
           : (cb: () => void) => setTimeout(cb, 0)
 
       scheduleTask(() => {
+        if (this.disposed || !this.vobsubParser) {
+          resolve()
+          return
+        }
         try {
           if (useMksSource) {
-            this.vobsubParser!.loadFromMks(subData)
+            this.vobsubParser.loadFromMks(subData)
           } else if (idxData) {
-            this.vobsubParser!.loadFromData(idxData, subData)
+            this.vobsubParser.loadFromData(idxData, subData)
           } else {
-            this.vobsubParser!.loadFromSubOnly(subData)
+            this.vobsubParser.loadFromSubOnly(subData)
           }
-          this.state.timestamps = this.vobsubParser!.getTimestamps()
-          this.state.metadata = this.vobsubParser!.getMetadata()
+          this.state.timestamps = this.vobsubParser.getTimestamps()
+          this.state.metadata = this.vobsubParser.getMetadata()
           this.isLoaded = true
           this.setParserMetadata(this.state.metadata)
           this.emitIndexed('vobsub', this.state.metadata, false)
@@ -3108,21 +4026,102 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     return this.vobsubParser?.findIndexAtTimestamp(time) ?? -1
   }
 
+  private readonly dispatchVobSubWorkerRender: WorkerRenderDispatcher = async (index, epoch) => {
+    if (this.onDemandActive) {
+      await this.ensureOnDemandCueLoaded(index, false)
+      if (this.disposed) return { frame: null, renderIssue: null }
+    }
+
+    let response = await sendToWorker({
+      type: 'renderVobSubAtIndex',
+      sessionId: this.state.sessionId!,
+      index,
+      epoch
+    })
+
+    // Recover cleanly if Rust LRU evicted the range or a packet spanned past the initial window
+    if (
+      !this.disposed &&
+      this.onDemandActive &&
+      response.type === 'vobSubFrame' &&
+      !response.skipped &&
+      !response.frame &&
+      (response.renderIssue === 'RANGE_MISSING' || response.renderIssue === 'RANGE_TRUNCATED')
+    ) {
+      const span = this.getCueByteSpan(index, false)
+      if (span) this.untrackByteSpan(span.start, span.end)
+      const widened = response.renderIssue === 'RANGE_TRUNCATED'
+      await this.ensureOnDemandCueLoaded(index, widened)
+      if (this.disposed) return { frame: null, renderIssue: null }
+      response = await sendToWorker({
+        type: 'renderVobSubAtIndex',
+        sessionId: this.state.sessionId!,
+        index,
+        epoch
+      })
+      if (
+        !this.disposed &&
+        this.onDemandActive &&
+        response.type === 'vobSubFrame' &&
+        !response.skipped &&
+        !response.frame &&
+        response.renderIssue === 'RANGE_TRUNCATED'
+      ) {
+        await this.fallbackToFullSubDownload('Truncated VobSub packet exceeded single-cue range window')
+        if (this.disposed) return { frame: null, renderIssue: null }
+        response = await sendToWorker({
+          type: 'renderVobSubAtIndex',
+          sessionId: this.state.sessionId!,
+          index,
+          epoch
+        })
+      }
+    }
+
+    if (response.type === 'vobSubFrame') {
+      return {
+        frame: response.frame ? convertFrameData(response.frame) : null,
+        renderIssue: response.renderIssue?.trim() || null,
+        skipped: response.skipped
+      }
+    }
+    return { frame: null, renderIssue: null }
+  }
+
   /** Synchronous lookup against the worker's cue table; mirrors the core parser's find_index_at_timestamp. */
   private findIndexInCueTable(time: number): number {
     const starts = this.state.timestamps
     const ends = this.cueEnds
-    if (!ends || starts.length === 0) return -1
+    const len = starts.length
+    if (!ends || len === 0) return -1
 
     const timeMs = Math.max(0, Math.floor(time * 1000))
+    if (this.cachedTimestampsRef === starts && this.cachedCueEndsRef === ends && this.cachedCueIndex >= 0) {
+      if (timeMs >= this.cachedCueStartMs && timeMs < this.cachedCueEndMs) {
+        return this.cachedCueIndex
+      }
+      if (timeMs >= this.cachedCueEndMs && timeMs < this.cachedNextStartMs) {
+        return -1
+      }
+    }
+
     let low = 0
-    let high = starts.length
+    let high = len
     while (low < high) {
       const mid = low + ((high - low) >> 1)
       if (starts[mid] <= timeMs) low = mid + 1
       else high = mid
     }
     const index = low > 0 ? low - 1 : 0
+    const nextStart = index + 1 < len ? starts[index + 1] : Number.POSITIVE_INFINITY
+    const effectiveEnd = Math.min(ends[index], nextStart)
+    this.cachedTimestampsRef = starts
+    this.cachedCueEndsRef = ends
+    this.cachedCueIndex = index
+    this.cachedCueStartMs = starts[index]
+    this.cachedCueEndMs = effectiveEnd
+    this.cachedNextStartMs = nextStart
+
     if (timeMs < starts[index] || timeMs >= ends[index]) return -1
     return index
   }
@@ -3143,92 +4142,21 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       for (let i = 0; i < starts.length; i++) ends[i] = starts[i + 1] ?? starts[i] + 5000
     }
     this.cueEnds = ends
+    this.cachedTimestampsRef = null
+    this.cachedCueEndsRef = null
+    this.cachedCueIndex = -1
     this.lastRenderedIndex = -1
     this.renderPausedFrame()
   }
 
   protected renderAtIndex(index: number): SubtitleData | undefined {
-    if (this.state.frameCache.has(index)) {
-      return this.state.frameCache.get(index) ?? undefined
+    const cached = getCachedFrame(this.state, index)
+    if (cached !== undefined) {
+      return cached ?? undefined
     }
 
     if (this.state.useWorker && this.state.workerReady) {
-      // Start async render if not already pending
-      if (!this.state.pendingRenders.has(index)) {
-        const renderTask = (async () => {
-          try {
-            if (this.onDemandActive) {
-              await this.ensureOnDemandCueLoaded(index, false)
-              if (this.disposed) return { frame: null, renderIssue: null }
-            }
-
-            let response = await sendToWorker({
-              type: 'renderVobSubAtIndex',
-              sessionId: this.state.sessionId!,
-              index
-            })
-
-            // Recover cleanly if Rust LRU evicted the range or a packet spanned past the initial window
-            if (
-              !this.disposed &&
-              this.onDemandActive &&
-              response.type === 'vobSubFrame' &&
-              !response.frame &&
-              (response.renderIssue === 'RANGE_MISSING' || response.renderIssue === 'RANGE_TRUNCATED')
-            ) {
-              const span = this.getCueByteSpan(index, false)
-              if (span) this.untrackByteSpan(span.start, span.end)
-              const widened = response.renderIssue === 'RANGE_TRUNCATED'
-              await this.ensureOnDemandCueLoaded(index, widened)
-              if (this.disposed) return { frame: null, renderIssue: null }
-              response = await sendToWorker({
-                type: 'renderVobSubAtIndex',
-                sessionId: this.state.sessionId!,
-                index
-              })
-              if (
-                !this.disposed &&
-                this.onDemandActive &&
-                response.type === 'vobSubFrame' &&
-                !response.frame &&
-                response.renderIssue === 'RANGE_TRUNCATED'
-              ) {
-                await this.fallbackToFullSubDownload('Truncated VobSub packet exceeded single-cue range window')
-                if (this.disposed) return { frame: null, renderIssue: null }
-                response = await sendToWorker({
-                  type: 'renderVobSubAtIndex',
-                  sessionId: this.state.sessionId!,
-                  index
-                })
-              }
-            }
-
-            if (response.type === 'vobSubFrame') {
-              return {
-                frame: response.frame ? convertFrameData(response.frame) : null,
-                renderIssue: response.renderIssue?.trim() || null
-              }
-            }
-
-            return { frame: null, renderIssue: null }
-          } catch {
-            return { frame: null, renderIssue: null }
-          }
-        })()
-
-        const renderPromise = renderTask.then(({ frame }) => frame)
-
-        this.state.pendingRenders.set(index, renderPromise)
-        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
-        renderTask.then(({ frame, renderIssue }) => {
-          if (!this.disposed) {
-            setCachedFrame(this.state, index, frame, renderIssue)
-          }
-          this.state.pendingRenders.delete(index)
-          this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
-        })
-      }
-      this.watchPendingRender(index, this.state.pendingRenders.get(index)!)
+      this.requestUrgentWorkerRender(index, this.dispatchVobSubWorkerRender)
       // Return undefined to indicate async loading in progress
       return undefined
     }
@@ -3322,9 +4250,15 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     return rendered ?? undefined
   }
 
-  protected buildCueMetadata(index: number): SubtitleCueMetadata | null {
+  protected buildCueMetadata(index: number, frameData?: SubtitleData | null): SubtitleCueMetadata | null {
     if (this.vobsubParser) {
-      return this.vobsubParser.getCueMetadata(index)
+      const resolvedFrame =
+        frameData !== undefined
+          ? frameData
+          : this.state.frameCache.has(index)
+            ? (this.state.frameCache.get(index) ?? null)
+            : undefined
+      return this.vobsubParser.getCueMetadata(index, resolvedFrame)
     }
 
     const metadata = this.state.metadata
@@ -3332,7 +4266,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
     const startTime = this.state.timestamps[index]
     const endTime = this.cueEnds?.[index] ?? this.state.timestamps[index + 1] ?? startTime + 5000
-    const frame = this.state.frameCache.get(index) ?? null
+    const frame = frameData !== undefined ? frameData : (this.state.frameCache.get(index) ?? null)
     const offscreenFrame = this.getOffscreenFrameMetadata(index)
 
     return {
@@ -3355,14 +4289,8 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
   }
 
   protected onSeek(): void {
-    this.state.frameCache.clear()
-    this.state.renderIssues.clear()
-    this.state.pendingRenders.clear()
-    if (this.state.useWorker && this.state.workerReady) {
-      sendToWorker({ type: 'clearVobSubCache', sessionId: this.state.sessionId! }).catch(() => {})
-    }
-    this.vobsubParser?.clearCache()
-    this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+    // Keep decoded frames in the LRU cache across seeks; only cancel stale pending work.
+    this.cancelSeekWork()
   }
 
   setCacheLimit(limit: number): void {
@@ -3372,6 +4300,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   clearFrameCache(): void {
     this.invalidatePresentation()
+    this.cancelSeekWork()
     this.state.frameCache.clear()
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
@@ -3385,23 +4314,47 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     this.renderPausedFrame()
   }
 
+  private async prefetchVobSubIndices(indices: number[]): Promise<void> {
+    if (this.onDemandActive && (!this.state.useWorker || !this.state.workerReady)) {
+      const token = ++this.prefetchToken
+      const generation = this.seekGeneration
+      for (const index of indices) {
+        if (this.disposed || token !== this.prefetchToken || generation !== this.seekGeneration) return
+        if (this.state.frameCache.has(index)) continue
+        await this.ensureOnDemandCueLoaded(index, false)
+        if (this.disposed || token !== this.prefetchToken || generation !== this.seekGeneration) return
+        const rendered = this.vobsubParser?.renderAtIndex(index) ?? null
+        setCachedFrame(this.state, index, rendered, this.vobsubParser?.getLastRenderIssue() ?? null)
+        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+      }
+      return
+    }
+    await this.prefetchIndices(
+      indices,
+      (index) => {
+        const rendered = this.vobsubParser?.renderAtIndex(index) ?? null
+        setCachedFrame(this.state, index, rendered, this.vobsubParser?.getLastRenderIssue() ?? null)
+        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+      },
+      this.dispatchVobSubWorkerRender
+    )
+  }
+
   async prefetchRange(startIndex: number, endIndex: number): Promise<void> {
     const safeStart = Math.max(0, Math.min(startIndex, endIndex))
     const safeEnd = Math.min(Math.max(startIndex, endIndex), this.state.timestamps.length - 1)
-
+    const indices: number[] = []
     for (let index = safeStart; index <= safeEnd; index++) {
-      if (this.state.frameCache.has(index)) continue
-      const result = this.renderAtIndex(index)
-      if (result === undefined && this.state.pendingRenders.has(index)) {
-        await this.state.pendingRenders.get(index)
-      }
+      indices.push(index)
     }
+    await this.prefetchVobSubIndices(indices)
   }
 
   async prefetchAroundTime(time: number, before = this.prefetchBefore, after = this.prefetchAfter): Promise<void> {
     const currentIndex = this.findCurrentIndex(time)
     if (currentIndex < 0) return
-    await this.prefetchRange(currentIndex - before, currentIndex + after)
+    const indices = this.buildPrefetchOrder(currentIndex, before, after, this.state.timestamps.length)
+    await this.prefetchVobSubIndices(indices)
   }
 
   /** Get performance statistics for VobSub renderer */
@@ -3423,6 +4376,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     }
     this.vobsubParser?.setDebandEnabled(enabled)
     this.invalidatePresentation()
+    this.cancelSeekWork()
     // Clear cache to force re-render with new settings
     this.state.frameCache.clear()
     this.clearOffscreenFrameMetadata()
@@ -3438,6 +4392,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     }
     this.vobsubParser?.setDebandThreshold(threshold)
     this.invalidatePresentation()
+    this.cancelSeekWork()
     // Clear cache to force re-render with new settings
     this.state.frameCache.clear()
     this.clearOffscreenFrameMetadata()
@@ -3453,6 +4408,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     }
     this.vobsubParser?.setDebandRange(range)
     this.invalidatePresentation()
+    this.cancelSeekWork()
     // Clear cache to force re-render with new settings
     this.state.frameCache.clear()
     this.clearOffscreenFrameMetadata()
@@ -3468,6 +4424,11 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   dispose(): void {
     super.dispose()
+    this.idxContent = undefined
+    this.cueEnds = null
+    this.cachedTimestampsRef = null
+    this.cachedCueEndsRef = null
+    this.cachedCueIndex = -1
     this.onDemandActive = false
     this.onDemandTotalBytes = 0
     this.onDemandEtag = null
@@ -3492,7 +4453,13 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   private endTimestamps: Float64Array = new Float64Array(0)
   private state = createWorkerState()
   private streamOperationQueue: Promise<void> = Promise.resolve()
-  private streamGeneration = 0
+  private cachedTimestampsRef: Float64Array | null = null
+  private cachedEndTimestampsRef: Float64Array | null = null
+  private cachedTimestampsLen = 0
+  private cachedCueIndex = -1
+  private cachedCueStartMs = 0
+  private cachedCueEndMs = 0
+  private cachedNextStartMs = Number.POSITIVE_INFINITY
   private onLoading?: () => void
   private onLoaded?: () => void
   private onError?: (error: Error) => void
@@ -3515,6 +4482,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         const data = new Uint8Array(this.subContent)
         this.emitLoadProgress('dvb', this.memoryProgress(data.byteLength), 0)
         await this.loadDvbBuffer(data, true)
+        this.subContent = undefined
         this.onLoaded?.()
         return
       }
@@ -3620,7 +4588,10 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
       }
     }
 
+    await initWasm()
+    if (this.disposed) return
     await this.yieldToMain()
+    if (this.disposed) return
     this.dvbParser = new DvbParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
     this.dvbParser.reset()
     const metadata = this.dvbParser.getMetadata()
@@ -3721,7 +4692,10 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   /** Reset the DVB stream while keeping the renderer and canvas ready for more chunks. */
   reset(): Promise<void> {
     return this.enqueueStreamOperation(async () => {
-      this.streamGeneration++
+      this.cancelSeekWork()
+      this.cachedTimestampsRef = null
+      this.cachedEndTimestampsRef = null
+      this.cachedCueIndex = -1
       try {
         if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
           const response = await sendToWorker({ type: 'resetDvb', sessionId: this.state.sessionId })
@@ -3746,7 +4720,8 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         this.clearStreamPresentation()
         this.emitCacheChange(0, 0)
       } finally {
-        this.streamGeneration++
+        this.seekGeneration++
+        this.prefetchToken++
       }
     })
   }
@@ -3799,67 +4774,135 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
   private async loadDvbStreaming(url: string): Promise<void> {
     let usedWorker = false
+    let workerFailed = false
     let indexedOnce = false
+    let lastProgressLoaded = -1
+    let lastProgressCues = -1
 
-    if (this.state.useWorker) {
-      try {
-        this.state.sessionId = createWorkerSessionId()
-        await getOrCreateWorker()
-        this.emitWorkerState(true, false, this.state.sessionId)
-        const begin = await sendToWorker({ type: 'beginDvb', sessionId: this.state.sessionId })
-        if (begin.type === 'error') throw new Error(begin.message)
-        usedWorker = true
-      } catch (workerError) {
-        this.state.useWorker = false
-        usedWorker = false
-        this.emitWorkerState(false, false, this.state.sessionId, true)
-        this.releaseWorkerSession(this.state)
-        this.emitWarning(
-          createSubtitleWarning(
-            'WORKER_FALLBACK',
-            'DVB worker initialization failed, falling back to main-thread rendering.',
-            {
-              format: 'dvb',
-              details: { reason: workerError instanceof Error ? workerError.message : String(workerError) }
-            }
+    const emitProgressDedup = (progress: AssetFetchProgress, indexedCues: number): void => {
+      // Keep progress monotonic even if a mid-stream validator change triggers a clean restart.
+      if (progress.loaded < lastProgressLoaded) return
+      if (progress.loaded === lastProgressLoaded && indexedCues === lastProgressCues) return
+      lastProgressLoaded = progress.loaded
+      lastProgressCues = indexedCues
+      this.emitLoadProgress('dvb', progress, indexedCues)
+    }
+
+    // Overlap worker / main-thread parser startup with the HTTP fetch so network RTT
+    // is not serialized behind worker initialization and WASM compilation.
+    const parserReadyPromise = (async (): Promise<void> => {
+      if (this.state.useWorker) {
+        try {
+          this.state.sessionId = createWorkerSessionId()
+          await getOrCreateWorker()
+          if (this.disposed) return
+          this.emitWorkerState(true, false, this.state.sessionId)
+          const begin = await sendToWorker({ type: 'beginDvb', sessionId: this.state.sessionId })
+          if (this.disposed) {
+            this.releaseWorkerSession(this.state)
+            return
+          }
+          if (begin.type === 'error') throw new Error(begin.message)
+          usedWorker = true
+        } catch (workerError) {
+          if (this.disposed) return
+          this.state.useWorker = false
+          usedWorker = false
+          this.emitWorkerState(false, false, this.state.sessionId, true)
+          this.releaseWorkerSession(this.state)
+          this.emitWarning(
+            createSubtitleWarning(
+              'WORKER_FALLBACK',
+              'DVB worker initialization failed, falling back to main-thread rendering.',
+              {
+                format: 'dvb',
+                details: { reason: workerError instanceof Error ? workerError.message : String(workerError) }
+              }
+            )
           )
-        )
+        }
       }
-    }
 
-    if (!usedWorker) {
-      await this.yieldToMain()
-      this.dvbParser = new DvbParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
-      this.dvbParser.reset()
-    }
+      if (!usedWorker && !this.disposed) {
+        await initWasm()
+        if (this.disposed) return
+        await this.yieldToMain()
+        if (this.disposed) return
+        this.dvbParser = new DvbParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
+        this.dvbParser.reset()
+      }
+    })()
 
     try {
-      const { data, strategy, rangeSupported, total } = await fetchSubtitleAsset(
+      const { byteLength, strategy, rangeSupported, total } = await fetchSubtitleAsset(
         url,
-        this.fetchOptions(this.rangeRequests, (progress) =>
-          this.emitLoadProgress('dvb', progress, this.state.timestamps.length)
-        ),
+        this.fetchOptions(this.rangeRequests, undefined, {
+          assemble: false,
+          onReset: async () => {
+            if (this.disposed) return
+            await parserReadyPromise
+            if (this.disposed) return
+            indexedOnce = false
+            this.cancelSeekWork()
+            this.cachedTimestampsRef = null
+            this.cachedEndTimestampsRef = null
+            this.cachedCueIndex = -1
+            this.state.timestamps = new Float64Array(0)
+            this.endTimestamps = new Float64Array(0)
+            this.state.frameCache.clear()
+            this.state.renderIssues.clear()
+            this.state.pendingRenders.clear()
+            this.clearOffscreenFrameMetadata()
+            this.lastRenderedIndex = -1
+            this.lastRenderedTime = -1
+            if (usedWorker && this.state.sessionId) {
+              const resetRes = await sendToWorker({ type: 'resetDvb', sessionId: this.state.sessionId })
+              if (resetRes.type === 'error') {
+                workerFailed = true
+                throw new Error(resetRes.message)
+              }
+            } else if (this.dvbParser) {
+              this.dvbParser.reset()
+            }
+          }
+        }),
         async (chunk, progress) => {
-          if (chunk.byteLength === 0) return
+          if (chunk.byteLength === 0 || this.disposed) return
+
+          await parserReadyPromise
+          if (this.disposed) return
 
           if (usedWorker && this.state.sessionId) {
-            const transferable = createTransferableBuffer(chunk, true)
-            const response = await sendToWorker({
-              type: 'appendDvb',
-              sessionId: this.state.sessionId,
-              data: transferable
-            })
+            // With assemble: false, chunk is owned exclusively by this callback and can transfer zero-copy.
+            const transferable = createTransferableBuffer(chunk, false)
+            let response: Awaited<ReturnType<typeof sendToWorker>>
+            try {
+              response = await sendToWorker({
+                type: 'appendDvb',
+                sessionId: this.state.sessionId,
+                data: transferable
+              })
+            } catch (err) {
+              workerFailed = true
+              throw err
+            }
+            if (this.disposed) return
             if (response.type === 'dvbProgress') {
               const { timestamps, endTimestamps } = this.mergeDvbTimestamps(response)
               if (response.added > 0 || !indexedOnce) {
                 this.applyDvbIndexState(response.metadata, timestamps, endTimestamps, true, true)
                 indexedOnce = true
+                if (this.isLoaded) {
+                  this.activateProgressivePresentation()
+                  if (this.frameScheduler) this.refreshStreamPresentation()
+                }
               } else {
                 this.state.timestamps = timestamps
                 this.endTimestamps = endTimestamps
                 this.state.metadata = response.metadata
               }
             } else if (response.type === 'error') {
+              workerFailed = true
               throw new Error(response.message)
             }
           } else if (this.dvbParser) {
@@ -3874,21 +4917,37 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
                 false
               )
               indexedOnce = true
+              if (this.isLoaded) {
+                this.activateProgressivePresentation()
+                if (this.frameScheduler) this.refreshStreamPresentation()
+              }
             }
           }
 
-          this.emitLoadProgress('dvb', progress, this.state.timestamps.length)
+          emitProgressDedup(progress, this.state.timestamps.length)
         }
       )
 
+      await parserReadyPromise
+      if (this.disposed) return
+
       if (usedWorker && this.state.sessionId) {
-        const finish = await sendToWorker({ type: 'finishDvb', sessionId: this.state.sessionId })
+        let finish: Awaited<ReturnType<typeof sendToWorker>>
+        try {
+          finish = await sendToWorker({ type: 'finishDvb', sessionId: this.state.sessionId })
+        } catch (err) {
+          workerFailed = true
+          throw err
+        }
+        if (this.disposed) return
         if (finish.type === 'dvbProgress') {
           this.applyDvbIndexState(finish.metadata, finish.timestamps, finish.endTimestamps, false, true)
           this.state.workerReady = true
           this.isLoaded = true
           this.emitWorkerState(true, true, this.state.sessionId)
+          if (this.frameScheduler) this.refreshStreamPresentation()
         } else if (finish.type === 'error') {
+          workerFailed = true
           throw new Error(finish.message)
         }
       } else if (this.dvbParser) {
@@ -3903,13 +4962,13 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         if (metadata.cueCount === 0) {
           this.state.renderIssues.set(-1, 'INVALID_SUBTITLE_DATA')
         }
+        if (this.frameScheduler) this.refreshStreamPresentation()
       }
 
-      this.emitLoadProgress(
-        'dvb',
+      emitProgressDedup(
         {
-          loaded: data.byteLength,
-          total: total ?? data.byteLength,
+          loaded: byteLength,
+          total: total ?? byteLength,
           ratio: 1,
           rangeSupported,
           strategy: strategy as AssetFetchStrategy
@@ -3917,25 +4976,56 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         this.state.timestamps.length
       )
     } catch (error) {
-      if (usedWorker) {
+      await parserReadyPromise.catch(() => {})
+      if (this.disposed) {
+        if (usedWorker) this.releaseWorkerSession(this.state)
+        throw error
+      }
+      if (workerFailed && usedWorker) {
         this.state.useWorker = false
         this.emitWorkerState(false, false, this.state.sessionId, true)
+        this.resetProgressiveStateForFallback(true)
         this.releaseWorkerSession(this.state)
+      } else if (usedWorker) {
+        // Keep healthy worker enabled; detach/reset any partial progressive session before fallback.
+        this.resetProgressiveStateForFallback(false)
+        this.releaseWorkerSession(this.state)
+      } else {
+        this.resetProgressiveStateForFallback(false)
       }
-      if (this.disposed) throw error
+      const isLimitError = error instanceof Error && /byte limit/.test(error.message)
+      if (!workerFailed && (!this.rangeRequests || isLimitError)) {
+        throw error
+      }
+      this.state.timestamps = new Float64Array(0)
+      this.endTimestamps = new Float64Array(0)
+      this.state.frameCache.clear()
+      this.state.renderIssues.clear()
+      this.state.pendingRenders.clear()
+      this.dvbParser?.dispose()
+      this.dvbParser = null
       this.emitWarning(
         createSubtitleWarning('RANGE_FALLBACK', 'Progressive DVB load failed; retrying with a full buffer fetch.', {
           format: 'dvb',
           details: { reason: error instanceof Error ? error.message : String(error) }
         })
       )
-      const { data } = await fetchSubtitleAsset(url, this.fetchOptions(this.rangeRequests))
+      const { data } = await fetchSubtitleAsset(url, this.fetchOptions(false, undefined, { assemble: true }))
+      if (this.disposed) return
       await this.loadDvbBuffer(data, false)
+      if (this.disposed) return
+      if (this.frameScheduler) {
+        await this.ensureWorkerOffscreenAttached()
+        if (!this.disposed) this.refreshStreamPresentation()
+      }
     }
   }
 
   private async loadOnMainThread(data: Uint8Array): Promise<void> {
+    await initWasm()
+    if (this.disposed) return
     await this.yieldToMain()
+    if (this.disposed) return
 
     this.dvbParser = new DvbParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
 
@@ -3946,10 +5036,14 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
           : (cb: () => void) => setTimeout(cb, 0)
 
       scheduleTask(() => {
-        const count = this.dvbParser!.load(data)
-        this.state.timestamps = this.dvbParser!.getTimestamps()
-        this.endTimestamps = this.dvbParser!.getEndTimestamps()
-        this.state.metadata = this.dvbParser!.getMetadata()
+        if (this.disposed || !this.dvbParser) {
+          resolve()
+          return
+        }
+        const count = this.dvbParser.load(data)
+        this.state.timestamps = this.dvbParser.getTimestamps()
+        this.endTimestamps = this.dvbParser.getEndTimestamps()
+        this.state.metadata = this.dvbParser.getMetadata()
         this.isLoaded = true
         this.setParserMetadata(this.state.metadata)
         this.emitIndexed('dvb', this.state.metadata, false)
@@ -3959,6 +5053,11 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
         resolve()
       })
     })
+  }
+
+  protected override getCueEndTime(index: number): number | null {
+    if (index < 0 || index >= this.endTimestamps.length) return null
+    return this.endTimestamps[index] ?? null
   }
 
   protected getWorkerRendererState(): WorkerRendererState {
@@ -3981,50 +5080,81 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     return index < 0 ? undefined : this.renderAtIndex(index)
   }
 
-  protected findCurrentIndex(time: number): number {
-    if (this.state.useWorker && this.state.workerReady) {
-      const timeMs = time * 1000
-      const index = binarySearchTimestamp(this.state.timestamps, timeMs)
-      return index >= 0 && timeMs < (this.endTimestamps[index] ?? this.state.timestamps[index]) ? index : -1
+  private readonly dispatchDvbWorkerRender: WorkerRenderDispatcher = async (index, epoch) => {
+    const response = await sendToWorker({
+      type: 'renderDvbAtIndex',
+      sessionId: this.state.sessionId!,
+      index,
+      epoch
+    })
+    if (response.type === 'dvbFrame') {
+      return {
+        frame: response.frame ? convertFrameData(response.frame) : null,
+        renderIssue: response.renderIssue?.trim() || null,
+        skipped: response.skipped
+      }
     }
-    return this.dvbParser?.findIndexAtTimestamp(time) ?? -1
+    return { frame: null, renderIssue: null }
+  }
+
+  protected findCurrentIndex(time: number): number {
+    const timestamps = this.state.timestamps
+    const ends = this.endTimestamps
+    const len = timestamps.length
+    const timeMs = time * 1000
+
+    if (len > 0 && ends.length === len) {
+      if (
+        this.cachedTimestampsRef === timestamps &&
+        this.cachedEndTimestampsRef === ends &&
+        this.cachedTimestampsLen === len &&
+        this.cachedCueIndex >= 0
+      ) {
+        if (timeMs >= this.cachedCueStartMs && timeMs < this.cachedCueEndMs) {
+          return this.cachedCueIndex
+        }
+        if (timeMs >= this.cachedCueEndMs && timeMs < this.cachedNextStartMs) {
+          return -1
+        }
+      } else if (timeMs < timestamps[0]) {
+        return -1
+      }
+    }
+
+    let rawIndex: number
+    let activeIndex: number
+    if (this.state.useWorker && this.state.workerReady) {
+      rawIndex = binarySearchTimestamp(timestamps, timeMs)
+      activeIndex = rawIndex >= 0 && timeMs < (ends[rawIndex] ?? timestamps[rawIndex]) ? rawIndex : -1
+    } else {
+      activeIndex = this.dvbParser?.findIndexAtTimestamp(time) ?? -1
+      rawIndex = activeIndex
+    }
+
+    if (rawIndex >= 0 && rawIndex < len && ends.length === len) {
+      const nextStart = rawIndex + 1 < len ? timestamps[rawIndex + 1] : Number.POSITIVE_INFINITY
+      this.cachedTimestampsRef = timestamps
+      this.cachedEndTimestampsRef = ends
+      this.cachedTimestampsLen = len
+      this.cachedCueIndex = rawIndex
+      this.cachedCueStartMs = timestamps[rawIndex]
+      this.cachedCueEndMs = Math.min(ends[rawIndex] ?? timestamps[rawIndex], nextStart)
+      this.cachedNextStartMs = nextStart
+    } else {
+      this.cachedCueIndex = -1
+    }
+
+    return activeIndex
   }
 
   protected renderAtIndex(index: number): SubtitleData | undefined {
-    if (this.state.frameCache.has(index)) {
-      return this.state.frameCache.get(index) ?? undefined
+    const cached = getCachedFrame(this.state, index)
+    if (cached !== undefined) {
+      return cached ?? undefined
     }
 
     if (this.state.useWorker && this.state.workerReady) {
-      if (!this.state.pendingRenders.has(index)) {
-        const generation = this.streamGeneration
-        const renderTask = sendToWorker({
-          type: 'renderDvbAtIndex',
-          sessionId: this.state.sessionId!,
-          index
-        }).then((response) => {
-          if (response.type === 'dvbFrame') {
-            return {
-              frame: response.frame ? convertFrameData(response.frame) : null,
-              renderIssue: response.renderIssue?.trim() || null
-            }
-          }
-
-          return { frame: null, renderIssue: null }
-        })
-
-        const renderPromise = renderTask.then(({ frame }) => frame)
-
-        this.state.pendingRenders.set(index, renderPromise)
-        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
-        renderTask.then(({ frame, renderIssue }) => {
-          if (generation !== this.streamGeneration || this.disposed) return
-          setCachedFrame(this.state, index, frame, renderIssue)
-          this.state.pendingRenders.delete(index)
-          this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
-        })
-      }
-      this.watchPendingRender(index, this.state.pendingRenders.get(index)!)
+      this.requestUrgentWorkerRender(index, this.dispatchDvbWorkerRender)
       // Return undefined to indicate async loading in progress
       return undefined
     }
@@ -4035,9 +5165,15 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     return rendered ?? undefined
   }
 
-  protected buildCueMetadata(index: number): SubtitleCueMetadata | null {
+  protected buildCueMetadata(index: number, frameData?: SubtitleData | null): SubtitleCueMetadata | null {
     if (this.dvbParser) {
-      return this.dvbParser.getCueMetadata(index)
+      const resolvedFrame =
+        frameData !== undefined
+          ? frameData
+          : this.state.frameCache.has(index)
+            ? (this.state.frameCache.get(index) ?? null)
+            : undefined
+      return this.dvbParser.getCueMetadata(index, resolvedFrame)
     }
 
     const metadata = this.state.metadata
@@ -4045,7 +5181,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
     const startTime = this.state.timestamps[index]
     const endTime = this.endTimestamps[index] ?? startTime
-    const frame = this.state.frameCache.get(index) ?? null
+    const frame = frameData !== undefined ? frameData : (this.state.frameCache.get(index) ?? null)
     const offscreenFrame = this.getOffscreenFrameMetadata(index)
 
     return {
@@ -4066,14 +5202,8 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   }
 
   protected onSeek(): void {
-    this.state.frameCache.clear()
-    this.state.renderIssues.clear()
-    this.state.pendingRenders.clear()
-    this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
-    if (this.state.useWorker && this.state.workerReady) {
-      sendToWorker({ type: 'clearDvbCache', sessionId: this.state.sessionId! }).catch(() => {})
-    }
-    this.dvbParser?.clearCache()
+    // Keep decoded frames in the LRU cache across seeks; only cancel stale pending work.
+    this.cancelSeekWork()
   }
 
   setCacheLimit(limit: number): void {
@@ -4083,6 +5213,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
   clearFrameCache(): void {
     this.invalidatePresentation()
+    this.cancelSeekWork()
     this.state.frameCache.clear()
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
@@ -4099,20 +5230,34 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   async prefetchRange(startIndex: number, endIndex: number): Promise<void> {
     const safeStart = Math.max(0, Math.min(startIndex, endIndex))
     const safeEnd = Math.min(Math.max(startIndex, endIndex), this.state.timestamps.length - 1)
-
+    const indices: number[] = []
     for (let index = safeStart; index <= safeEnd; index++) {
-      if (this.state.frameCache.has(index)) continue
-      const result = this.renderAtIndex(index)
-      if (result === undefined && this.state.pendingRenders.has(index)) {
-        await this.state.pendingRenders.get(index)
-      }
+      indices.push(index)
     }
+    await this.prefetchIndices(
+      indices,
+      (index) => {
+        const rendered = this.dvbParser?.renderAtIndex(index) ?? null
+        setCachedFrame(this.state, index, rendered, this.dvbParser?.getLastRenderIssue() ?? null)
+        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+      },
+      this.dispatchDvbWorkerRender
+    )
   }
 
   async prefetchAroundTime(time: number, before = this.prefetchBefore, after = this.prefetchAfter): Promise<void> {
     const currentIndex = this.findCurrentIndex(time)
     if (currentIndex < 0) return
-    await this.prefetchRange(currentIndex - before, currentIndex + after)
+    const indices = this.buildPrefetchOrder(currentIndex, before, after, this.state.timestamps.length)
+    await this.prefetchIndices(
+      indices,
+      (index) => {
+        const rendered = this.dvbParser?.renderAtIndex(index) ?? null
+        setCachedFrame(this.state, index, rendered, this.dvbParser?.getLastRenderIssue() ?? null)
+        this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
+      },
+      this.dispatchDvbWorkerRender
+    )
   }
 
   /** Get performance statistics for DVB renderer */
@@ -4128,8 +5273,10 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
   }
 
   dispose(): void {
-    this.streamGeneration++
     super.dispose()
+    this.cachedTimestampsRef = null
+    this.cachedEndTimestampsRef = null
+    this.cachedCueIndex = -1
     this.state.frameCache.clear()
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()

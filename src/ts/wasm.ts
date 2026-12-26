@@ -2,9 +2,10 @@
  * WASM module management for libbitsub.
  *
  * Two builds ship side by side:
- * - `pkg/` targets current engines (reference types + multi-value).
- * - `pkg-compat/` is a WebAssembly MVP build for older engines such as Chromium 57-95
- *   (e.g. Samsung Tizen 5.0-7.0 TVs). Its glue code is not interchangeable with `pkg/`.
+ * - `pkg/` targets current engines (reference types + multi-value + SIMD128).
+ * - `pkg-compat/` is a WebAssembly MVP build for older engines without those
+ *   features (e.g. Safari 15-16.3, Firefox 79-88, Chromium 57-95 / Samsung Tizen
+ *   5.0-7.0 and webOS 5-23 TVs). Its glue code is not interchangeable with `pkg/`.
  */
 
 type WasmModule = typeof import('../../pkg/libbitsub')
@@ -26,9 +27,19 @@ const REFERENCE_TYPES_PROBE = new Uint8Array([
   0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 7, 1, 5, 0, 208, 111, 26, 11
 ])
 
+// (module (func (drop (v128.const i32x4 0 0 0 0))))
+const SIMD128_PROBE = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 23, 1, 21, 0, 253, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 26, 11
+])
+
 function detectWasmVariant(): WasmVariant {
   try {
-    if (WebAssembly.validate(MULTI_VALUE_PROBE) && WebAssembly.validate(REFERENCE_TYPES_PROBE)) {
+    if (
+      WebAssembly.validate(MULTI_VALUE_PROBE) &&
+      WebAssembly.validate(REFERENCE_TYPES_PROBE) &&
+      WebAssembly.validate(SIMD128_PROBE)
+    ) {
       return 'modern'
     }
   } catch {

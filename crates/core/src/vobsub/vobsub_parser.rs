@@ -4,13 +4,18 @@ use memchr::memchr;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::sub_parser::{scan_subtitle_packet, scan_subtitle_packet_checked};
-use super::{
-    DebandConfig, ExtractedVobSub, IdxParseResult, MAX_VOBSUB_IMAGE_PIXELS, SubtitlePacket,
-    SubtitlePacketData, VobSubColconBand, VobSubPalette, VobSubTimestamp, apply_deband,
-    decode_vobsub_rle, extract_vobsub_from_mks, parse_idx, parse_subtitle_packet,
+use super::deband::palette_needs_deband;
+use super::mks_parser::{MksCue, TrackCompression, decode_mks_cue_packet, index_vobsub_mks};
+use super::rle::{fill_rgba_span, read_rle_code};
+use super::sub_parser::{
+    scan_subtitle_duration, scan_subtitle_packet, scan_subtitle_packet_checked,
 };
-use crate::utils::binary_search_timestamp;
+use super::{
+    DebandConfig, IdxParseResult, MAX_VOBSUB_IMAGE_PIXELS, SubtitlePacket, SubtitlePacketData,
+    VobSubColconBand, VobSubPalette, VobSubTimestamp, apply_deband, apply_deband_cropped,
+    decode_vobsub_rle, decode_vobsub_rle_cropped, parse_idx, parse_subtitle_packet,
+};
+use crate::utils::{binary_search_timestamp, crop_rgba_rect, scan_rgba_opaque_bounds};
 
 /// Byte budget for parsed packets held in `packet_cache`.
 const MAX_PACKET_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -261,6 +266,15 @@ enum PacketLookup {
     TruncatedRange,
 }
 
+/// Lazy Matroska subtitle backing store: keeps raw container bytes plus
+/// single-pass indexed cue byte ranges and `BlockDuration`s without eagerly
+/// inflating zlib blocks or synthesizing MPEG-2 PS/PES streams.
+struct MksSource {
+    data: Vec<u8>,
+    compression: TrackCompression,
+    cues: Vec<MksCue>,
+}
+
 /// VobSub subtitle parser and renderer.
 pub struct VobSubParser {
     /// Parsed IDX data
@@ -273,9 +287,11 @@ pub struct VobSubParser {
     sub_total_size: Option<u64>,
     /// Sorted unique `file_position`s from `.idx` for computing cue byte spans
     sorted_unique_positions: Vec<u64>,
+    /// Lazy MKS backing store (when loaded via `load_from_mks`)
+    mks_source: Option<MksSource>,
     /// Timestamps in milliseconds for quick lookup
     timestamps_ms: Vec<u32>,
-    /// Cache for decoded subtitle packets, keyed by SUB file position
+    /// Cache for decoded subtitle packets, keyed by SUB file position or MKS payload offset
     packet_cache: HashMap<u64, Option<SubtitlePacket>>,
     /// Approximate bytes held by `packet_cache`
     packet_cache_bytes: usize,
@@ -296,6 +312,7 @@ impl VobSubParser {
             sparse_store: SparseSubStore::new(MAX_SPARSE_RANGE_BYTES),
             sub_total_size: None,
             sorted_unique_positions: Vec::new(),
+            mks_source: None,
             timestamps_ms: Vec::new(),
             packet_cache: HashMap::new(),
             packet_cache_bytes: 0,
@@ -320,6 +337,7 @@ impl VobSubParser {
         self.sparse_store.clear();
         self.sub_total_size = None;
         self.rebuild_sorted_unique_positions();
+        self.mks_source = None;
         self.loaded_from_idx = true;
     }
 
@@ -328,11 +346,12 @@ impl VobSubParser {
         self.sparse_store.clear();
         self.sub_total_size = Some(sub_data.len() as u64);
         self.last_render_issue = None;
+        self.mks_source = None;
         self.sub_data = Some(sub_data);
     }
 
     pub fn has_sub_data(&self) -> bool {
-        self.sub_data.is_some() || !self.sparse_store.is_empty()
+        self.sub_data.is_some() || self.mks_source.is_some() || !self.sparse_store.is_empty()
     }
 
     /// Record the total `.sub` size in bytes for sparse byte-range mode.
@@ -377,12 +396,12 @@ impl VobSubParser {
     }
 
     /// Return true if all bytes required to decode cue `index` are currently loaded
-    /// in either contiguous `sub_data` or the sparse range store.
+    /// in contiguous `sub_data`, `mks_source`, or the sparse range store.
     pub fn has_sub_range_for_cue(&self, index: usize) -> bool {
         if index >= self.timestamps_ms.len() {
             return false;
         }
-        if self.sub_data.is_some() {
+        if self.sub_data.is_some() || self.mks_source.is_some() {
             return true;
         }
         let Some((cue_start, cue_end)) = self.cue_byte_bounds(index) else {
@@ -394,8 +413,11 @@ impl VobSubParser {
         self.sparse_store.covers(cue_start, cue_end)
     }
 
-    /// Get all cue file positions in the SUB file as `f64` (exact up to 2^53).
+    /// Get all cue file positions in the SUB file (or payload offsets in MKS) as `f64` (exact up to 2^53).
     pub fn get_cue_file_positions(&self) -> Vec<f64> {
+        if let Some(mks) = self.mks_source.as_ref() {
+            return mks.cues.iter().map(|c| c.range.start as f64).collect();
+        }
         self.idx_data.as_ref().map_or_else(Vec::new, |idx_data| {
             idx_data
                 .timestamps
@@ -407,24 +429,34 @@ impl VobSubParser {
 
     /// Load VobSub from a Matroska subtitle container with embedded S_VOBSUB tracks.
     pub fn load_from_mks(&mut self, mks_data: &[u8]) -> Result<(), String> {
+        self.load_from_mks_owned(mks_data.to_vec())
+    }
+
+    /// Load VobSub from an owned Matroska subtitle container buffer without
+    /// copying the container bytes.
+    pub fn load_from_mks_owned(&mut self, mks_data: Vec<u8>) -> Result<(), String> {
         self.dispose();
 
-        let ExtractedVobSub {
-            idx_content,
-            sub_data,
-            language,
-            track_id,
-        } = extract_vobsub_from_mks(mks_data)?;
+        let indexed = index_vobsub_mks(&mks_data)?;
 
-        let mut idx = parse_idx(&idx_content);
-        if language.is_some() {
-            idx.metadata.language = language;
+        let mut idx = parse_idx(&indexed.idx_header);
+        idx.timestamps.clear();
+        if indexed.language.is_some() {
+            idx.metadata.language = indexed.language;
         }
-        if track_id.is_some() {
-            idx.metadata.id = track_id;
+        if indexed.track_id.is_some() {
+            idx.metadata.id = indexed.track_id;
         }
 
-        self.apply_loaded_data(idx, sub_data, true);
+        self.timestamps_ms = indexed.cues.iter().map(|cue| cue.timestamp_ms).collect();
+        self.idx_data = Some(idx);
+        self.sub_data = None;
+        self.mks_source = Some(MksSource {
+            data: mks_data,
+            compression: indexed.compression,
+            cues: indexed.cues,
+        });
+        self.loaded_from_idx = true;
         Ok(())
     }
 
@@ -494,6 +526,7 @@ impl VobSubParser {
         self.sparse_store.clear();
         self.sub_total_size = None;
         self.sorted_unique_positions.clear();
+        self.mks_source = None;
         self.timestamps_ms.clear();
         self.clear_cache();
         self.deband_config = DebandConfig::default();
@@ -607,8 +640,114 @@ impl VobSubParser {
             .saturating_sub(start_time) as f64
     }
 
-    /// Get the cue file position in the SUB file.
+    /// Get all cue end times in milliseconds in a single pass.
+    ///
+    /// For MKS containers with `BlockDuration (0x9B)`, runs in O(N) with zero
+    /// decompression. For `.sub` files, scans durations with a single reusable
+    /// scratch buffer without bloating `packet_cache`.
+    pub fn get_cue_end_times(&mut self) -> Vec<f64> {
+        const MAX_LAST_DURATION_MS: u32 = 5000;
+        let len = self.timestamps_ms.len();
+        let mut ends = Vec::with_capacity(len);
+        if len == 0 {
+            return ends;
+        }
+
+        if let Some(mks) = self.mks_source.as_ref() {
+            for (index, cue) in mks.cues.iter().enumerate() {
+                let start_time = self.timestamps_ms[index];
+                let explicit_duration = if let Some(dur) = cue.duration_ms.filter(|&d| d > 0) {
+                    Some(dur)
+                } else if let Some(cached) = self
+                    .packet_cache
+                    .get(&(cue.range.start as u64))
+                    .and_then(|p| p.as_ref())
+                {
+                    (cached.duration_ms > 0 && cached.duration_ms != 5000)
+                        .then_some(cached.duration_ms)
+                } else {
+                    decode_mks_cue_packet(&mks.data, &mks.compression, cue)
+                        .filter(|p| p.duration_ms > 0 && p.duration_ms != 5000)
+                        .map(|p| p.duration_ms)
+                };
+                let end_time = if index + 1 < len {
+                    let next_start = self.timestamps_ms[index + 1];
+                    match explicit_duration {
+                        Some(dur) => start_time.saturating_add(dur).min(next_start),
+                        None => next_start,
+                    }
+                } else {
+                    start_time.saturating_add(explicit_duration.unwrap_or(MAX_LAST_DURATION_MS))
+                };
+                ends.push(end_time as f64);
+            }
+            return ends;
+        }
+
+        let mut scratch = Vec::new();
+        let mut last_scanned: Option<(u64, Option<u32>)> = None;
+
+        for index in 0..len {
+            let start_time = self.timestamps_ms[index];
+            let pos = self
+                .idx_data
+                .as_ref()
+                .and_then(|idx| idx.timestamps.get(index))
+                .map(|ts| ts.file_position);
+
+            let explicit_duration = if let Some(pos) = pos {
+                if let Some(cached) = self.packet_cache.get(&pos) {
+                    cached
+                        .as_ref()
+                        .filter(|p| p.duration_ms > 0 && p.duration_ms != 5000)
+                        .map(|p| p.duration_ms)
+                } else if let Some((prev_pos, prev_dur)) = last_scanned
+                    && prev_pos == pos
+                {
+                    prev_dur
+                } else if let Some(sub_data) = self.sub_data.as_ref() {
+                    let dur = scan_subtitle_duration(sub_data, pos as usize, &mut scratch)
+                        .filter(|&d| d > 0 && d != 5000);
+                    last_scanned = Some((pos, dur));
+                    dur
+                } else if !self.sparse_store.is_empty() && self.has_sub_range_for_cue(index) {
+                    let dur = self
+                        .sparse_store
+                        .read_contiguous_from(pos, MAX_CUE_SCAN_BYTES as usize)
+                        .and_then(|(slice, _)| scan_subtitle_duration(&slice, 0, &mut scratch))
+                        .filter(|&d| d > 0 && d != 5000);
+                    last_scanned = Some((pos, dur));
+                    dur
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let end_time = if index + 1 < len {
+                let next_start = self.timestamps_ms[index + 1];
+                match explicit_duration {
+                    Some(dur) => start_time.saturating_add(dur).min(next_start),
+                    None => next_start,
+                }
+            } else {
+                start_time.saturating_add(explicit_duration.unwrap_or(MAX_LAST_DURATION_MS))
+            };
+            ends.push(end_time as f64);
+        }
+
+        ends
+    }
+
+    /// Get the cue file position in the SUB file (or payload offset in MKS).
     pub fn get_cue_file_position(&self, index: usize) -> f64 {
+        if let Some(mks) = self.mks_source.as_ref() {
+            return mks
+                .cues
+                .get(index)
+                .map_or(-1.0, |cue| cue.range.start as f64);
+        }
         self.idx_data
             .as_ref()
             .and_then(|idx_data| idx_data.timestamps.get(index).copied())
@@ -627,6 +766,7 @@ impl VobSubParser {
         self.sub_data = Some(sub_data);
         self.sparse_store.clear();
         self.rebuild_sorted_unique_positions();
+        self.mks_source = None;
         self.loaded_from_idx = loaded_from_idx;
     }
 
@@ -698,12 +838,22 @@ impl VobSubParser {
         // Maximum duration for the last subtitle (no next subtitle to clamp to)
         const MAX_LAST_DURATION_MS: u32 = 5000;
 
-        // Try to get explicit duration from control sequence first
-        let _ = self.ensure_packet_cached(index);
-        let explicit_duration = self
-            .cached_packet(index)
-            .filter(|p| p.duration_ms > 0 && p.duration_ms != 5000)
-            .map(|p| p.duration_ms);
+        // For MKS containers, use BlockDuration (0x9B) directly without inflating the cue.
+        let explicit_duration = if let Some(dur) = self
+            .mks_source
+            .as_ref()
+            .and_then(|mks| mks.cues.get(index))
+            .and_then(|cue| cue.duration_ms)
+            .filter(|&d| d > 0)
+        {
+            Some(dur)
+        } else {
+            // Fall back to explicit duration from SPU control sequence
+            let _ = self.ensure_packet_cached(index);
+            self.cached_packet(index)
+                .filter(|p| p.duration_ms > 0 && p.duration_ms != 5000)
+                .map(|p| p.duration_ms)
+        };
 
         // Check if we have a next subtitle
         if index + 1 < self.timestamps_ms.len() {
@@ -725,7 +875,31 @@ impl VobSubParser {
         }
     }
 
+    fn cache_key(&self, index: usize) -> Option<u64> {
+        if let Some(mks) = self.mks_source.as_ref() {
+            return mks.cues.get(index).map(|cue| cue.range.start as u64);
+        }
+        self.idx_data
+            .as_ref()?
+            .timestamps
+            .get(index)
+            .map(|ts| ts.file_position)
+    }
+
     fn ensure_packet_cached(&mut self, index: usize) -> PacketLookup {
+        if let Some(mks) = self.mks_source.as_ref() {
+            let Some(cue) = mks.cues.get(index) else {
+                return PacketLookup::NoData;
+            };
+            let key = cue.range.start as u64;
+            if self.packet_cache.contains_key(&key) {
+                return PacketLookup::Ready;
+            }
+            let packet = decode_mks_cue_packet(&mks.data, &mks.compression, cue);
+            self.insert_packet_cache(key, packet);
+            return PacketLookup::Ready;
+        }
+
         let Some(idx_data) = self.idx_data.as_ref() else {
             return PacketLookup::NoData;
         };
@@ -779,10 +953,9 @@ impl VobSubParser {
     }
 
     fn cached_packet(&self, index: usize) -> Option<&SubtitlePacket> {
-        let idx_data = self.idx_data.as_ref()?;
-        let file_position = idx_data.timestamps.get(index)?.file_position;
+        let key = self.cache_key(index)?;
         self.packet_cache
-            .get(&file_position)
+            .get(&key)
             .and_then(|packet| packet.as_ref())
     }
 
@@ -819,9 +992,226 @@ impl VobSubParser {
             self.last_render_issue = Some("INVALID_PACKET".to_string());
             return None;
         };
-        let sub_data = self.sub_data.as_deref().unwrap_or(&[]);
+        let backing_data = self
+            .sub_data
+            .as_deref()
+            .or_else(|| self.mks_source.as_ref().map(|mks| mks.data.as_slice()))
+            .unwrap_or(&[]);
 
-        Some(self.render_packet(packet, sub_data, &idx_data.palette, &idx_data.metadata))
+        Some(self.render_packet(packet, backing_data, &idx_data.palette, &idx_data.metadata))
+    }
+
+    /// Render a VobSub cue as a 4-color pre-indexed region when debanding is disabled and the
+    /// packet has no `CHG_COLCON` overrides; returns `None` to signal RGBA fallback otherwise.
+    #[cfg(feature = "encode")]
+    pub(crate) fn render_indexed_at_index(
+        &mut self,
+        index: usize,
+    ) -> Option<crate::encode::EncodeRegion> {
+        if self.deband_config.enabled || index >= self.timestamps_ms.len() {
+            return None;
+        }
+        if self.ensure_packet_cached(index) != PacketLookup::Ready {
+            return None;
+        }
+        let idx_data = self.idx_data.as_ref()?;
+        let backing_data = self
+            .sub_data
+            .as_deref()
+            .or_else(|| self.mks_source.as_ref().map(|mks| mks.data.as_slice()))
+            .unwrap_or(&[]);
+        let packet = self.cached_packet(index)?;
+        if !packet.colcon_bands().is_empty() || packet.width == 0 || packet.height == 0 {
+            return None;
+        }
+
+        let indices = super::rle::decode_vobsub_rle_indexed(packet, backing_data);
+        if indices.is_empty() {
+            return None;
+        }
+        let lut = build_vobsub_lut4(packet.color_indices, packet.alpha_values, &idx_data.palette);
+        Some(crate::encode::EncodeRegion::from_indexed(
+            packet.x,
+            packet.y,
+            packet.width,
+            packet.height,
+            indices,
+            lut.to_vec(),
+        ))
+    }
+
+    /// Render subtitle at the given index with tight transparent-margin cropping
+    /// directly from 2-bit RLE (and bit-exact cropped debanding when enabled).
+    ///
+    /// For valid packets whose pixels are all transparent, returns a `VobSubFrame`
+    /// with `width = 0`, `height = 0`, and empty `rgba`.
+    pub fn render_cropped_at_index(&mut self, index: usize) -> Option<VobSubFrame> {
+        self.last_render_issue = None;
+
+        if index >= self.timestamps_ms.len() {
+            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+            return None;
+        }
+
+        match self.ensure_packet_cached(index) {
+            PacketLookup::Ready => {}
+            PacketLookup::NoData => {
+                self.last_render_issue = Some("NO_DATA".to_string());
+                return None;
+            }
+            PacketLookup::MissingRange => {
+                self.last_render_issue = Some("RANGE_MISSING".to_string());
+                return None;
+            }
+            PacketLookup::TruncatedRange => {
+                self.last_render_issue = Some("RANGE_TRUNCATED".to_string());
+                return None;
+            }
+        }
+
+        let Some(idx_data) = self.idx_data.as_ref() else {
+            self.last_render_issue = Some("NO_DATA".to_string());
+            return None;
+        };
+        let Some(packet) = self.cached_packet(index) else {
+            self.last_render_issue = Some("INVALID_PACKET".to_string());
+            return None;
+        };
+        let backing_data = self
+            .sub_data
+            .as_deref()
+            .or_else(|| self.mks_source.as_ref().map(|mks| mks.data.as_slice()))
+            .unwrap_or(&[]);
+
+        Some(self.render_packet_cropped(
+            packet,
+            backing_data,
+            &idx_data.palette,
+            &idx_data.metadata,
+        ))
+    }
+
+    /// Render a packet with tight transparent-margin cropping.
+    fn render_packet_cropped(
+        &self,
+        packet: &SubtitlePacket,
+        sub_data: &[u8],
+        palette: &VobSubPalette,
+        metadata: &super::VobSubMetadata,
+    ) -> VobSubFrame {
+        let full_w = packet.width as usize;
+        let full_h = packet.height as usize;
+        let full_pixels = full_w.saturating_mul(full_h);
+        let deband_active = self.deband_config.enabled && full_pixels <= MAX_DEBAND_PIXELS;
+
+        // Fast 2-pass RLE tight-crop path for standard packets without CHG_COLCON.
+        if packet.colcon_bands().is_empty() {
+            let Some(cropped) = decode_vobsub_rle_cropped(packet, sub_data, palette) else {
+                return VobSubFrame {
+                    screen_width: metadata.width,
+                    screen_height: metadata.height,
+                    x: packet.x,
+                    y: packet.y,
+                    width: 0,
+                    height: 0,
+                    rgba: Vec::new(),
+                };
+            };
+
+            let deband_needed = if deband_active {
+                let (mut opaque_mask, mut used_mask) = (0u16, 0u16);
+                for i in 0..4 {
+                    let bit = 1u16 << (packet.color_indices[i] & 0x0F);
+                    used_mask |= bit;
+                    if packet.alpha_values[i] != 0 {
+                        opaque_mask |= bit;
+                    }
+                }
+                palette_needs_deband(
+                    opaque_mask,
+                    used_mask,
+                    palette,
+                    self.deband_config.threshold,
+                )
+            } else {
+                false
+            };
+
+            if !deband_needed {
+                return VobSubFrame {
+                    screen_width: metadata.width,
+                    screen_height: metadata.height,
+                    x: packet.x.saturating_add(cropped.x_offset),
+                    y: packet.y.saturating_add(cropped.y_offset),
+                    width: cropped.width,
+                    height: cropped.height,
+                    rgba: cropped.rgba,
+                };
+            }
+
+            if let Some(outside_color) = cropped.uniform_transparent_color {
+                let rgba = apply_deband_cropped(
+                    &cropped.rgba,
+                    cropped.width as usize,
+                    cropped.height as usize,
+                    full_w,
+                    full_h,
+                    cropped.x_offset as usize,
+                    cropped.y_offset as usize,
+                    outside_color,
+                    &self.deband_config,
+                );
+                return VobSubFrame {
+                    screen_width: metadata.width,
+                    screen_height: metadata.height,
+                    x: packet.x.saturating_add(cropped.x_offset),
+                    y: packet.y.saturating_add(cropped.y_offset),
+                    width: cropped.width,
+                    height: cropped.height,
+                    rgba,
+                };
+            }
+        }
+
+        // Exact fallback for CHG_COLCON or multi-RGB transparent palettes under deband:
+        // render full frame, deband if active, then tight-crop the RGBA buffer.
+        let full = self.render_packet(packet, sub_data, palette, metadata);
+        let Some((cx, cy, cw, ch)) =
+            scan_rgba_opaque_bounds(&full.rgba, full.width as usize, full.height as usize)
+        else {
+            return VobSubFrame {
+                screen_width: metadata.width,
+                screen_height: metadata.height,
+                x: packet.x,
+                y: packet.y,
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            };
+        };
+
+        let rgba = if cx == 0 && cy == 0 && cw == full.width && ch == full.height {
+            full.rgba
+        } else {
+            crop_rgba_rect(
+                &full.rgba,
+                full.width as usize,
+                cx as usize,
+                cy as usize,
+                cw as usize,
+                ch as usize,
+            )
+        };
+
+        VobSubFrame {
+            screen_width: metadata.width,
+            screen_height: metadata.height,
+            x: packet.x.saturating_add(cx),
+            y: packet.y.saturating_add(cy),
+            width: cw,
+            height: ch,
+            rgba,
+        }
     }
 
     /// Render a packet to a frame.
@@ -838,15 +1228,43 @@ impl VobSubParser {
             decode_vobsub_rle_with_colcon(packet, sub_data, palette)
         };
 
-        // Apply debanding if enabled
+        // Apply debanding if enabled, skipping via Tier 1 O(1) exact no-op proof
+        // whenever no (opaque, used) palette pair is closer than threshold.
         let pixel_count = packet.width as usize * packet.height as usize;
         if self.deband_config.enabled && pixel_count <= MAX_DEBAND_PIXELS {
-            rgba = apply_deband(
-                &rgba,
-                packet.width as usize,
-                packet.height as usize,
-                &self.deband_config,
-            );
+            let (mut opaque_mask, mut used_mask) = (0u16, 0u16);
+            for i in 0..4 {
+                let bit = 1u16 << (packet.color_indices[i] & 0x0F);
+                used_mask |= bit;
+                if packet.alpha_values[i] != 0 {
+                    opaque_mask |= bit;
+                }
+            }
+            for band in packet.colcon_bands() {
+                for seg in &band.segments {
+                    for i in 0..4 {
+                        let bit = 1u16 << (seg.color_indices[i] & 0x0F);
+                        used_mask |= bit;
+                        if seg.alpha_values[i] != 0 {
+                            opaque_mask |= bit;
+                        }
+                    }
+                }
+            }
+
+            if palette_needs_deband(
+                opaque_mask,
+                used_mask,
+                palette,
+                self.deband_config.threshold,
+            ) {
+                rgba = apply_deband(
+                    &rgba,
+                    packet.width as usize,
+                    packet.height as usize,
+                    &self.deband_config,
+                );
+            }
         }
 
         VobSubFrame {
@@ -912,7 +1330,8 @@ fn build_vobsub_lut4(
 struct PreparedColconBand {
     start_line: u16,
     end_line: u16,
-    segments: Vec<(u16, [[u8; 4]; 4])>,
+    /// Strictly ascending relative X start offsets (`0..width`) with their 4-color LUT.
+    segments: Vec<(usize, [[u8; 4]; 4])>,
 }
 
 /// Decode VobSub 2-bit interlaced RLE applying DVD `CHG_COLCON` (`0x07`) per-(row, col) overrides.
@@ -944,19 +1363,29 @@ fn decode_vobsub_rle_with_colcon(
     let prepared_bands: Vec<PreparedColconBand> = packet
         .colcon_bands()
         .iter()
-        .map(|band| PreparedColconBand {
-            start_line: band.start_line,
-            end_line: band.end_line,
-            segments: band
-                .segments
-                .iter()
-                .map(|seg| {
-                    (
-                        seg.start_col,
-                        build_vobsub_lut4(seg.color_indices, seg.alpha_values, palette),
-                    )
-                })
-                .collect(),
+        .map(|band| {
+            // Convert absolute start_col to relative X (`0..width`) and coalesce
+            // duplicate relative starts keeping the last segment (matches `.rev().find`).
+            let mut segments: Vec<(usize, [[u8; 4]; 4])> = Vec::with_capacity(band.segments.len());
+            for seg in &band.segments {
+                let rel_x = seg.start_col.saturating_sub(packet.x) as usize;
+                if rel_x >= width {
+                    continue;
+                }
+                let lut = build_vobsub_lut4(seg.color_indices, seg.alpha_values, palette);
+                if let Some(last) = segments.last_mut()
+                    && last.0 == rel_x
+                {
+                    last.1 = lut;
+                } else {
+                    segments.push((rel_x, lut));
+                }
+            }
+            PreparedColconBand {
+                start_line: band.start_line,
+                end_line: band.end_line,
+                segments,
+            }
         })
         .collect();
 
@@ -966,7 +1395,6 @@ fn decode_vobsub_rle_with_colcon(
         width,
         height,
         0,
-        packet.x,
         packet.y,
         &base_lut,
         &prepared_bands,
@@ -977,7 +1405,6 @@ fn decode_vobsub_rle_with_colcon(
         width,
         height,
         1,
-        packet.x,
         packet.y,
         &base_lut,
         &prepared_bands,
@@ -993,13 +1420,13 @@ fn decode_field_with_colcon(
     width: usize,
     height: usize,
     start_line: usize,
-    packet_x: u16,
     packet_y: u16,
     base_lut: &[[u8; 4]; 4],
     bands: &[PreparedColconBand],
 ) {
     let mut byte_pos = 0usize;
     let mut nibble_pos = 0usize;
+    let row_bytes_len = width * 4;
     let mut y = start_line;
 
     while y < height {
@@ -1009,14 +1436,20 @@ fn decode_field_with_colcon(
             nibble_pos = 0;
         }
 
+        let row_start = y * row_bytes_len;
+        let Some(row) = rgba.get_mut(row_start..row_start + row_bytes_len) else {
+            break;
+        };
+
         let abs_y = packet_y.saturating_add(y as u16);
         let active_band = bands
             .iter()
             .rev()
             .find(|b| b.start_line <= abs_y && abs_y <= b.end_line);
+        let mut seg_cursor = 0usize;
 
         if byte_pos >= field_data.len() {
-            fill_colcon_span(rgba, width, y, 0, width, 0, packet_x, base_lut, active_band);
+            fill_colcon_span(row, 0, width, 0, base_lut, active_band, &mut seg_cursor);
             y += 2;
             continue;
         }
@@ -1026,28 +1459,27 @@ fn decode_field_with_colcon(
             let prev_nibble_pos = nibble_pos;
 
             let (color_idx, run_length, new_byte_pos, new_nibble_pos) =
-                read_rle_code_colcon(field_data, byte_pos, nibble_pos);
+                read_rle_code(field_data, byte_pos, nibble_pos);
             byte_pos = new_byte_pos;
             nibble_pos = new_nibble_pos;
 
             if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
                 byte_pos += 1;
                 nibble_pos = 0;
-                fill_colcon_span(rgba, width, y, x, width, 0, packet_x, base_lut, active_band);
+                fill_colcon_span(row, x, width, 0, base_lut, active_band, &mut seg_cursor);
+                x = width;
                 break;
             }
 
             if run_length == 0 {
                 fill_colcon_span(
-                    rgba,
-                    width,
-                    y,
+                    row,
                     x,
                     width,
                     color_idx,
-                    packet_x,
                     base_lut,
                     active_band,
+                    &mut seg_cursor,
                 );
                 x = width;
                 break;
@@ -1055,121 +1487,79 @@ fn decode_field_with_colcon(
 
             let end_x = (x + run_length).min(width);
             fill_colcon_span(
-                rgba,
-                width,
-                y,
+                row,
                 x,
                 end_x,
                 color_idx,
-                packet_x,
                 base_lut,
                 active_band,
+                &mut seg_cursor,
             );
             x = end_x;
         }
 
         if x < width {
-            fill_colcon_span(rgba, width, y, x, width, 0, packet_x, base_lut, active_band);
+            fill_colcon_span(row, x, width, 0, base_lut, active_band, &mut seg_cursor);
         }
 
         y += 2;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Fill an RLE span `[x_start..x_end]` by splitting at sorted `CHG_COLCON`
+/// segment boundaries once per run rather than searching per pixel.
 #[inline]
 fn fill_colcon_span(
-    rgba: &mut [u8],
-    width: usize,
-    y: usize,
+    row: &mut [u8],
     x_start: usize,
     x_end: usize,
     color_idx: usize,
-    packet_x: u16,
     base_lut: &[[u8; 4]; 4],
     active_band: Option<&PreparedColconBand>,
+    seg_cursor: &mut usize,
 ) {
-    let row_base = y * width;
+    if x_start >= x_end {
+        return;
+    }
     match active_band {
         None => {
-            let color = &base_lut[color_idx];
-            for x in x_start..x_end {
-                let off = (row_base + x) * 4;
-                if off + 4 <= rgba.len() {
-                    rgba[off..off + 4].copy_from_slice(color);
-                }
-            }
+            fill_rgba_span(row, x_start, x_end, base_lut[color_idx]);
         }
-        Some(band) if band.segments.len() == 1 && band.segments[0].0 <= packet_x => {
-            let color = &band.segments[0].1[color_idx];
-            for x in x_start..x_end {
-                let off = (row_base + x) * 4;
-                if off + 4 <= rgba.len() {
-                    rgba[off..off + 4].copy_from_slice(color);
-                }
-            }
+        Some(band) if band.segments.is_empty() => {
+            fill_rgba_span(row, x_start, x_end, base_lut[color_idx]);
+        }
+        Some(band) if band.segments.len() == 1 && band.segments[0].0 == 0 => {
+            fill_rgba_span(row, x_start, x_end, band.segments[0].1[color_idx]);
         }
         Some(band) => {
-            for x in x_start..x_end {
-                let abs_x = packet_x.saturating_add(x as u16);
-                let lut = band
-                    .segments
-                    .iter()
-                    .rev()
-                    .find(|(start_col, _)| *start_col <= abs_x)
-                    .map_or(base_lut, |(_, seg_lut)| seg_lut);
-                let off = (row_base + x) * 4;
-                if off + 4 <= rgba.len() {
-                    rgba[off..off + 4].copy_from_slice(&lut[color_idx]);
+            let segments = &band.segments;
+            let mut cur_x = x_start;
+            let mut idx = *seg_cursor;
+            while idx < segments.len() && segments[idx].0 <= cur_x {
+                idx += 1;
+            }
+
+            while cur_x < x_end {
+                let next_boundary = if idx < segments.len() {
+                    segments[idx].0
+                } else {
+                    x_end
+                };
+                let sub_end = x_end.min(next_boundary);
+                let color = if idx == 0 {
+                    base_lut[color_idx]
+                } else {
+                    segments[idx - 1].1[color_idx]
+                };
+                fill_rgba_span(row, cur_x, sub_end, color);
+                cur_x = sub_end;
+                if idx < segments.len() && cur_x >= segments[idx].0 {
+                    idx += 1;
                 }
             }
+            *seg_cursor = idx;
         }
     }
-}
-
-#[inline]
-fn read_rle_code_colcon(
-    data: &[u8],
-    mut byte_pos: usize,
-    mut nibble_pos: usize,
-) -> (usize, usize, usize, usize) {
-    let read_nibble = |data: &[u8], bp: &mut usize, np: &mut usize| -> u8 {
-        let nibble = if *bp >= data.len() {
-            0
-        } else {
-            let byte = data[*bp];
-            if *np == 0 {
-                (byte >> 4) & 0x0F
-            } else {
-                byte & 0x0F
-            }
-        };
-        if *np == 0 {
-            *np = 1;
-        } else {
-            *np = 0;
-            *bp += 1;
-        }
-        nibble
-    };
-
-    let n0 = read_nibble(data, &mut byte_pos, &mut nibble_pos) as usize;
-    if n0 >= 0x04 {
-        return (n0 & 0x03, n0 >> 2, byte_pos, nibble_pos);
-    }
-    let n1 = read_nibble(data, &mut byte_pos, &mut nibble_pos) as usize;
-    let val8 = (n0 << 4) | n1;
-    if val8 >= 0x10 {
-        return (val8 & 0x03, val8 >> 2, byte_pos, nibble_pos);
-    }
-    let n2 = read_nibble(data, &mut byte_pos, &mut nibble_pos) as usize;
-    let val12 = (val8 << 4) | n2;
-    if val12 >= 0x040 {
-        return (val12 & 0x03, val12 >> 2, byte_pos, nibble_pos);
-    }
-    let n3 = read_nibble(data, &mut byte_pos, &mut nibble_pos) as usize;
-    let val16 = (val12 << 4) | n3;
-    (val16 & 0x03, val16 >> 2, byte_pos, nibble_pos)
 }
 
 #[cfg(test)]
@@ -1300,6 +1690,8 @@ timestamp: 00:00:05:500, filepos: 00001000
         assert!(!sparse_parser.has_sub_range_for_cue(0));
         assert!(sparse_parser.render_at_index(0).is_none());
         assert_eq!(sparse_parser.last_render_issue(), "RANGE_MISSING");
+        assert!(sparse_parser.render_cropped_at_index(0).is_none());
+        assert_eq!(sparse_parser.last_render_issue(), "RANGE_MISSING");
 
         // Test first, middle, and final cue (EOF boundary)
         let last = ref_parser.count() - 1;
@@ -1325,8 +1717,30 @@ timestamp: 00:00:05:500, filepos: 00001000
             assert_eq!(sparse_frame.width, ref_frame.width);
             assert_eq!(sparse_frame.height, ref_frame.height);
             assert_eq!(sparse_frame.rgba, ref_frame.rgba);
+
+            let sparse_cropped = sparse_parser
+                .render_cropped_at_index(cue_idx)
+                .expect("sparse cropped render should succeed");
+            let ref_cropped = ref_parser
+                .render_cropped_at_index(cue_idx)
+                .expect("ref cropped render should succeed");
+            assert_eq!(sparse_cropped.x, ref_cropped.x);
+            assert_eq!(sparse_cropped.y, ref_cropped.y);
+            assert_eq!(sparse_cropped.width, ref_cropped.width);
+            assert_eq!(sparse_cropped.height, ref_cropped.height);
+            assert_eq!(sparse_cropped.rgba, ref_cropped.rgba);
+
             assert_eq!(
                 sparse_parser.get_cue_end_time(cue_idx),
+                ref_parser.get_cue_end_time(cue_idx)
+            );
+        }
+
+        // Bulk get_cue_end_times matches loaded sparse cues without failing
+        let bulk_sparse_ends = sparse_parser.get_cue_end_times();
+        for &cue_idx in &[0usize, ref_parser.count() / 2, last] {
+            assert_eq!(
+                bulk_sparse_ends[cue_idx],
                 ref_parser.get_cue_end_time(cue_idx)
             );
         }
@@ -1392,11 +1806,14 @@ timestamp: 00:00:05:500, filepos: 00001000
         assert!(!parser.has_sub_range_for_cue(0));
         assert!(parser.render_at_index(0).is_none());
         assert_eq!(parser.last_render_issue(), "RANGE_TRUNCATED");
+        assert!(parser.render_cropped_at_index(0).is_none());
+        assert_eq!(parser.last_render_issue(), "RANGE_TRUNCATED");
 
         // Now supply the complete cue 0 range -> should decode cleanly (not poisoned by cached None)
         parser.add_sub_range(pos0 as u64, sub[pos0..pos1].to_vec());
         assert!(parser.has_sub_range_for_cue(0));
         assert!(parser.render_at_index(0).is_some());
+        assert!(parser.render_cropped_at_index(0).is_some());
     }
 
     #[test]
@@ -1434,6 +1851,415 @@ timestamp: 00:00:05:500, filepos: 00001000
         let f0 = parser.render_at_index(0).expect("cue 0");
         let f1 = parser.render_at_index(1).expect("duplicate cue 1");
         assert_eq!(f0.rgba, f1.rgba);
+    }
+
+    #[test]
+    fn vobsub_render_cropped_is_bit_exact_on_all_294_real_cues() {
+        let idx = include_str!("../testfiles/vobsub.idx");
+        let sub = include_bytes!("../testfiles/vobsub.sub");
+
+        let composite = |frame: &VobSubFrame| -> Vec<u8> {
+            let sw = frame.screen_width as usize;
+            let sh = frame.screen_height as usize;
+            let mut screen = vec![0u8; sw * sh * 4];
+            let fw = frame.width as usize;
+            let fh = frame.height as usize;
+            for py in 0..fh {
+                let sy = frame.y as usize + py;
+                if sy >= sh {
+                    continue;
+                }
+                for px in 0..fw {
+                    let sx = frame.x as usize + px;
+                    if sx >= sw {
+                        continue;
+                    }
+                    let s = (py * fw + px) * 4;
+                    if frame.rgba[s + 3] == 0 {
+                        continue;
+                    }
+                    let d = (sy * sw + sx) * 4;
+                    screen[d..d + 4].copy_from_slice(&frame.rgba[s..s + 4]);
+                }
+            }
+            screen
+        };
+
+        for deband in [false, true] {
+            let mut parser = VobSubParser::new();
+            parser.load_from_data(idx, sub.to_vec());
+            parser.set_deband_enabled(deband);
+            let count = parser.count();
+            assert_eq!(count, 294);
+
+            let mut total_full_bytes = 0usize;
+            let mut total_cropped_bytes = 0usize;
+            for i in 0..count {
+                let full = parser.render_at_index(i).expect("full frame");
+                let cropped = parser.render_cropped_at_index(i).expect("cropped frame");
+                total_full_bytes += full.rgba.len();
+                total_cropped_bytes += cropped.rgba.len();
+                assert_eq!(
+                    composite(&cropped),
+                    composite(&full),
+                    "VobSub cue {i} (deband={deband}) cropped vs full mismatch"
+                );
+            }
+            assert!(
+                total_cropped_bytes < total_full_bytes,
+                "expected cropping to shrink total RGBA bytes (deband={deband})"
+            );
+        }
+    }
+
+    #[test]
+    fn vobsub_render_cropped_handles_transparent_and_corner_packets() {
+        let mut palette = VobSubPalette::default();
+        palette.rgba[0] = crate::utils::rgb_to_rgba(10, 20, 30, 255);
+        palette.rgba[1] = crate::utils::rgb_to_rgba(240, 230, 220, 255);
+        palette.rgba[2] = crate::utils::rgb_to_rgba(50, 60, 70, 255);
+        let metadata = super::super::VobSubMetadata {
+            width: 32,
+            height: 16,
+            ..Default::default()
+        };
+
+        let parser = VobSubParser::new();
+
+        // 1. Fully transparent packet
+        let empty_pkt = SubtitlePacket {
+            timestamp_ms: 0,
+            duration_ms: 1000,
+            x: 4,
+            y: 4,
+            width: 8,
+            height: 4,
+            color_indices: [0, 1, 2, 3],
+            alpha_values: [0, 0, 0, 0],
+            packet_data: SubtitlePacketData::Owned(vec![0x00, 0x00]),
+            even_field_range: 0..2,
+            odd_field_range: 0..2,
+        };
+        let empty_frame = parser.render_packet_cropped(&empty_pkt, &[], &palette, &metadata);
+        assert_eq!((empty_frame.width, empty_frame.height), (0, 0));
+        assert!(empty_frame.rgba.is_empty());
+
+        // 2. Single 1x1 pixel at (0,0) and multi-RGB transparent palette under deband=true
+        // Even field line 0: 1px color 1 (nibble 0x5), then EOL color 2 (0x00, 0x02) -> nibbles 5, 0, 0, 0, 2, 0 -> bytes 0x50, 0x00, 0x20
+        // Odd field: empty (fills color 0, which has different RGB from color 2 while both have alpha=0!)
+        let corner_pkt = SubtitlePacket {
+            timestamp_ms: 0,
+            duration_ms: 1000,
+            x: 2,
+            y: 3,
+            width: 8,
+            height: 4,
+            color_indices: [0, 1, 2, 3],
+            alpha_values: [0, 15, 0, 15],
+            packet_data: SubtitlePacketData::Owned(vec![0x50, 0x00, 0x20]),
+            even_field_range: 0..3,
+            odd_field_range: 0..0,
+        };
+        let full = parser.render_packet(&corner_pkt, &[], &palette, &metadata);
+        let cropped = parser.render_packet_cropped(&corner_pkt, &[], &palette, &metadata);
+        assert_eq!(
+            (cropped.x, cropped.y, cropped.width, cropped.height),
+            (2, 3, 1, 1)
+        );
+        assert_eq!(&cropped.rgba[0..4], &full.rgba[0..4]);
+    }
+
+    #[test]
+    fn bulk_get_cue_end_times_matches_singular_without_bloating_packet_cache() {
+        let idx_str = include_str!("../testfiles/vobsub.idx");
+        let sub_bytes = include_bytes!("../testfiles/vobsub.sub");
+
+        let mut bulk_parser = VobSubParser::new();
+        bulk_parser.load_from_data(idx_str, sub_bytes.to_vec());
+        let bulk_ends = bulk_parser.get_cue_end_times();
+        assert_eq!(
+            bulk_parser.packet_cache.len(),
+            0,
+            "bulk get_cue_end_times should not bloat packet_cache"
+        );
+
+        let mut singular_parser = VobSubParser::new();
+        singular_parser.load_from_data(idx_str, sub_bytes.to_vec());
+        let singular_ends: Vec<f64> = (0..singular_parser.count())
+            .map(|i| singular_parser.get_cue_end_time(i))
+            .collect();
+
+        assert_eq!(bulk_ends, singular_ends);
+    }
+
+    #[test]
+    fn colcon_span_splitting_matches_per_pixel_reference_including_edge_cases() {
+        use super::super::VobSubColconSegment;
+        use crate::utils::rgb_to_rgba;
+
+        let mut palette = VobSubPalette::default();
+        for i in 0..16u8 {
+            palette.rgba[i as usize] = rgb_to_rgba(
+                i.wrapping_mul(17),
+                255 - i.wrapping_mul(15),
+                i.wrapping_mul(37),
+                255,
+            );
+        }
+
+        let width = 40u16;
+        let height = 8u16;
+        let packet_x = 10u16;
+        let packet_y = 20u16;
+        // 4 lines per field: runs that span multiple segment boundaries (run=13, 13, 14).
+        // 13 -> 8-bit (13<<2)|color, 14 -> 8-bit (14<<2)|color.
+        let mut even_field = Vec::new();
+        let mut odd_field = Vec::new();
+        for row in 0..4u8 {
+            let line = [
+                ((13 << 2) | (row & 3)),
+                ((13 << 2) | ((row + 1) & 3)),
+                ((14 << 2) | ((row + 2) & 3)),
+            ];
+            even_field.extend_from_slice(&line);
+            odd_field.extend_from_slice(&line);
+        }
+        let even_len = even_field.len();
+        let mut data = even_field;
+        data.extend_from_slice(&odd_field);
+
+        // Edge cases:
+        // - segment starting before packet_x (col 4) and duplicate col 10 (later wins)
+        // - segment starting mid-run (col 18, col 25, duplicate col 25)
+        // - segment starting past right edge (col 60, ignored)
+        // - gap band without colcon (lines 24..=25)
+        let colcon = vec![
+            VobSubColconBand {
+                start_line: 20,
+                end_line: 23,
+                segments: vec![
+                    VobSubColconSegment {
+                        start_col: 4,
+                        color_indices: [0, 1, 2, 3],
+                        alpha_values: [0, 15, 15, 15],
+                    },
+                    VobSubColconSegment {
+                        start_col: 10,
+                        color_indices: [4, 5, 6, 7],
+                        alpha_values: [15, 15, 15, 15],
+                    },
+                    VobSubColconSegment {
+                        start_col: 18,
+                        color_indices: [8, 9, 10, 11],
+                        alpha_values: [0, 12, 15, 8],
+                    },
+                    VobSubColconSegment {
+                        start_col: 25,
+                        color_indices: [1, 2, 3, 4],
+                        alpha_values: [15, 15, 15, 15],
+                    },
+                    VobSubColconSegment {
+                        start_col: 25,
+                        color_indices: [12, 13, 14, 15],
+                        alpha_values: [15, 10, 5, 15],
+                    },
+                    VobSubColconSegment {
+                        start_col: 60,
+                        color_indices: [0, 0, 0, 0],
+                        alpha_values: [0, 0, 0, 0],
+                    },
+                ],
+            },
+            VobSubColconBand {
+                start_line: 26,
+                end_line: 27,
+                segments: vec![VobSubColconSegment {
+                    start_col: 20,
+                    color_indices: [2, 4, 6, 8],
+                    alpha_values: [0, 15, 15, 15],
+                }],
+            },
+        ];
+
+        let packet = SubtitlePacket {
+            timestamp_ms: 0,
+            duration_ms: 1000,
+            x: packet_x,
+            y: packet_y,
+            width,
+            height,
+            color_indices: [0, 1, 2, 3],
+            alpha_values: [0, 15, 15, 15],
+            packet_data: SubtitlePacketData::OwnedWithColcon {
+                data,
+                colcon: Box::new(colcon.clone()),
+            },
+            even_field_range: 0..even_len,
+            odd_field_range: even_len..even_len * 2,
+        };
+
+        let fast = decode_vobsub_rle_with_colcon(&packet, &[], &palette);
+
+        // Reference per-pixel evaluation matching the original `.rev().find(...)` semantics.
+        let base_lut = build_vobsub_lut4(packet.color_indices, packet.alpha_values, &palette);
+        let mut expected = vec![0u8; width as usize * height as usize * 4];
+        for y in 0..height as usize {
+            let field_row = (y / 2) as u8;
+            let abs_y = packet_y + y as u16;
+            let active_band = colcon
+                .iter()
+                .rev()
+                .find(|b| b.start_line <= abs_y && abs_y <= b.end_line);
+            for x in 0..width as usize {
+                let cidx = if x < 13 {
+                    (field_row & 3) as usize
+                } else if x < 26 {
+                    ((field_row + 1) & 3) as usize
+                } else {
+                    ((field_row + 2) & 3) as usize
+                };
+                let abs_x = packet_x + x as u16;
+                let lut = active_band
+                    .and_then(|b| b.segments.iter().rev().find(|s| s.start_col <= abs_x))
+                    .map(|s| build_vobsub_lut4(s.color_indices, s.alpha_values, &palette))
+                    .unwrap_or(base_lut);
+                let off = (y * width as usize + x) * 4;
+                expected[off..off + 4].copy_from_slice(&lut[cidx]);
+            }
+        }
+
+        assert_eq!(fast, expected);
+    }
+
+    #[test]
+    fn chg_colcon_close_colors_with_distant_base_palette_does_not_skip_deband() {
+        use super::super::VobSubColconSegment;
+        use super::super::deband::apply_deband_reference;
+        use crate::utils::rgb_to_rgba;
+
+        // Base palette indices 0..=3 are maximally distant (>= 128 apart -> would be no-op alone).
+        // Palette indices 4..=6 are close shades (diff 8 < 64) used ONLY inside CHG_COLCON!
+        let mut palette = VobSubPalette::default();
+        palette.rgba[0] = rgb_to_rgba(0, 0, 0, 255);
+        palette.rgba[1] = rgb_to_rgba(255, 255, 255, 255);
+        palette.rgba[2] = rgb_to_rgba(0, 0, 255, 255);
+        palette.rgba[3] = rgb_to_rgba(255, 0, 0, 255);
+        palette.rgba[4] = rgb_to_rgba(112, 112, 112, 255);
+        palette.rgba[5] = rgb_to_rgba(120, 120, 120, 255);
+        palette.rgba[6] = rgb_to_rgba(128, 128, 128, 255);
+
+        let width = 32u16;
+        let height = 16u16;
+        // 8 lines per field: alternating runs of 8 pixels across colors 1, 2, 3, 1
+        let mut even_field = Vec::new();
+        let mut odd_field = Vec::new();
+        for _ in 0..8 {
+            let line = [(8 << 2) | 1, (8 << 2) | 2, (8 << 2) | 3, (8 << 2) | 1];
+            even_field.extend_from_slice(&line);
+            odd_field.extend_from_slice(&line);
+        }
+        let even_len = even_field.len();
+        let mut data = even_field;
+        data.extend_from_slice(&odd_field);
+
+        let colcon = vec![VobSubColconBand {
+            start_line: 8,
+            end_line: 15,
+            segments: vec![VobSubColconSegment {
+                start_col: 0,
+                color_indices: [0, 4, 5, 6],
+                alpha_values: [0, 15, 15, 15],
+            }],
+        }];
+
+        let packet = SubtitlePacket {
+            timestamp_ms: 0,
+            duration_ms: 1000,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            color_indices: [0, 1, 2, 3],
+            alpha_values: [0, 15, 15, 15],
+            packet_data: SubtitlePacketData::OwnedWithColcon {
+                data,
+                colcon: Box::new(colcon),
+            },
+            even_field_range: 0..even_len,
+            odd_field_range: even_len..even_len * 2,
+        };
+
+        let metadata = super::super::VobSubMetadata::default();
+        let mut parser = VobSubParser::new();
+
+        parser.set_deband_enabled(false);
+        let raw = parser.render_packet(&packet, &[], &palette, &metadata);
+
+        parser.set_deband_enabled(true);
+        let debanded = parser.render_packet(&packet, &[], &palette, &metadata);
+        let reference = apply_deband_reference(
+            &raw.rgba,
+            width as usize,
+            height as usize,
+            &DebandConfig::default(),
+        );
+
+        assert_ne!(
+            debanded.rgba, raw.rgba,
+            "Tier 1 must NOT falsely skip deband when a CHG_COLCON band has close colors"
+        );
+        assert_eq!(
+            debanded.rgba, reference,
+            "Debanded CHG_COLCON frame must be 100% bit-exact with reference"
+        );
+
+        // Also verify threshold == 0.0 through render_packet matches reference bit-for-bit.
+        parser.set_deband_threshold(0.0);
+        let debanded_zero = parser.render_packet(&packet, &[], &palette, &metadata);
+        let ref_zero = apply_deband_reference(
+            &raw.rgba,
+            width as usize,
+            height as usize,
+            &DebandConfig {
+                enabled: true,
+                threshold: 0.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(debanded_zero.rgba, ref_zero);
+    }
+
+    #[test]
+    fn vobsub_mks_render_cropped_matches_full_render() {
+        let mks = include_bytes!("../testfiles/vobsub.mks");
+        let mut parser = VobSubParser::new();
+        parser.load_from_mks(mks).expect("load mks");
+        assert!(parser.count() > 0);
+
+        for index in [0, parser.count() / 2, parser.count() - 1] {
+            let full = parser.render_at_index(index).expect("full mks frame");
+            let cropped = parser
+                .render_cropped_at_index(index)
+                .expect("cropped mks frame");
+            assert_eq!(
+                (cropped.screen_width, cropped.screen_height),
+                (full.screen_width, full.screen_height)
+            );
+            assert!(cropped.width <= full.width && cropped.height <= full.height);
+            assert!(cropped.x >= full.x && cropped.y >= full.y);
+            let ox = (cropped.x - full.x) as usize;
+            let oy = (cropped.y - full.y) as usize;
+            for py in 0..cropped.height as usize {
+                let src = ((oy + py) * full.width as usize + ox) * 4;
+                let dst = py * cropped.width as usize * 4;
+                let row_len = cropped.width as usize * 4;
+                assert_eq!(
+                    &cropped.rgba[dst..dst + row_len],
+                    &full.rgba[src..src + row_len],
+                    "mks cue {index} row {py} mismatch"
+                );
+            }
+        }
     }
 }
 

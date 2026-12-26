@@ -54,9 +54,11 @@ impl<'a> BigEndianReader<'a> {
 
     #[inline]
     pub fn read_bytes(&mut self, len: usize) -> Option<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        self.cursor.read_exact(&mut buf).ok()?;
-        Some(buf)
+        let pos = self.position();
+        let end = pos.checked_add(len)?;
+        let slice = self.cursor.get_ref().get(pos..end)?;
+        self.cursor.set_position(end as u64);
+        Some(slice.to_vec())
     }
 
     #[inline]
@@ -72,16 +74,17 @@ impl<'a> BigEndianReader<'a> {
 }
 
 /// Convert YCbCr to RGBA (packed as u32 in little-endian: ABGR layout for canvas).
-/// This matches the JavaScript implementation exactly.
+/// This matches the JavaScript implementation bit-for-bit across all 256^3 inputs
+/// while using pure integer arithmetic (avoiding libm `roundf` and float-to-int lowering).
 #[inline]
 pub fn ycbcr_to_rgba(y: u8, cb: u8, cr: u8, a: u8) -> u32 {
-    let y = y as f32;
-    let cb = (cb as f32) - 128.0;
-    let cr = (cr as f32) - 128.0;
+    let y = (y as i32) * 100_000 + 50_000;
+    let cb = (cb as i32) - 128;
+    let cr = (cr as i32) - 128;
 
-    let r = clamp((y + 1.40200 * cr).round() as i32, 0, 255) as u8;
-    let g = clamp((y - 0.34414 * cb - 0.71414 * cr).round() as i32, 0, 255) as u8;
-    let b = clamp((y + 1.77200 * cb).round() as i32, 0, 255) as u8;
+    let r = ((y + 140_200 * cr).clamp(0, 25_500_000) / 100_000) as u8;
+    let g = ((y - 34_414 * cb - 71_414 * cr).clamp(0, 25_500_000) / 100_000) as u8;
+    let b = ((y + 177_200 * cb).clamp(0, 25_500_000) / 100_000) as u8;
 
     // Pack as RGBA (for ImageData which expects [R, G, B, A] bytes)
     // In little-endian memory: byte order is R, G, B, A
@@ -126,6 +129,336 @@ pub fn binary_search_timestamp(timestamps: &[u32], target: u32) -> usize {
     if low > 0 { low - 1 } else { 0 }
 }
 
+/// Build a 256-entry lookup table marking palette indices with non-zero alpha.
+#[inline]
+pub fn palette_alpha_nonzero_table(palette: &[u32]) -> [bool; 256] {
+    let mut table = [false; 256];
+    let limit = palette.len().min(256);
+    for i in 0..limit {
+        table[i] = (palette[i] >> 24) != 0;
+    }
+    table
+}
+
+/// Scan an indexed 8-bit bitmap inward from top/bottom/left/right to find the
+/// tight bounding box of pixels whose palette entry has non-zero alpha.
+///
+/// Optional `clip` restricts the scan to `(clip_x, clip_y, clip_w, clip_h)`.
+/// Returns `Some((min_x, min_y, crop_w, crop_h))` or `None` if fully transparent.
+pub fn scan_indexed_opaque_bounds(
+    indexed: &[u8],
+    width: usize,
+    height: usize,
+    clip: Option<(usize, usize, usize, usize)>,
+    opaque: &[bool; 256],
+) -> Option<(u16, u16, u16, u16)> {
+    if width == 0 || height == 0 || indexed.len() < width.checked_mul(height)? {
+        return None;
+    }
+
+    let (x0, y0, x1_excl, y1_excl) = match clip {
+        Some((cx, cy, cw, ch)) => {
+            if cx >= width || cy >= height || cw == 0 || ch == 0 {
+                return None;
+            }
+            (
+                cx,
+                cy,
+                cx.saturating_add(cw).min(width),
+                cy.saturating_add(ch).min(height),
+            )
+        }
+        None => (0, 0, width, height),
+    };
+
+    if x0 >= x1_excl || y0 >= y1_excl {
+        return None;
+    }
+
+    // Fast exit if palette has no opaque entries at all or no transparent entries at all.
+    let mut any_opaque = false;
+    let mut first_transparent: Option<u8> = None;
+    for (idx, &is_opaque) in opaque.iter().enumerate() {
+        if is_opaque {
+            any_opaque = true;
+        } else if first_transparent.is_none() {
+            first_transparent = Some(idx as u8);
+        }
+    }
+    if !any_opaque {
+        return None;
+    }
+    let Some(default_bg) = first_transparent else {
+        // Every palette index is opaque -> whole clipped rect is opaque.
+        return Some((
+            x0 as u16,
+            y0 as u16,
+            (x1_excl - x0) as u16,
+            (y1_excl - y0) as u16,
+        ));
+    };
+
+    // Prefer the top-left pixel of the clipped region as the fast-skip background byte
+    // if it is transparent (typically index 0, or a region's bgcolor).
+    let sample = indexed[y0 * width + x0];
+    let bg = if !opaque[sample as usize] {
+        sample
+    } else {
+        default_bg
+    };
+    let bg_word = u64::from_ne_bytes([bg; 8]);
+
+    #[inline(always)]
+    fn row_has_opaque(row: &[u8], bg_word: u64, opaque: &[bool; 256]) -> bool {
+        let mut chunks = row.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            if word == bg_word {
+                continue;
+            }
+            if chunk.iter().any(|&b| opaque[b as usize]) {
+                return true;
+            }
+        }
+        chunks.remainder().iter().any(|&b| opaque[b as usize])
+    }
+
+    // 1. Scan top-down for min_y.
+    let mut min_y = y1_excl;
+    for y in y0..y1_excl {
+        let row = &indexed[y * width + x0..y * width + x1_excl];
+        if row_has_opaque(row, bg_word, opaque) {
+            min_y = y;
+            break;
+        }
+    }
+    if min_y >= y1_excl {
+        return None;
+    }
+
+    // 2. Scan bottom-up for max_y.
+    let mut max_y = min_y;
+    for y in (min_y..y1_excl).rev() {
+        let row = &indexed[y * width + x0..y * width + x1_excl];
+        if row_has_opaque(row, bg_word, opaque) {
+            max_y = y;
+            break;
+        }
+    }
+
+    // 3. Scan left-to-right (shrinking upper bound) and right-to-left (growing lower bound).
+    let mut min_x = x1_excl;
+    let mut max_x = x0;
+    for y in min_y..=max_y {
+        let row_base = y * width;
+
+        // Left scan: only need to inspect x0..min_x
+        if min_x > x0 {
+            let left_slice = &indexed[row_base + x0..row_base + min_x];
+            let mut offset = 0usize;
+            while offset + 8 <= left_slice.len() {
+                let word = u64::from_ne_bytes([
+                    left_slice[offset],
+                    left_slice[offset + 1],
+                    left_slice[offset + 2],
+                    left_slice[offset + 3],
+                    left_slice[offset + 4],
+                    left_slice[offset + 5],
+                    left_slice[offset + 6],
+                    left_slice[offset + 7],
+                ]);
+                if word != bg_word {
+                    let mut found = false;
+                    for i in 0..8 {
+                        if opaque[left_slice[offset + i] as usize] {
+                            let x = x0 + offset + i;
+                            min_x = x;
+                            if x > max_x {
+                                max_x = x;
+                            }
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+                offset += 8;
+            }
+            if offset < left_slice.len() && min_x > x0 + offset {
+                for i in offset..left_slice.len() {
+                    if opaque[left_slice[i] as usize] {
+                        let x = x0 + i;
+                        min_x = x;
+                        if x > max_x {
+                            max_x = x;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Right scan: only need to inspect (max_x + 1)..x1_excl in reverse
+        let right_start = (max_x + 1).max(min_x);
+        if right_start < x1_excl {
+            let right_slice = &indexed[row_base + right_start..row_base + x1_excl];
+            let mut end = right_slice.len();
+            while end >= 8 {
+                let base = end - 8;
+                let word = u64::from_ne_bytes([
+                    right_slice[base],
+                    right_slice[base + 1],
+                    right_slice[base + 2],
+                    right_slice[base + 3],
+                    right_slice[base + 4],
+                    right_slice[base + 5],
+                    right_slice[base + 6],
+                    right_slice[base + 7],
+                ]);
+                if word != bg_word {
+                    let mut found = false;
+                    for i in (0..8).rev() {
+                        if opaque[right_slice[base + i] as usize] {
+                            max_x = right_start + base + i;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+                end = base;
+            }
+            if end > 0 && max_x < right_start + end {
+                for i in (0..end).rev() {
+                    if opaque[right_slice[i] as usize] {
+                        max_x = right_start + i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if min_x == x0 && max_x + 1 == x1_excl {
+            break;
+        }
+    }
+
+    if min_x >= x1_excl || max_x < min_x {
+        return None;
+    }
+
+    Some((
+        min_x as u16,
+        min_y as u16,
+        (max_x - min_x + 1) as u16,
+        (max_y - min_y + 1) as u16,
+    ))
+}
+
+/// Scan an RGBA byte buffer inward from top/bottom/left/right for non-zero alpha.
+/// Returns `Some((min_x, min_y, crop_w, crop_h))` or `None` if fully transparent.
+pub fn scan_rgba_opaque_bounds(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<(u16, u16, u16, u16)> {
+    let row_bytes = width.checked_mul(4)?;
+    let total_bytes = row_bytes.checked_mul(height)?;
+    if width == 0 || height == 0 || rgba.len() < total_bytes {
+        return None;
+    }
+
+    #[inline(always)]
+    fn rgba_row_has_opaque(row: &[u8]) -> bool {
+        row.chunks_exact(4).any(|px| px[3] != 0)
+    }
+
+    let mut min_y = height;
+    for y in 0..height {
+        if rgba_row_has_opaque(&rgba[y * row_bytes..(y + 1) * row_bytes]) {
+            min_y = y;
+            break;
+        }
+    }
+    if min_y >= height {
+        return None;
+    }
+
+    let mut max_y = min_y;
+    for y in (min_y..height).rev() {
+        if rgba_row_has_opaque(&rgba[y * row_bytes..(y + 1) * row_bytes]) {
+            max_y = y;
+            break;
+        }
+    }
+
+    let mut min_x = width;
+    let mut max_x = 0usize;
+    for y in min_y..=max_y {
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..min_x {
+            if row[x * 4 + 3] != 0 {
+                min_x = x;
+                if x > max_x {
+                    max_x = x;
+                }
+                break;
+            }
+        }
+        let right_start = (max_x + 1).max(min_x);
+        for x in (right_start..width).rev() {
+            if row[x * 4 + 3] != 0 {
+                max_x = x;
+                break;
+            }
+        }
+        if min_x == 0 && max_x + 1 == width {
+            break;
+        }
+    }
+
+    if min_x >= width || max_x < min_x {
+        return None;
+    }
+
+    Some((
+        min_x as u16,
+        min_y as u16,
+        (max_x - min_x + 1) as u16,
+        (max_y - min_y + 1) as u16,
+    ))
+}
+
+/// Crop an RGBA buffer to `(crop_x, crop_y, crop_w, crop_h)`.
+pub fn crop_rgba_rect(
+    rgba: &[u8],
+    width: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+) -> Vec<u8> {
+    if crop_w == 0 || crop_h == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; crop_w * crop_h * 4];
+    let src_stride = width * 4;
+    let dst_stride = crop_w * 4;
+    for row in 0..crop_h {
+        let src_start = (crop_y + row) * src_stride + crop_x * 4;
+        let dst_start = row * dst_stride;
+        out[dst_start..dst_start + dst_stride]
+            .copy_from_slice(&rgba[src_start..src_start + dst_stride]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +483,34 @@ mod tests {
         assert_eq!(bytes[1], 255); // G
         assert_eq!(bytes[2], 255); // B
         assert_eq!(bytes[3], 255); // A
+    }
+
+    #[test]
+    fn test_ycbcr_to_rgba_matches_f32_reference_grid() {
+        fn reference_f32(y: u8, cb: u8, cr: u8, a: u8) -> u32 {
+            let y = y as f32;
+            let cb = (cb as f32) - 128.0;
+            let cr = (cr as f32) - 128.0;
+            let r = clamp((y + 1.40200 * cr).round() as i32, 0, 255) as u8;
+            let g = clamp((y - 0.34414 * cb - 0.71414 * cr).round() as i32, 0, 255) as u8;
+            let b = clamp((y + 1.77200 * cb).round() as i32, 0, 255) as u8;
+            u32::from_le_bytes([r, g, b, a])
+        }
+
+        let samples: Vec<u8> = (0u8..=255)
+            .step_by(7)
+            .chain([0, 1, 16, 127, 128, 129, 235, 240, 254, 255])
+            .collect();
+        for &y in &samples {
+            for &cb in &samples {
+                for &cr in &samples {
+                    assert_eq!(
+                        ycbcr_to_rgba(y, cb, cr, 173),
+                        reference_f32(y, cb, cr, 173),
+                        "mismatch for y={y} cb={cb} cr={cr}"
+                    );
+                }
+            }
+        }
     }
 }

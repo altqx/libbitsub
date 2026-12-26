@@ -11,6 +11,8 @@
 //! - Preserves literal `<<` and fails open on broken or unrecognized tags without
 //!   dropping dialogue text.
 
+use std::borrow::Cow;
+
 use crate::encode::EncodeError;
 use crate::text::ir::{
     EventEffect, OverrideOp, ParsedTextDocument, ScriptInfo, SpanContent, StyledSpan, TextFormat,
@@ -107,9 +109,9 @@ pub fn parse_srt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
     })
 }
 
-fn normalize_newlines(input: &str) -> String {
+fn normalize_newlines(input: &str) -> Cow<'_, str> {
     if !input.contains('\r') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -123,7 +125,7 @@ fn normalize_newlines(input: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn is_next_cue_start(lines: &[&str], idx: usize) -> bool {
@@ -312,6 +314,9 @@ fn parse_srt_payload(lines: &[&str]) -> (Option<u8>, Vec<StyledSpan>) {
         let mut text_buf = String::new();
         let bytes = line.as_bytes();
         let mut pos = 0;
+        let mut no_more_gt = false;
+        let mut next_close_brace: Option<usize> = None;
+        let mut no_more_close_brace = false;
 
         while pos < bytes.len() {
             match bytes[pos] {
@@ -323,41 +328,64 @@ fn parse_srt_payload(lines: &[&str]) -> (Option<u8>, Vec<StyledSpan>) {
                         continue;
                     }
 
-                    if let Some((tag_end, action)) = parse_html_tag(line, pos) {
-                        flush_text(&mut text_buf, &state, &mut spans);
-                        match action {
-                            HtmlTagAction::Bold(v) => state.bold = v,
-                            HtmlTagAction::Italic(v) => state.italic = v,
-                            HtmlTagAction::Underline(v) => state.underline = v,
-                            HtmlTagAction::StrikeOut(v) => state.strikeout = v,
-                            HtmlTagAction::FontOpen(frame) => state.push_font(frame),
-                            HtmlTagAction::FontClose => state.pop_font(),
-                            HtmlTagAction::LineBreak => {
-                                spans.push(StyledSpan {
-                                    content: SpanContent::HardBreak,
-                                    overrides: Vec::new(),
-                                    transforms: Vec::new(),
-                                    karaoke: None,
-                                    reveal_offset_ms: None,
-                                });
+                    if !no_more_gt {
+                        if let Some((tag_end, action)) = parse_html_tag(line, pos, &mut no_more_gt) {
+                            flush_text(&mut text_buf, &state, &mut spans);
+                            match action {
+                                HtmlTagAction::Bold(v) => state.bold = v,
+                                HtmlTagAction::Italic(v) => state.italic = v,
+                                HtmlTagAction::Underline(v) => state.underline = v,
+                                HtmlTagAction::StrikeOut(v) => state.strikeout = v,
+                                HtmlTagAction::FontOpen(frame) => state.push_font(frame),
+                                HtmlTagAction::FontClose => state.pop_font(),
+                                HtmlTagAction::LineBreak => {
+                                    spans.push(StyledSpan {
+                                        content: SpanContent::HardBreak,
+                                        overrides: Vec::new(),
+                                        transforms: Vec::new(),
+                                        karaoke: None,
+                                        reveal_offset_ms: None,
+                                    });
+                                }
                             }
+                            pos = tag_end;
+                            continue;
                         }
-                        pos = tag_end;
-                    } else {
-                        // Unrecognized or broken `<` — fail open and preserve literally.
-                        text_buf.push('<');
-                        pos += 1;
                     }
+                    // Unrecognized or broken `<` — fail open and preserve literally.
+                    text_buf.push('<');
+                    pos += 1;
                 }
                 b'{' => {
-                    if let Some((brace_end, brace_action)) = parse_brace_tag(line, pos) {
-                        flush_text(&mut text_buf, &state, &mut spans);
-                        apply_brace_action(brace_action, &mut state, &mut alignment_override);
-                        pos = brace_end;
-                    } else {
-                        text_buf.push('{');
-                        pos += 1;
+                    if !no_more_close_brace {
+                        let close_abs = match next_close_brace {
+                            Some(idx) if idx > pos => Some(idx),
+                            _ => {
+                                let found = line[pos + 1..].find('}').map(|rel| pos + 1 + rel);
+                                next_close_brace = found;
+                                if found.is_none() {
+                                    no_more_close_brace = true;
+                                }
+                                found
+                            }
+                        };
+                        if let Some(close_abs) = close_abs {
+                            if let Some((brace_end, brace_action)) =
+                                parse_brace_tag(line, pos, close_abs)
+                            {
+                                flush_text(&mut text_buf, &state, &mut spans);
+                                apply_brace_action(
+                                    brace_action,
+                                    &mut state,
+                                    &mut alignment_override,
+                                );
+                                pos = brace_end;
+                                continue;
+                            }
+                        }
                     }
+                    text_buf.push('{');
+                    pos += 1;
                 }
                 _ => {
                     let ch = line[pos..].chars().next().unwrap();
@@ -399,17 +427,20 @@ enum HtmlTagAction {
 
 /// Attempt to parse a recognized SRT HTML tag starting at `start` (`'<'`).
 /// Returns `(next_byte_index, action)` if recognized; `None` means emit `'<'` literally.
-fn parse_html_tag(line: &str, start: usize) -> Option<(usize, HtmlTagAction)> {
+fn parse_html_tag(line: &str, start: usize, no_more_gt: &mut bool) -> Option<(usize, HtmlTagAction)> {
     let rest = &line[start + 1..];
     // Find closing `>`, respecting quoted attribute values and failing open if another `<` appears
     // before `>` outside quotes.
     let mut quote: Option<u8> = None;
     let mut close_rel = None;
+    let mut saw_gt = false;
     for (idx, b) in rest.bytes().enumerate() {
         match quote {
             Some(q) => {
                 if b == q {
                     quote = None;
+                } else if b == b'>' {
+                    saw_gt = true;
                 }
             }
             None => match b {
@@ -423,7 +454,12 @@ fn parse_html_tag(line: &str, start: usize) -> Option<(usize, HtmlTagAction)> {
             },
         }
     }
-    let close_rel = close_rel?;
+    let Some(close_rel) = close_rel else {
+        if !saw_gt {
+            *no_more_gt = true;
+        }
+        return None;
+    };
     let inner = rest[..close_rel].trim();
     if inner.is_empty() {
         return None;
@@ -569,11 +605,9 @@ enum BraceAction {
     MicroDvdFlags { per_line: bool, flags: String },
 }
 
-fn parse_brace_tag(line: &str, start: usize) -> Option<(usize, BraceAction)> {
-    let rest = &line[start + 1..];
-    let close_rel = rest.find('}')?;
-    let inner = &rest[..close_rel];
-    let end_pos = start + 1 + close_rel + 1;
+fn parse_brace_tag(line: &str, start: usize, close_abs: usize) -> Option<(usize, BraceAction)> {
+    let inner = &line[start + 1..close_abs];
+    let end_pos = close_abs + 1;
 
     // ASS override block `{\...}` inside SRT: extract `\an1..9` or `\a<ssa>` if present.
     if inner.starts_with('\\') {
@@ -1086,5 +1120,34 @@ Lower index
     fn handles_empty_and_whitespace_only_input() {
         assert!(parse_srt("").unwrap().events.is_empty());
         assert!(parse_srt("   \r\n\n\t  ").unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn handles_many_unclosed_tags_in_linear_time() {
+        let braces = "{".repeat(30_000);
+        let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n<b>hi</b>{braces}\n");
+        let doc = parse_srt(&srt).unwrap();
+        assert_eq!(doc.events.len(), 1);
+        let combined: String = doc.events[0]
+            .spans
+            .iter()
+            .filter_map(|s| match &s.content {
+                SpanContent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(combined, format!("hi{braces}"));
+
+        // Unrecognized brace blocks with a single trailing `}` also stay linear.
+        let trailing_brace = format!("{}}}", "{x ".repeat(10_000));
+        let srt2 = format!("1\n00:00:01,000 --> 00:00:02,000\n{trailing_brace}\n");
+        let doc2 = parse_srt(&srt2).unwrap();
+        assert_eq!(doc2.events[0].spans[0].content, SpanContent::Text(trailing_brace));
+
+        // Unclosed quoted `<` sequences without any `>` stay linear too.
+        let quoted_lt = "<\"".repeat(15_000);
+        let srt3 = format!("1\n00:00:01,000 --> 00:00:02,000\n{quoted_lt}\n");
+        let doc3 = parse_srt(&srt3).unwrap();
+        assert_eq!(doc3.events[0].spans[0].content, SpanContent::Text(quoted_lt));
     }
 }

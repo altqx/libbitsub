@@ -87,9 +87,9 @@
   ],
   "scripts": {
     "build:wasm": "wasm-pack build --target web --out-dir pkg",
-    "build:wasm:release": "wasm-pack build --release --target web --out-dir pkg",
+    "build:wasm:release": "RUSTFLAGS=\"${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128\" wasm-pack build --release --target web --out-dir pkg",
     "build:wasm:compat": "bun scripts/build-wasm-compat.ts",
-    "build:wasm:encode": "PATH=\"$PWD/node_modules/.bin:$PATH\" wasm-pack build crates/encode-wasm --release --target web --out-dir ../../pkg-encode --out-name libbitsub_encode",
+    "build:wasm:encode": "CARGO_PROFILE_RELEASE_OPT_LEVEL=z PATH=\"$PWD/node_modules/.bin:$PATH\" wasm-pack build crates/encode-wasm --release --target web --out-dir ../../pkg-encode --out-name libbitsub_encode",
     "build:wasm:bundler": "wasm-pack build --target bundler --out-dir pkg-bundler",
     "build:ts": "tsc",
     "build": "bun run build:wasm:release && bun run build:wasm:compat && bun run build:wasm:encode && bun run build:ts",

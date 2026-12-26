@@ -62,6 +62,7 @@ export {
   type SubtitleCacheStats,
   type SubtitleCueBounds,
   type SubtitleCueMetadata,
+  type SubtitleCueMetadataOptions,
   type SubtitleData,
   type SubtitleDiagnosticDetailValue,
   type SubtitleDiagnosticErrorCode,

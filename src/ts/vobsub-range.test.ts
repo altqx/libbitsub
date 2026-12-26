@@ -173,13 +173,16 @@ class RealWasmFakeWorker {
             break
           }
           const rgba = frame.getRgba()
+          const screenWidth = frame.screenWidth
+          const screenHeight = frame.screenHeight
           const compositions =
             frame.width > 0 && frame.height > 0 && rgba.length === frame.width * frame.height * 4
               ? [{ rgba, x: frame.x, y: frame.y, width: frame.width, height: frame.height }]
               : []
+          frame.free()
           reply({
             type: 'vobSubFrame',
-            frame: { width: frame.screenWidth, height: frame.screenHeight, compositions },
+            frame: { width: screenWidth, height: screenHeight, compositions, preTrimmed: true },
             renderIssue
           })
           break
