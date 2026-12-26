@@ -23,7 +23,7 @@ use unicode_bidi::{BidiClass, BidiDataSource, BidiInfo};
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 
 use crate::encode::{
-    EncodeCue, EncodeError, EncodeRegion, FadeSpec, blend_rgba_pixel,
+    EncodeCue, EncodeError, EncodeRegion, FadeSpec, PixelBuffer, blend_rgba_pixel,
 };
 use crate::text::ir::*;
 
@@ -219,8 +219,6 @@ struct LoadedFace {
     face_index: u32,
     hb_font: HbFont,
     cache_key: CacheKey,
-    weight: u16,
-    italic: bool,
 }
 
 impl LoadedFace {
@@ -237,14 +235,40 @@ impl LoadedFace {
     }
 }
 
-fn load_face_from_db(db: &Database, id: FontId) -> Option<LoadedFace> {
-    let info = db.face(id)?;
-    let weight = info.weight.0;
-    let italic = matches!(info.style, FontStyle::Italic | FontStyle::Oblique);
+#[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+type FileBytesCache = HashMap<std::path::PathBuf, Arc<dyn AsRef<[u8]> + Send + Sync>>;
+
+fn load_face_from_db(
+    db: &Database,
+    id: FontId,
+    #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+    file_bytes_cache: Option<&mut FileBytesCache>,
+) -> Option<LoadedFace> {
     let (src, face_index) = db.face_source(id)?;
 
     let data: Arc<dyn AsRef<[u8]> + Send + Sync> = match src {
         FontSource::Binary(arc) => arc,
+        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+        FontSource::SharedFile(_, arc) => arc,
+        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+        FontSource::File(path) => {
+            if let Some(cache) = file_bytes_cache {
+                if let Some(existing) = cache.get(&path) {
+                    existing.clone()
+                } else {
+                    let loaded: Arc<dyn AsRef<[u8]> + Send + Sync> =
+                        db.with_face_data(id, |bytes, _| {
+                            Arc::new(bytes.to_vec()) as Arc<dyn AsRef<[u8]> + Send + Sync>
+                        })?;
+                    cache.insert(path, loaded.clone());
+                    loaded
+                }
+            } else {
+                db.with_face_data(id, |bytes, _| {
+                    Arc::new(bytes.to_vec()) as Arc<dyn AsRef<[u8]> + Send + Sync>
+                })?
+            }
+        }
         #[allow(unreachable_patterns)]
         _ => db.with_face_data(id, |bytes, _| {
             Arc::new(bytes.to_vec()) as Arc<dyn AsRef<[u8]> + Send + Sync>
@@ -257,8 +281,6 @@ fn load_face_from_db(db: &Database, id: FontId) -> Option<LoadedFace> {
         face_index,
         hb_font,
         cache_key: CacheKey::new(),
-        weight,
-        italic,
     })
 }
 
@@ -312,41 +334,132 @@ fn metric_compatible_aliases(family: &str) -> &'static [&'static str] {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FallbackCandidate {
+    key: FontKey,
+    weight: u16,
+    italic: bool,
+    emb_pen: u32,
+}
+
+struct CachedEmbeddedFonts {
+    sources: Vec<(String, Arc<Vec<u8>>)>,
+    db: Database,
+    face_cache: HashMap<FontId, LoadedFace>,
+}
+
+impl CachedEmbeddedFonts {
+    fn matches(&self, embedded_fonts: &[EmbeddedFont]) -> bool {
+        self.sources.len() == embedded_fonts.len()
+            && self
+                .sources
+                .iter()
+                .zip(embedded_fonts.iter())
+                .all(|((name, arc), ef)| name == &ef.name && arc.as_slice() == ef.data.as_slice())
+    }
+
+    fn build(embedded_fonts: &[EmbeddedFont]) -> Self {
+        let mut sources = Vec::with_capacity(embedded_fonts.len());
+        let mut db = Database::new();
+        for ef in embedded_fonts {
+            let arc = Arc::new(ef.data.clone());
+            if !arc.is_empty() {
+                db.load_font_source(FontSource::Binary(arc.clone()));
+            }
+            sources.push((ef.name.clone(), arc));
+        }
+        Self {
+            sources,
+            db,
+            face_cache: HashMap::new(),
+        }
+    }
+}
+
+#[inline]
+fn cmap_page_has_char(pages: &[u64; 5], ch: char) -> bool {
+    let cp = ch as u32;
+    if cp <= 0xFFFF {
+        let page = (cp >> 8) as usize;
+        (pages[page >> 6] & (1u64 << (page & 63))) != 0
+    } else {
+        (pages[4] & 1) != 0
+    }
+}
+
+fn build_cmap_pages(fref: &FontRef<'_>) -> [u64; 5] {
+    let mut pages = [0u64; 5];
+    fref.charmap().enumerate(|cp, gid| {
+        if gid != 0 {
+            if cp <= 0xFFFF {
+                let page = (cp >> 8) as usize;
+                pages[page >> 6] |= 1u64 << (page & 63);
+            } else {
+                pages[4] |= 1;
+            }
+        }
+    });
+    pages
+}
+
 struct FontResolver<'a> {
     engine_db: &'a Database,
     engine_cache: &'a mut HashMap<FontId, LoadedFace>,
-    embedded_db: Database,
-    embedded_cache: HashMap<FontId, LoadedFace>,
-    fallback_order_cache: Vec<FontKey>,
+    engine_cmap_pages: &'a mut HashMap<FontId, [u64; 5]>,
+    #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+    engine_file_bytes_cache: &'a mut FileBytesCache,
+    embedded_db: &'a Database,
+    embedded_cache: &'a mut HashMap<FontId, LoadedFace>,
+    fallback_candidates: Vec<FallbackCandidate>,
+    sorted_fallback_cache: &'a mut HashMap<(u16, bool), Vec<FallbackCandidate>>,
+    primary_cache: &'a mut HashMap<(String, u16, bool), Option<MatchedFace>>,
+    char_fallback_cache: &'a mut HashMap<(char, u16, bool, FontKey), MatchedFace>,
 }
 
 impl<'a> FontResolver<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         engine_db: &'a Database,
         engine_cache: &'a mut HashMap<FontId, LoadedFace>,
-        embedded_fonts: &[EmbeddedFont],
+        engine_cmap_pages: &'a mut HashMap<FontId, [u64; 5]>,
+        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+        engine_file_bytes_cache: &'a mut FileBytesCache,
+        embedded_db: &'a Database,
+        embedded_cache: &'a mut HashMap<FontId, LoadedFace>,
+        sorted_fallback_cache: &'a mut HashMap<(u16, bool), Vec<FallbackCandidate>>,
+        primary_cache: &'a mut HashMap<(String, u16, bool), Option<MatchedFace>>,
+        char_fallback_cache: &'a mut HashMap<(char, u16, bool, FontKey), MatchedFace>,
     ) -> Self {
-        let mut embedded_db = Database::new();
-        for ef in embedded_fonts {
-            if !ef.data.is_empty() {
-                embedded_db.load_font_source(FontSource::Binary(Arc::new(ef.data.clone())));
-            }
-        }
-
-        let mut fallback_order_cache = Vec::with_capacity(embedded_db.len() + engine_db.len());
+        let mut fallback_candidates = Vec::with_capacity(embedded_db.len() + engine_db.len());
         for face in embedded_db.faces() {
-            fallback_order_cache.push(FontKey::Embedded(face.id));
+            fallback_candidates.push(FallbackCandidate {
+                key: FontKey::Embedded(face.id),
+                weight: face.weight.0,
+                italic: matches!(face.style, FontStyle::Italic | FontStyle::Oblique),
+                emb_pen: 0,
+            });
         }
         for face in engine_db.faces() {
-            fallback_order_cache.push(FontKey::Engine(face.id));
+            fallback_candidates.push(FallbackCandidate {
+                key: FontKey::Engine(face.id),
+                weight: face.weight.0,
+                italic: matches!(face.style, FontStyle::Italic | FontStyle::Oblique),
+                emb_pen: 50,
+            });
         }
 
         Self {
             engine_db,
             engine_cache,
+            engine_cmap_pages,
+            #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+            engine_file_bytes_cache,
             embedded_db,
-            embedded_cache: HashMap::new(),
-            fallback_order_cache,
+            embedded_cache,
+            fallback_candidates,
+            sorted_fallback_cache,
+            primary_cache,
+            char_fallback_cache,
         }
     }
 
@@ -358,14 +471,24 @@ impl<'a> FontResolver<'a> {
         match key {
             FontKey::Engine(id) => {
                 if !self.engine_cache.contains_key(&id) {
-                    let loaded = load_face_from_db(self.engine_db, id)?;
+                    let loaded = load_face_from_db(
+                        self.engine_db,
+                        id,
+                        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+                        Some(self.engine_file_bytes_cache),
+                    )?;
                     self.engine_cache.insert(id, loaded);
                 }
                 self.engine_cache.get(&id)
             }
             FontKey::Embedded(id) => {
                 if !self.embedded_cache.contains_key(&id) {
-                    let loaded = load_face_from_db(&self.embedded_db, id)?;
+                    let loaded = load_face_from_db(
+                        self.embedded_db,
+                        id,
+                        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+                        None,
+                    )?;
                     self.embedded_cache.insert(id, loaded);
                 }
                 self.embedded_cache.get(&id)
@@ -373,14 +496,63 @@ impl<'a> FontResolver<'a> {
         }
     }
 
+    /// Zero-allocation cmap membership probe: checks already-cached faces or transient
+    /// `db.with_face_data` without copying font files or constructing `HbFont`.
+    /// Lazily records a 40-byte Unicode 256-codepoint page bitmask per probed engine face
+    /// so subsequent characters in uncovered scripts skip file open/mmap in O(1).
     fn face_has_char(&mut self, key: FontKey, ch: char) -> bool {
-        let Some(face) = self.get_face(key) else {
-            return false;
-        };
-        let Some(fref) = face.swash_font_ref() else {
-            return false;
-        };
-        fref.charmap().map(ch) != 0
+        match key {
+            FontKey::Engine(id) => {
+                if let Some(face) = self.engine_cache.get(&id) {
+                    return face
+                        .swash_font_ref()
+                        .is_some_and(|f| f.charmap().map(ch) != 0);
+                }
+                if let Some(pages) = self.engine_cmap_pages.get(&id) {
+                    if !cmap_page_has_char(pages, ch) {
+                        return false;
+                    }
+                }
+                #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+                if let Some((FontSource::File(path), face_index)) = self.engine_db.face_source(id) {
+                    if let Some(cached) = self.engine_file_bytes_cache.get(&path) {
+                        return FontRef::from_index(cached.as_ref().as_ref(), face_index as usize)
+                            .is_some_and(|f| f.charmap().map(ch) != 0);
+                    }
+                }
+                let need_pages = !self.engine_cmap_pages.contains_key(&id);
+                let mut computed_pages: Option<[u64; 5]> = None;
+                let has = self
+                    .engine_db
+                    .with_face_data(id, |bytes, face_index| {
+                        let Some(fref) = FontRef::from_index(bytes, face_index as usize) else {
+                            return false;
+                        };
+                        if need_pages {
+                            computed_pages = Some(build_cmap_pages(&fref));
+                        }
+                        fref.charmap().map(ch) != 0
+                    })
+                    .unwrap_or(false);
+                if let Some(pages) = computed_pages {
+                    self.engine_cmap_pages.insert(id, pages);
+                }
+                has
+            }
+            FontKey::Embedded(id) => {
+                if let Some(face) = self.embedded_cache.get(&id) {
+                    return face
+                        .swash_font_ref()
+                        .is_some_and(|f| f.charmap().map(ch) != 0);
+                }
+                self.embedded_db
+                    .with_face_data(id, |bytes, face_index| {
+                        FontRef::from_index(bytes, face_index as usize)
+                            .is_some_and(|f| f.charmap().map(ch) != 0)
+                    })
+                    .unwrap_or(false)
+            }
+        }
     }
 
     fn best_in_db(db: &Database, family_lower: &str, weight: u16, italic: bool) -> Option<(FontId, u16, bool)> {
@@ -415,7 +587,7 @@ impl<'a> FontResolver<'a> {
         if lower.is_empty() {
             return None;
         }
-        if let Some((id, w, it)) = Self::best_in_db(&self.embedded_db, &lower, weight, italic) {
+        if let Some((id, w, it)) = Self::best_in_db(self.embedded_db, &lower, weight, italic) {
             return Some(MatchedFace {
                 key: FontKey::Embedded(id),
                 faux_bold: weight >= 600 && w < 550,
@@ -433,6 +605,22 @@ impl<'a> FontResolver<'a> {
     }
 
     fn resolve_primary(
+        &mut self,
+        requested: &str,
+        weight: u16,
+        italic: bool,
+        fallbacks: &[String],
+    ) -> Option<MatchedFace> {
+        let cache_key = (requested.to_string(), weight, italic);
+        if let Some(&cached) = self.primary_cache.get(&cache_key) {
+            return cached;
+        }
+        let result = self.resolve_primary_uncached(requested, weight, italic, fallbacks);
+        self.primary_cache.insert(cache_key, result);
+        result
+    }
+
+    fn resolve_primary_uncached(
         &self,
         requested: &str,
         weight: u16,
@@ -463,7 +651,7 @@ impl<'a> FontResolver<'a> {
         }
         // 5. Any loaded face matching weight/italic closest (embedded first, then engine)
         let mut best: Option<(FontKey, u32, u16, bool)> = None;
-        for (db, is_emb) in [(&self.embedded_db, true), (self.engine_db, false)] {
+        for (db, is_emb) in [(self.embedded_db, true), (self.engine_db, false)] {
             for face in db.faces() {
                 let face_italic = matches!(face.style, FontStyle::Italic | FontStyle::Oblique);
                 let emb_bonus: u32 = if is_emb { 0 } else { 50 };
@@ -504,48 +692,63 @@ impl<'a> FontResolver<'a> {
         {
             return preferred;
         }
-        if self.face_has_char(preferred.key, ch) {
-            return preferred;
+        let cache_key = (ch, weight, italic, preferred.key);
+        if let Some(&cached) = self.char_fallback_cache.get(&cache_key) {
+            return cached;
         }
-        // Try caller fallback families
-        for fb in fallbacks {
-            if let Some(cand) = self.match_family(fb, weight, italic) {
-                if self.face_has_char(cand.key, ch) {
-                    return cand;
+
+        let resolved = if self.face_has_char(preferred.key, ch) {
+            preferred
+        } else {
+            let mut found = None;
+            // Try caller fallback families
+            for fb in fallbacks {
+                if let Some(cand) = self.match_family(fb, weight, italic) {
+                    if self.face_has_char(cand.key, ch) {
+                        found = Some(cand);
+                        break;
+                    }
                 }
             }
-        }
-        // Try all loaded faces (embedded first, then engine), preferring matching style/weight
-        let mut best: Option<(MatchedFace, u32)> = None;
-        let keys: Vec<FontKey> = self.fallback_order_cache.clone();
-        for key in keys {
-            if key == preferred.key {
-                continue;
-            }
-            if !self.face_has_char(key, ch) {
-                continue;
-            }
-            let (fw, fi) = match self.get_face(key) {
-                Some(f) => (f.weight, f.italic),
-                None => continue,
-            };
-            let italic_pen: u32 = if fi == italic { 0 } else { 1000 };
-            let weight_pen: u32 = (fw as i32 - weight as i32).unsigned_abs();
-            let emb_pen: u32 = matches!(key, FontKey::Engine(_)) as u32 * 50;
-            let score = emb_pen + italic_pen + weight_pen;
-            let mf = MatchedFace {
-                key,
-                faux_bold: weight >= 600 && fw < 550,
-                faux_italic: italic && !fi,
-            };
-            if best.is_none_or(|b| score < b.1) {
-                best = Some((mf, score));
-                if score == 0 {
-                    break;
+            if found.is_none() {
+                // Ensure candidates are stably sorted by ascending `(score, original_index)` for
+                // `(weight, italic)`. Because `sort_by_key` is stable and `score` depends solely on
+                // `(emb_pen, face.italic, face.weight)`, the FIRST face containing `ch` is
+                // guaranteed to be the exact global minimum-score match — stopping immediately
+                // without loading or scanning the remaining faces.
+                if !self.sorted_fallback_cache.contains_key(&(weight, italic)) {
+                    let mut sorted = self.fallback_candidates.clone();
+                    sorted.sort_by_key(|c| {
+                        let italic_pen: u32 = if c.italic == italic { 0 } else { 1000 };
+                        let weight_pen: u32 = (c.weight as i32 - weight as i32).unsigned_abs();
+                        c.emb_pen + italic_pen + weight_pen
+                    });
+                    self.sorted_fallback_cache.insert((weight, italic), sorted);
+                }
+                let sorted_len = self
+                    .sorted_fallback_cache
+                    .get(&(weight, italic))
+                    .map_or(0, Vec::len);
+                for idx in 0..sorted_len {
+                    let cand = self.sorted_fallback_cache.get(&(weight, italic)).unwrap()[idx];
+                    if cand.key == preferred.key {
+                        continue;
+                    }
+                    if self.face_has_char(cand.key, ch) {
+                        found = Some(MatchedFace {
+                            key: cand.key,
+                            faux_bold: weight >= 600 && cand.weight < 550,
+                            faux_italic: italic && !cand.italic,
+                        });
+                        break;
+                    }
                 }
             }
-        }
-        best.map(|(m, _)| m).unwrap_or(preferred)
+            found.unwrap_or(preferred)
+        };
+
+        self.char_fallback_cache.insert(cache_key, resolved);
+        resolved
     }
 }
 
@@ -553,10 +756,109 @@ impl<'a> FontResolver<'a> {
 // TextSubtitleEngine
 // ---------------------------------------------------------------------------
 
-/// Pure-Rust, `wasm32`-compatible text shaping and subtitle rasterization engine.
-pub struct TextSubtitleEngine {
+struct FontStore {
     db: Database,
     face_cache: HashMap<FontId, LoadedFace>,
+    cmap_pages_cache: HashMap<FontId, [u64; 5]>,
+    #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+    file_bytes_cache: FileBytesCache,
+    empty_embedded_db: Database,
+    empty_embedded_cache: HashMap<FontId, LoadedFace>,
+    embedded_fonts_cache: Option<CachedEmbeddedFonts>,
+    /// Persisted caches keyed to `last_fallbacks` and `has_embedded` so repeated
+    /// `render_document` / `render_event_at_time` calls skip fallback re-sorting & re-probing.
+    last_fallbacks: Vec<String>,
+    last_has_embedded: bool,
+    sorted_fallback_cache: HashMap<(u16, bool), Vec<FallbackCandidate>>,
+    primary_cache: HashMap<(String, u16, bool), Option<MatchedFace>>,
+    char_fallback_cache: HashMap<(char, u16, bool, FontKey), MatchedFace>,
+}
+
+impl FontStore {
+    fn new() -> Self {
+        Self {
+            db: Database::new(),
+            face_cache: HashMap::new(),
+            cmap_pages_cache: HashMap::new(),
+            #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+            file_bytes_cache: HashMap::new(),
+            empty_embedded_db: Database::new(),
+            empty_embedded_cache: HashMap::new(),
+            embedded_fonts_cache: None,
+            last_fallbacks: Vec::new(),
+            last_has_embedded: false,
+            sorted_fallback_cache: HashMap::new(),
+            primary_cache: HashMap::new(),
+            char_fallback_cache: HashMap::new(),
+        }
+    }
+
+    fn invalidate_resolution_caches(&mut self) {
+        self.sorted_fallback_cache.clear();
+        self.primary_cache.clear();
+        self.char_fallback_cache.clear();
+    }
+
+    fn make_resolver<'a>(
+        &'a mut self,
+        embedded_fonts: &[EmbeddedFont],
+        fallbacks: &[String],
+    ) -> FontResolver<'a> {
+        let has_embedded = !embedded_fonts.is_empty();
+        let mut embedded_changed = has_embedded != self.last_has_embedded;
+
+        if has_embedded {
+            let needs_rebuild = !self
+                .embedded_fonts_cache
+                .as_ref()
+                .is_some_and(|c| c.matches(embedded_fonts));
+            if needs_rebuild {
+                self.embedded_fonts_cache = Some(CachedEmbeddedFonts::build(embedded_fonts));
+                embedded_changed = true;
+            }
+        }
+
+        if embedded_changed || self.last_fallbacks.as_slice() != fallbacks {
+            self.invalidate_resolution_caches();
+            self.last_has_embedded = has_embedded;
+            self.last_fallbacks.clear();
+            self.last_fallbacks.extend(fallbacks.iter().cloned());
+        }
+
+        if !has_embedded {
+            FontResolver::new(
+                &self.db,
+                &mut self.face_cache,
+                &mut self.cmap_pages_cache,
+                #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+                &mut self.file_bytes_cache,
+                &self.empty_embedded_db,
+                &mut self.empty_embedded_cache,
+                &mut self.sorted_fallback_cache,
+                &mut self.primary_cache,
+                &mut self.char_fallback_cache,
+            )
+        } else {
+            let cached = self.embedded_fonts_cache.as_mut().unwrap();
+            FontResolver::new(
+                &self.db,
+                &mut self.face_cache,
+                &mut self.cmap_pages_cache,
+                #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+                &mut self.file_bytes_cache,
+                &cached.db,
+                &mut cached.face_cache,
+                &mut self.sorted_fallback_cache,
+                &mut self.primary_cache,
+                &mut self.char_fallback_cache,
+            )
+        }
+    }
+}
+
+/// Pure-Rust, `wasm32`-compatible text shaping and subtitle rasterization engine.
+pub struct TextSubtitleEngine {
+    font_store: FontStore,
     scale_ctx: ScaleContext,
     zeno_scratch: Scratch,
 }
@@ -571,8 +873,7 @@ impl TextSubtitleEngine {
     /// Create a new engine with an empty font database.
     pub fn new() -> Self {
         Self {
-            db: Database::new(),
-            face_cache: HashMap::new(),
+            font_store: FontStore::new(),
             scale_ctx: ScaleContext::new(),
             zeno_scratch: Scratch::new(),
         }
@@ -584,19 +885,26 @@ impl TextSubtitleEngine {
         if data.is_empty() {
             return 0;
         }
-        let ids = self.db.load_font_source(FontSource::Binary(Arc::new(data)));
+        let ids = self
+            .font_store
+            .db
+            .load_font_source(FontSource::Binary(Arc::new(data)));
+        if !ids.is_empty() {
+            self.font_store.invalidate_resolution_caches();
+        }
         ids.len()
     }
 
     /// Discover and register operating system fonts (native targets with `system-fonts` feature).
     #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
     pub fn load_system_fonts(&mut self) {
-        self.db.load_system_fonts();
+        self.font_store.db.load_system_fonts();
+        self.font_store.invalidate_resolution_caches();
     }
 
     /// Number of font faces currently loaded in the engine.
     pub fn font_count(&self) -> usize {
-        self.db.len()
+        self.font_store.db.len()
     }
 
     /// Convenience helper delegating to [`plain_cues_to_document`].
@@ -626,7 +934,9 @@ impl TextSubtitleEngine {
         options: &TextRenderOptions,
     ) -> Result<Vec<EncodeRegion>, EncodeError> {
         validate_options(options)?;
-        let mut resolver = FontResolver::new(&self.db, &mut self.face_cache, &doc.embedded_fonts);
+        let mut resolver = self
+            .font_store
+            .make_resolver(&doc.embedded_fonts, &options.fallback_font_families);
         render_frame_internal(
             doc,
             time_ms,
@@ -666,11 +976,15 @@ impl TextSubtitleEngine {
             return Ok(Vec::new());
         }
 
-        let mut resolver = FontResolver::new(&self.db, &mut self.face_cache, &doc.embedded_fonts);
+        let mut resolver = self
+            .font_store
+            .make_resolver(&doc.embedded_fonts, &options.fallback_font_families);
+        let fps = options.animation_fps.unwrap_or(23.976);
 
-        // Collect all exact discrete timeline boundaries.
+        // Collect all exact discrete timeline boundaries plus continuous ramp boundaries
+        // (when sampling `fps > 0.0`) so constant plateaus collapse into single frames.
         let mut boundaries = BTreeSet::new();
-        for &(_, ev) in &valid_events {
+        for &(ev_idx, ev) in &valid_events {
             boundaries.insert(ev.start_ms);
             boundaries.insert(ev.end_ms);
             for span in &ev.spans {
@@ -689,35 +1003,118 @@ impl TextSubtitleEngine {
                     }
                 }
             }
+
+            if fps > 0.0
+                && !event_qualifies_for_simple_fade_opt(ev_idx, ev, &valid_events, options)
+            {
+                let insert_inner = |b: &mut BTreeSet<u32>, t: u32| {
+                    if t > ev.start_ms && t < ev.end_ms {
+                        b.insert(t);
+                    }
+                };
+                match ev.fade {
+                    Some(FadeEffect::Simple {
+                        fade_in_ms,
+                        fade_out_ms,
+                    }) => {
+                        if fade_in_ms > 0 {
+                            insert_inner(&mut boundaries, ev.start_ms.saturating_add(fade_in_ms));
+                        }
+                        if fade_out_ms > 0 {
+                            insert_inner(&mut boundaries, ev.end_ms.saturating_sub(fade_out_ms));
+                        }
+                    }
+                    Some(FadeEffect::Complex { t1, t2, t3, t4, .. }) => {
+                        for rel in [t1, t2, t3, t4] {
+                            if rel > 0 {
+                                insert_inner(
+                                    &mut boundaries,
+                                    ev.start_ms.saturating_add(rel as u32),
+                                );
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(mv) = ev.move_effect {
+                    if let Some(t1) = mv.t1 {
+                        if t1 > 0 {
+                            insert_inner(&mut boundaries, ev.start_ms.saturating_add(t1 as u32));
+                        }
+                    }
+                    if let Some(t2) = mv.t2 {
+                        if t2 > 0 {
+                            insert_inner(&mut boundaries, ev.start_ms.saturating_add(t2 as u32));
+                        }
+                    }
+                }
+                for span in &ev.spans {
+                    for tr in &span.transforms {
+                        if let Some(t1) = tr.t1_ms {
+                            if t1 > 0 {
+                                insert_inner(
+                                    &mut boundaries,
+                                    ev.start_ms.saturating_add(t1 as u32),
+                                );
+                            }
+                        }
+                        if let Some(t2) = tr.t2_ms {
+                            if t2 > 0 {
+                                insert_inner(
+                                    &mut boundaries,
+                                    ev.start_ms.saturating_add(t2 as u32),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(KaraokeTiming {
+                        kind: KaraokeKind::Fill,
+                        start_offset_ms,
+                        duration_ms,
+                    }) = span.karaoke
+                    {
+                        insert_inner(
+                            &mut boundaries,
+                            ev.start_ms.saturating_add(start_offset_ms),
+                        );
+                        insert_inner(
+                            &mut boundaries,
+                            ev.start_ms
+                                .saturating_add(start_offset_ms.saturating_add(duration_ms)),
+                        );
+                    }
+                }
+            }
         }
 
         let points: Vec<u32> = boundaries.into_iter().collect();
-        let fps = options.animation_fps.unwrap_or(23.976);
         let mut out_cues: Vec<EncodeCue> = Vec::new();
+        let mut doc_cache = DocRenderCache::new(doc);
 
-        for win in points.windows(2) {
+        for (seg_id, win) in points.windows(2).enumerate() {
             let seg_start = win[0];
             let seg_end = win[1];
             if seg_end <= seg_start {
                 continue;
             }
 
-            let active: Vec<&TimedTextEvent> = valid_events
+            let mut active: Vec<(usize, &TimedTextEvent)> = valid_events
                 .iter()
-                .map(|&(_, ev)| ev)
-                .filter(|ev| ev.start_ms <= seg_start && ev.end_ms >= seg_end)
+                .copied()
+                .filter(|&(_, ev)| ev.start_ms <= seg_start && ev.end_ms >= seg_end)
                 .collect();
 
             if active.is_empty() {
                 continue;
             }
 
-            let any_forced = active.iter().any(|ev| ev.forced);
+            active.sort_by_key(|&(idx, ev)| (ev.layer, idx));
+            let any_forced = active.iter().any(|&(_, ev)| ev.forced);
 
             // Fast-path: single active event whose ONLY continuous animation is simple `\fad(t1, t2)`
             // spanning the full segment, with `optimize_simple_fade == true`.
             if options.optimize_simple_fade && active.len() == 1 {
-                let ev = active[0];
+                let (_, ev) = active[0];
                 if ev.start_ms == seg_start
                     && ev.end_ms == seg_end
                     && !event_has_non_simple_fade_continuous_anim(ev)
@@ -756,26 +1153,36 @@ impl TextSubtitleEngine {
                 }
             }
 
-            // Check if any active event has continuous animation on this segment.
-            let needs_sampling = active.iter().any(|ev| {
-                if event_has_non_simple_fade_continuous_anim(ev) {
-                    return true;
-                }
-                matches!(
-                    ev.fade,
-                    Some(FadeEffect::Simple {
-                        fade_in_ms,
-                        fade_out_ms
-                    }) if fade_in_ms > 0 || fade_out_ms > 0
-                )
-            });
+            // Check if any active event is actually varying inside `(seg_start, seg_end)`.
+            let needs_sampling = if fps <= 0.0 {
+                active.iter().any(|&(_, ev)| {
+                    event_has_non_simple_fade_continuous_anim(ev)
+                        || matches!(
+                            ev.fade,
+                            Some(FadeEffect::Simple {
+                                fade_in_ms,
+                                fade_out_ms
+                            }) if fade_in_ms > 0 || fade_out_ms > 0
+                        )
+                })
+            } else {
+                active
+                    .iter()
+                    .any(|&(_, ev)| event_is_varying_in_segment(ev, seg_start, seg_end))
+            };
 
             if !needs_sampling {
-                let regions = render_frame_internal(
+                let sample_t = seg_start + (seg_end - seg_start) / 2;
+                let regions = render_frame_cached(
                     doc,
+                    &active,
+                    seg_id,
                     seg_start,
+                    seg_end,
+                    sample_t,
                     options,
                     true,
+                    &mut doc_cache,
                     &mut resolver,
                     &mut self.scale_ctx,
                     &mut self.zeno_scratch,
@@ -795,11 +1202,16 @@ impl TextSubtitleEngine {
             } else if fps <= 0.0 {
                 // Static midpoint snapshot mode.
                 let mid_t = seg_start + (seg_end - seg_start) / 2;
-                let regions = render_frame_internal(
+                let regions = render_frame_cached(
                     doc,
+                    &active,
+                    seg_id,
+                    seg_start,
+                    seg_end,
                     mid_t,
                     options,
                     true,
+                    &mut doc_cache,
                     &mut resolver,
                     &mut self.scale_ctx,
                     &mut self.zeno_scratch,
@@ -832,11 +1244,16 @@ impl TextSubtitleEngine {
                         continue;
                     }
                     let sample_t = f_start + (f_end - f_start) / 2;
-                    let regions = render_frame_internal(
+                    let regions = render_frame_cached(
                         doc,
+                        &active,
+                        seg_id,
+                        seg_start,
+                        seg_end,
                         sample_t,
                         options,
                         true,
+                        &mut doc_cache,
                         &mut resolver,
                         &mut self.scale_ctx,
                         &mut self.zeno_scratch,
@@ -894,6 +1311,266 @@ fn event_has_non_simple_fade_continuous_anim(ev: &TimedTextEvent) -> bool {
         }
     }
     false
+}
+
+fn event_qualifies_for_simple_fade_opt(
+    ev_idx: usize,
+    ev: &TimedTextEvent,
+    valid_events: &[(usize, &TimedTextEvent)],
+    options: &TextRenderOptions,
+) -> bool {
+    if !options.optimize_simple_fade {
+        return false;
+    }
+    let Some(FadeEffect::Simple {
+        fade_in_ms,
+        fade_out_ms,
+    }) = ev.fade
+    else {
+        return false;
+    };
+    if fade_in_ms == 0 && fade_out_ms == 0 {
+        return false;
+    }
+    if event_has_non_simple_fade_continuous_anim(ev) {
+        return false;
+    }
+    for span in &ev.spans {
+        if let Some(k) = span.karaoke {
+            if matches!(k.kind, KaraokeKind::Instant | KaraokeKind::Outline) {
+                let t = ev.start_ms.saturating_add(k.start_offset_ms);
+                if t > ev.start_ms && t < ev.end_ms {
+                    return false;
+                }
+            }
+        }
+        if let Some(rev) = span.reveal_offset_ms {
+            let t = ev.start_ms.saturating_add(rev);
+            if t > ev.start_ms && t < ev.end_ms {
+                return false;
+            }
+        }
+    }
+    !valid_events.iter().any(|&(other_idx, other)| {
+        other_idx != ev_idx && other.start_ms < ev.end_ms && other.end_ms > ev.start_ms
+    })
+}
+
+fn event_is_varying_in_segment(ev: &TimedTextEvent, seg_start: u32, seg_end: u32) -> bool {
+    let rel_a = seg_start.saturating_sub(ev.start_ms) as f32;
+    let rel_b = seg_end.saturating_sub(ev.start_ms) as f32;
+    let dur = ev.end_ms.saturating_sub(ev.start_ms).max(1) as f32;
+
+    match ev.effect {
+        EventEffect::None => {}
+        EventEffect::Banner { delay, .. }
+        | EventEffect::ScrollUp { delay, .. }
+        | EventEffect::ScrollDown { delay, .. } => {
+            if delay > 0.0 {
+                return true;
+            }
+        }
+    }
+
+    if let Some(mv) = ev.move_effect {
+        if (mv.x1 - mv.x2).abs() > 1e-4 || (mv.y1 - mv.y2).abs() > 1e-4 {
+            let t1 = mv.t1.map(|v| v as f32).unwrap_or(0.0);
+            let t2 = mv.t2.map(|v| v as f32).unwrap_or(dur);
+            if t2 > t1 && rel_a < t2 && rel_b > t1 {
+                return true;
+            }
+        }
+    }
+
+    match ev.fade {
+        None => {}
+        Some(FadeEffect::Simple {
+            fade_in_ms,
+            fade_out_ms,
+        }) => {
+            if fade_in_ms > 0 && rel_a < fade_in_ms as f32 {
+                return true;
+            }
+            if fade_out_ms > 0 && rel_b > (dur - fade_out_ms as f32) {
+                return true;
+            }
+        }
+        Some(FadeEffect::Complex {
+            a1,
+            a2,
+            a3,
+            t1,
+            t2,
+            t3,
+            t4,
+        }) => {
+            let f1 = t1 as f32;
+            let f2 = t2 as f32;
+            let f3 = t3 as f32;
+            let f4 = t4 as f32;
+            if a1 != a2 && f2 > f1 && rel_a < f2 && rel_b > f1 {
+                return true;
+            }
+            if a2 != a3 && f4 > f3 && rel_a < f4 && rel_b > f3 {
+                return true;
+            }
+        }
+    }
+
+    for span in &ev.spans {
+        for tr in &span.transforms {
+            if !tr.ops.is_empty() {
+                let t1 = tr.t1_ms.map(|v| v as f32).unwrap_or(0.0);
+                let t2 = tr.t2_ms.map(|v| v as f32).unwrap_or(dur);
+                if t2 > t1 && rel_a < t2 && rel_b > t1 {
+                    return true;
+                }
+            }
+        }
+        if let Some(KaraokeTiming {
+            kind: KaraokeKind::Fill,
+            start_offset_ms,
+            duration_ms,
+        }) = span.karaoke
+        {
+            if duration_ms > 0 {
+                let ks = start_offset_ms as f32;
+                let ke = ks + duration_ms as f32;
+                if rel_a < ke && rel_b > ks {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EventAnimKind {
+    Static,
+    PureFade,
+    PureMove,
+    PureRectClip,
+    Dynamic,
+}
+
+fn event_has_static_vector_clip(ev: &TimedTextEvent) -> bool {
+    if matches!(
+        ev.clip,
+        Some(ClipSpec {
+            shape: ClipShape::Vector { .. },
+            ..
+        })
+    ) {
+        return true;
+    }
+    for span in &ev.spans {
+        for op in &span.overrides {
+            if matches!(
+                op,
+                OverrideOp::Clip(ClipSpec {
+                    shape: ClipShape::Vector { .. },
+                    ..
+                })
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_event(ev: &TimedTextEvent) -> EventAnimKind {
+    for span in &ev.spans {
+        if matches!(
+            span.karaoke,
+            Some(KaraokeTiming {
+                kind: KaraokeKind::Fill,
+                ..
+            })
+        ) {
+            return EventAnimKind::Dynamic;
+        }
+    }
+
+    let has_transforms = ev.spans.iter().any(|s| !s.transforms.is_empty());
+    let has_move = ev.move_effect.is_some();
+    let has_effect = ev.effect != EventEffect::None;
+    let has_fade = ev.fade.is_some();
+
+    if has_transforms {
+        if has_move || has_effect || event_has_static_vector_clip(ev) {
+            return EventAnimKind::Dynamic;
+        }
+        for span in &ev.spans {
+            for tr in &span.transforms {
+                for op in &tr.ops {
+                    if !matches!(
+                        op,
+                        OverrideOp::Clip(ClipSpec {
+                            shape: ClipShape::Rect { .. },
+                            ..
+                        })
+                    ) {
+                        return EventAnimKind::Dynamic;
+                    }
+                }
+            }
+        }
+        return EventAnimKind::PureRectClip;
+    }
+
+    if has_move || has_effect {
+        if ev.origin.is_some() {
+            return EventAnimKind::Dynamic;
+        }
+        return EventAnimKind::PureMove;
+    }
+
+    if has_fade {
+        // Vector clip + fade multiplies in `(a * fade) * cov / 255` order; fall back to Dynamic
+        // to preserve exact 0-LSB rounding parity.
+        if event_has_static_vector_clip(ev) {
+            return EventAnimKind::Dynamic;
+        }
+        return EventAnimKind::PureFade;
+    }
+
+    EventAnimKind::Static
+}
+
+fn event_discrete_phase(ev: &TimedTextEvent, time_ms: u32) -> u64 {
+    let rel_ms = time_ms.saturating_sub(ev.start_ms);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (idx, span) in ev.spans.iter().enumerate() {
+        let mut bits: u64 = 0;
+        if let Some(rev) = span.reveal_offset_ms {
+            if rel_ms >= rev {
+                bits |= 1;
+            }
+        }
+        if let Some(k) = span.karaoke {
+            if matches!(k.kind, KaraokeKind::Instant | KaraokeKind::Outline)
+                && rel_ms >= k.start_offset_ms
+            {
+                bits |= 2;
+            }
+        }
+        if bits != 0 {
+            h ^= ((idx as u64) << 2) | bits;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[inline]
+fn event_is_auto_positioned(ev: &TimedTextEvent) -> bool {
+    ev.move_effect.is_none()
+        && ev.pos.is_none()
+        && ev.effect == EventEffect::None
+        && ev.vtt_box.is_none_or(|v| v.line_fraction.is_none())
 }
 
 fn push_or_merge_cue(out: &mut Vec<EncodeCue>, cue: EncodeCue) {
@@ -2478,6 +3155,19 @@ fn wrap_paragraph(
 // Event Layout, Collision Avoidance, & Layer Compositing
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug)]
+struct CollisionBox {
+    start_ms: u32,
+    event_idx: usize,
+    alignment: u8,
+    block_x: f32,
+    block_y: f32,
+    block_w: f32,
+    block_h: f32,
+    extra_pad_y: f32,
+    is_auto_positioned: bool,
+}
+
 struct LaidOutEvent<'a> {
     event_idx: usize,
     event: &'a TimedTextEvent,
@@ -2487,6 +3177,8 @@ struct LaidOutEvent<'a> {
     effective_clip: Option<ClipSpec>,
     fade_alpha: f32,
     alignment: u8,
+    static_anchor_x: f32,
+    static_anchor_y: f32,
     anchor_x: f32,
     anchor_y: f32,
     block_x: f32,
@@ -2498,6 +3190,117 @@ struct LaidOutEvent<'a> {
     rel_ms: f32,
 }
 
+impl<'a> LaidOutEvent<'a> {
+    fn collision_box(&self) -> CollisionBox {
+        CollisionBox {
+            start_ms: self.event.start_ms,
+            event_idx: self.event_idx,
+            alignment: self.alignment,
+            block_x: self.block_x,
+            block_y: self.block_y,
+            block_w: self.block_w,
+            block_h: self.block_h,
+            extra_pad_y: self.extra_pad_y,
+            is_auto_positioned: self.is_auto_positioned,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_motion_to_anchor(
+    event: &TimedTextEvent,
+    rel_ms: f32,
+    dur_ms: f32,
+    static_ax: f32,
+    static_ay: f32,
+    block_w: f32,
+    block_h: f32,
+    alignment: u8,
+    scales: RenderScales,
+) -> (f32, f32) {
+    let h_align = (alignment - 1) % 3;
+    let v_align = (alignment - 1) / 3;
+
+    let (mut anchor_x, mut anchor_y) = if let Some(mv_eff) = event.move_effect {
+        let t1 = mv_eff.t1.map(|v| v as f32).unwrap_or(0.0);
+        let t2 = mv_eff.t2.map(|v| v as f32).unwrap_or(dur_ms);
+        let k = if t2 <= t1 {
+            1.0
+        } else {
+            ((rel_ms - t1) / (t2 - t1)).clamp(0.0, 1.0)
+        };
+        (
+            lerp(mv_eff.x1, mv_eff.x2, k) * scales.scale_x,
+            lerp(mv_eff.y1, mv_eff.y2, k) * scales.scale_y,
+        )
+    } else {
+        (static_ax, static_ay)
+    };
+
+    match event.effect {
+        EventEffect::None => {}
+        EventEffect::Banner {
+            delay,
+            left_to_right,
+            ..
+        } => {
+            let speed = if delay > 0.0 {
+                (1.0 / delay) * scales.scale_x
+            } else {
+                0.0
+            };
+            let shift = rel_ms * speed;
+            let bx = if left_to_right {
+                -block_w + shift
+            } else {
+                scales.screen_w - shift
+            };
+            anchor_x = match h_align {
+                0 => bx,
+                1 => bx + block_w * 0.5,
+                _ => bx + block_w,
+            };
+        }
+        EventEffect::ScrollUp { y1, y2, delay, .. } => {
+            let bot_y = y1.max(y2) * scales.scale_y;
+            let speed = if delay > 0.0 {
+                (1.0 / delay) * scales.scale_y
+            } else {
+                0.0
+            };
+            let by = bot_y - rel_ms * speed;
+            anchor_y = match v_align {
+                0 => by + block_h,
+                1 => by + block_h * 0.5,
+                _ => by,
+            };
+        }
+        EventEffect::ScrollDown { y1, y2, delay, .. } => {
+            let top_y = y1.min(y2) * scales.scale_y;
+            let speed = if delay > 0.0 {
+                (1.0 / delay) * scales.scale_y
+            } else {
+                0.0
+            };
+            let by = top_y - block_h + rel_ms * speed;
+            anchor_y = match v_align {
+                0 => by + block_h,
+                1 => by + block_h * 0.5,
+                _ => by,
+            };
+        }
+    }
+
+    // Snap moving anchor coordinates to integer pixels so moving bitmaps translate
+    // rigidly without subpixel shimmer and remain bit-identical to PureMove caching.
+    if event.move_effect.is_some() || event.effect != EventEffect::None {
+        anchor_x = anchor_x.round();
+        anchor_y = anchor_y.round();
+    }
+
+    (anchor_x, anchor_y)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_event<'a>(
     event_idx: usize,
@@ -2507,11 +3310,16 @@ fn layout_event<'a>(
     options: &TextRenderOptions,
     scales: RenderScales,
     apply_simple_fade: bool,
+    force_full_alpha: bool,
     resolver: &mut FontResolver<'_>,
 ) -> Result<Option<LaidOutEvent<'a>>, EncodeError> {
     let rel_ms = time_ms.saturating_sub(event.start_ms) as f32;
     let dur_ms = event.end_ms.saturating_sub(event.start_ms).max(1) as f32;
-    let fade_alpha = compute_fade_alpha(event.fade, rel_ms, dur_ms, apply_simple_fade);
+    let fade_alpha = if force_full_alpha {
+        1.0
+    } else {
+        compute_fade_alpha(event.fade, rel_ms, dur_ms, apply_simple_fade)
+    };
     if fade_alpha <= 0.001 {
         return Ok(None);
     }
@@ -2711,18 +3519,8 @@ fn layout_event<'a>(
     let block_h: f32 = lines.iter().map(|l| l.line_height).sum();
 
     let mut is_auto_positioned = false;
-    let (mut anchor_x, mut anchor_y) = if let Some(mv_eff) = event.move_effect {
-        let t1 = mv_eff.t1.map(|v| v as f32).unwrap_or(0.0);
-        let t2 = mv_eff.t2.map(|v| v as f32).unwrap_or(dur_ms);
-        let k = if t2 <= t1 {
-            1.0
-        } else {
-            ((rel_ms - t1) / (t2 - t1)).clamp(0.0, 1.0)
-        };
-        (
-            lerp(mv_eff.x1, mv_eff.x2, k) * scales.scale_x,
-            lerp(mv_eff.y1, mv_eff.y2, k) * scales.scale_y,
-        )
+    let (static_anchor_x, static_anchor_y) = if event.move_effect.is_some() {
+        (0.0, 0.0)
     } else if let Some((px, py)) = event.pos {
         (px * scales.scale_x, py * scales.scale_y)
     } else if let Some(vtt) = event.vtt_box {
@@ -2744,7 +3542,7 @@ fn layout_event<'a>(
                 }
             }
             None => {
-                is_auto_positioned = true;
+                is_auto_positioned = event.effect == EventEffect::None;
                 match v_align {
                     0 => scales.screen_h - mv,
                     1 => scales.screen_h * 0.5,
@@ -2768,60 +3566,17 @@ fn layout_event<'a>(
         (ax, ay)
     };
 
-    // Apply `EventEffect` (Banner / ScrollUp / ScrollDown) motion to anchor.
-    match event.effect {
-        EventEffect::None => {}
-        EventEffect::Banner {
-            delay,
-            left_to_right,
-            ..
-        } => {
-            let speed = if delay > 0.0 {
-                (1.0 / delay) * scales.scale_x
-            } else {
-                0.0
-            };
-            let shift = rel_ms * speed;
-            let bx = if left_to_right {
-                -block_w + shift
-            } else {
-                scales.screen_w - shift
-            };
-            anchor_x = match h_align {
-                0 => bx,
-                1 => bx + block_w * 0.5,
-                _ => bx + block_w,
-            };
-        }
-        EventEffect::ScrollUp { y1, y2, delay, .. } => {
-            let bot_y = y1.max(y2) * scales.scale_y;
-            let speed = if delay > 0.0 {
-                (1.0 / delay) * scales.scale_y
-            } else {
-                0.0
-            };
-            let by = bot_y - rel_ms * speed;
-            anchor_y = match v_align {
-                0 => by + block_h,
-                1 => by + block_h * 0.5,
-                _ => by,
-            };
-        }
-        EventEffect::ScrollDown { y1, y2, delay, .. } => {
-            let top_y = y1.min(y2) * scales.scale_y;
-            let speed = if delay > 0.0 {
-                (1.0 / delay) * scales.scale_y
-            } else {
-                0.0
-            };
-            let by = top_y - block_h + rel_ms * speed;
-            anchor_y = match v_align {
-                0 => by + block_h,
-                1 => by + block_h * 0.5,
-                _ => by,
-            };
-        }
-    }
+    let (anchor_x, anchor_y) = apply_motion_to_anchor(
+        event,
+        rel_ms,
+        dur_ms,
+        static_anchor_x,
+        static_anchor_y,
+        block_w,
+        block_h,
+        alignment,
+        scales,
+    );
 
     let block_x = match h_align {
         0 => anchor_x,
@@ -2848,6 +3603,8 @@ fn layout_event<'a>(
         effective_clip,
         fade_alpha,
         alignment,
+        static_anchor_x,
+        static_anchor_y,
         anchor_x,
         anchor_y,
         block_x,
@@ -2860,17 +3617,21 @@ fn layout_event<'a>(
     }))
 }
 
-/// Resolve vertical stacking for simultaneous non-`\pos` events sharing alignment zones.
-fn resolve_collisions(events: &mut [LaidOutEvent<'_>], collisions_reverse: bool, screen_h: f32) {
-    // Build placement priority order:
-    // Normal: earlier start_ms (then earlier document index) claims primary position first.
-    // Reverse: later start_ms (then later document index) claims primary position first.
-    let mut order: Vec<usize> = (0..events.len())
-        .filter(|&i| events[i].is_auto_positioned)
+fn compute_collision_dys(
+    boxes: &[CollisionBox],
+    collisions_reverse: bool,
+    screen_h: f32,
+) -> Vec<f32> {
+    let mut dys = vec![0.0f32; boxes.len()];
+    let mut order: Vec<usize> = (0..boxes.len())
+        .filter(|&i| boxes[i].is_auto_positioned)
         .collect();
+    if order.len() <= 1 {
+        return dys;
+    }
     order.sort_by(|&a, &b| {
-        let key_a = (events[a].event.start_ms, events[a].event_idx);
-        let key_b = (events[b].event.start_ms, events[b].event_idx);
+        let key_a = (boxes[a].start_ms, boxes[a].event_idx);
+        let key_b = (boxes[b].start_ms, boxes[b].event_idx);
         if collisions_reverse {
             key_b.cmp(&key_a)
         } else {
@@ -2879,17 +3640,17 @@ fn resolve_collisions(events: &mut [LaidOutEvent<'_>], collisions_reverse: bool,
     });
 
     // Track placed bounding boxes: (x1, y1, x2, y2).
-    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(order.len());
     let gap = 4.0f32;
 
     for idx in order {
-        let ev = &mut events[idx];
-        let v_align = (ev.alignment - 1) / 3; // 0 = bottom, 1 = middle, 2 = top
-        let pad = ev.extra_pad_y;
-        let x1 = ev.block_x;
-        let x2 = ev.block_x + ev.block_w.max(1.0);
-        let mut y1 = ev.block_y - pad;
-        let mut y2 = ev.block_y + ev.block_h + pad;
+        let bx = boxes[idx];
+        let v_align = (bx.alignment - 1) / 3; // 0 = bottom, 1 = middle, 2 = top
+        let pad = bx.extra_pad_y;
+        let x1 = bx.block_x;
+        let x2 = bx.block_x + bx.block_w.max(1.0);
+        let mut y1 = bx.block_y - pad;
+        let mut y2 = bx.block_y + bx.block_h + pad;
         let h = y2 - y1;
 
         let push_up = v_align == 0; // bottom-aligned stacks upward; top/mid stack downward
@@ -2930,12 +3691,25 @@ fn resolve_collisions(events: &mut [LaidOutEvent<'_>], collisions_reverse: bool,
         }
 
         let new_block_y = y1 + pad;
-        let dy = new_block_y - ev.block_y;
+        let dy = new_block_y - bx.block_y;
         if dy.abs() > 1e-3 {
-            ev.block_y = new_block_y;
-            ev.anchor_y += dy;
+            dys[idx] = dy;
         }
         placed.push((x1, y1, x2, y2));
+    }
+
+    dys
+}
+
+/// Resolve vertical stacking for simultaneous non-`\pos` events sharing alignment zones.
+fn resolve_collisions(events: &mut [LaidOutEvent<'_>], collisions_reverse: bool, screen_h: f32) {
+    let boxes: Vec<CollisionBox> = events.iter().map(|e| e.collision_box()).collect();
+    let dys = compute_collision_dys(&boxes, collisions_reverse, screen_h);
+    for (ev, dy) in events.iter_mut().zip(dys) {
+        if dy.abs() > 1e-3 {
+            ev.block_y += dy;
+            ev.anchor_y += dy;
+        }
     }
 }
 
@@ -2953,13 +3727,80 @@ struct ColorPiece {
     karaoke_wipe: Option<(f32, [u8; 4])>,
 }
 
-fn rasterize_event(
+struct UnclampedBitmap {
+    left: i32,
+    top: i32,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+
+enum UnclampedRasterResult {
+    Empty,
+    TooLarge,
+    Bitmap(UnclampedBitmap),
+}
+
+fn trim_rgba_signed(
+    left: i32,
+    top: i32,
+    w: usize,
+    h: usize,
+    rgba: Vec<u8>,
+) -> Option<UnclampedBitmap> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        for x in 0..w {
+            if row[x * 4 + 3] != 0 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    if min_x == 0 && min_y == 0 && max_x + 1 == w && max_y + 1 == h {
+        return Some(UnclampedBitmap {
+            left,
+            top,
+            width: w,
+            height: h,
+            rgba,
+        });
+    }
+    let nw = max_x - min_x + 1;
+    let nh = max_y - min_y + 1;
+    let mut out = Vec::with_capacity(nw * nh * 4);
+    for y in min_y..=max_y {
+        let start = (y * w + min_x) * 4;
+        out.extend_from_slice(&rgba[start..start + nw * 4]);
+    }
+    Some(UnclampedBitmap {
+        left: left + min_x as i32,
+        top: top + min_y as i32,
+        width: nw,
+        height: nh,
+        rgba: out,
+    })
+}
+
+fn build_event_pieces(
     ev: &LaidOutEvent<'_>,
     scales: RenderScales,
     resolver: &mut FontResolver<'_>,
     scale_ctx: &mut ScaleContext,
     scratch: &mut Scratch,
-) -> Result<Option<EncodeRegion>, EncodeError> {
+) -> (Vec<ColorPiece>, Vec<ColorPiece>, Vec<ColorPiece>) {
     let h_align = (ev.alignment - 1) % 3;
     let (org_x, org_y) = match ev.event.origin {
         Some((ox, oy)) => (ox * scales.scale_x, oy * scales.scale_y),
@@ -3377,6 +4218,20 @@ fn rasterize_event(
         }
     }
 
+    (shadow_pieces, outline_pieces, fill_pieces)
+}
+
+fn rasterize_event_clamped(
+    ev: &LaidOutEvent<'_>,
+    scales: RenderScales,
+    skip_clip: bool,
+    resolver: &mut FontResolver<'_>,
+    scale_ctx: &mut ScaleContext,
+    scratch: &mut Scratch,
+) -> Result<Option<EncodeRegion>, EncodeError> {
+    let (shadow_pieces, outline_pieces, fill_pieces) =
+        build_event_pieces(ev, scales, resolver, scale_ctx, scratch);
+
     // Determine screen-clamped bounding box covering all layers.
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
@@ -3434,12 +4289,79 @@ fn rasterize_event(
     apply_event_effect_mask(&mut rgba, min_x, min_y, cw, ch, ev.event.effect, scales);
 
     // Apply rectangular or vector `\clip` / `\iclip`.
-    if let Some(clip) = &ev.effective_clip {
-        apply_clip_mask(&mut rgba, min_x, min_y, cw, ch, clip, scales, scratch);
+    if !skip_clip {
+        if let Some(clip) = &ev.effective_clip {
+            apply_clip_mask(&mut rgba, min_x, min_y, cw, ch, clip, scales, scratch);
+        }
     }
 
     let region = EncodeRegion::from_rgba(min_x as u16, min_y as u16, cw as u16, ch as u16, rgba);
     Ok(region.trim_transparent())
+}
+
+fn rasterize_event(
+    ev: &LaidOutEvent<'_>,
+    scales: RenderScales,
+    resolver: &mut FontResolver<'_>,
+    scale_ctx: &mut ScaleContext,
+    scratch: &mut Scratch,
+) -> Result<Option<EncodeRegion>, EncodeError> {
+    rasterize_event_clamped(ev, scales, false, resolver, scale_ctx, scratch)
+}
+
+fn rasterize_event_unclamped(
+    ev: &LaidOutEvent<'_>,
+    scales: RenderScales,
+    max_pixels: usize,
+    resolver: &mut FontResolver<'_>,
+    scale_ctx: &mut ScaleContext,
+    scratch: &mut Scratch,
+) -> UnclampedRasterResult {
+    let (shadow_pieces, outline_pieces, fill_pieces) =
+        build_event_pieces(ev, scales, resolver, scale_ctx, scratch);
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for piece in shadow_pieces
+        .iter()
+        .chain(outline_pieces.iter())
+        .chain(fill_pieces.iter())
+    {
+        if piece.mask.is_empty() {
+            continue;
+        }
+        min_x = min_x.min(piece.mask.left);
+        min_y = min_y.min(piece.mask.top);
+        max_x = max_x.max(piece.mask.left + piece.mask.width as i32);
+        max_y = max_y.max(piece.mask.top + piece.mask.height as i32);
+    }
+
+    if min_x >= max_x || min_y >= max_y {
+        return UnclampedRasterResult::Empty;
+    }
+
+    let cw = (max_x - min_x) as usize;
+    let ch = (max_y - min_y) as usize;
+    if cw.saturating_mul(ch) > max_pixels {
+        return UnclampedRasterResult::TooLarge;
+    }
+
+    let mut rgba = vec![0u8; cw * ch * 4];
+    for piece in shadow_pieces
+        .iter()
+        .chain(outline_pieces.iter())
+        .chain(fill_pieces.iter())
+    {
+        blit_piece(&mut rgba, min_x, min_y, cw, ch, piece);
+    }
+
+    match trim_rgba_signed(min_x, min_y, cw, ch, rgba) {
+        Some(bmp) => UnclampedRasterResult::Bitmap(bmp),
+        None => UnclampedRasterResult::Empty,
+    }
 }
 
 fn union_masks(a: &AlphaMask, b: &AlphaMask) -> AlphaMask {
@@ -3712,6 +4634,949 @@ fn apply_clip_mask(
     }
 }
 
+fn build_fade_lut(fade_alpha: f32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate().skip(1) {
+        *slot = ((i as f32) * fade_alpha).round().clamp(0.0, 255.0) as u8;
+    }
+    lut
+}
+
+fn scale_region_alpha_and_trim(base: &EncodeRegion, fade_alpha: f32) -> Option<EncodeRegion> {
+    if fade_alpha <= 0.001 {
+        return None;
+    }
+    if fade_alpha >= 0.999 {
+        return Some(base.clone());
+    }
+    let PixelBuffer::Rgba(src) = &base.pixels else {
+        return None;
+    };
+    let lut = build_fade_lut(fade_alpha);
+    let w = base.width as usize;
+    let h = base.height as usize;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            let a = src[row + x * 4 + 3];
+            if a != 0 && lut[a as usize] != 0 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    let nw = max_x - min_x + 1;
+    let nh = max_y - min_y + 1;
+    let mut dst = vec![0u8; nw * nh * 4];
+    for y in 0..nh {
+        let src_row = ((min_y + y) * w + min_x) * 4;
+        let dst_row = y * nw * 4;
+        let d_slice = &mut dst[dst_row..dst_row + nw * 4];
+        d_slice.copy_from_slice(&src[src_row..src_row + nw * 4]);
+        for px in d_slice.chunks_exact_mut(4) {
+            px[3] = lut[px[3] as usize];
+        }
+    }
+    Some(EncodeRegion::from_rgba(
+        base.x + min_x as u16,
+        base.y + min_y as u16,
+        nw as u16,
+        nh as u16,
+        dst,
+    ))
+}
+
+fn eval_event_rect_clip_at(
+    event: &TimedTextEvent,
+    rel_ms: f32,
+    dur_ms: f32,
+    scales: RenderScales,
+) -> Option<ClipSpec> {
+    let mut effective_clip = event.clip.clone();
+    for span in &event.spans {
+        if let Some(rev) = span.reveal_offset_ms {
+            if (rel_ms as u32) < rev {
+                continue;
+            }
+        }
+        for op in &span.overrides {
+            if let OverrideOp::Clip(clip) = op {
+                effective_clip = Some(clip.clone());
+            }
+        }
+        for tr in &span.transforms {
+            let t1 = tr.t1_ms.map(|v| v as f32).unwrap_or(0.0);
+            let t2 = tr.t2_ms.map(|v| v as f32).unwrap_or(dur_ms);
+            let k = if rel_ms <= t1 {
+                0.0
+            } else if rel_ms >= t2 || t2 <= t1 {
+                1.0
+            } else {
+                let u = ((rel_ms - t1) / (t2 - t1)).clamp(0.0, 1.0);
+                if tr.accel > 0.0 && (tr.accel - 1.0).abs() > 1e-6 {
+                    u.powf(tr.accel)
+                } else {
+                    u
+                }
+            };
+            if k <= 0.0 {
+                continue;
+            }
+            for op in &tr.ops {
+                if let OverrideOp::Clip(target_clip) = op {
+                    if k >= 1.0 {
+                        effective_clip = Some(target_clip.clone());
+                    } else if let ClipSpec {
+                        inverse: tgt_inv,
+                        shape:
+                            ClipShape::Rect {
+                                x1: bx1,
+                                y1: by1,
+                                x2: bx2,
+                                y2: by2,
+                            },
+                    } = target_clip
+                    {
+                        let start_rect = match effective_clip.as_ref() {
+                            Some(ClipSpec {
+                                inverse: cur_inv,
+                                shape:
+                                    ClipShape::Rect {
+                                        x1: ax1,
+                                        y1: ay1,
+                                        x2: ax2,
+                                        y2: ay2,
+                                    },
+                            }) if cur_inv == tgt_inv => Some((*ax1, *ay1, *ax2, *ay2)),
+                            None => Some((0.0, 0.0, scales.play_res_x, scales.play_res_y)),
+                            _ => None,
+                        };
+                        if let Some((ax1, ay1, ax2, ay2)) = start_rect {
+                            effective_clip = Some(ClipSpec {
+                                inverse: *tgt_inv,
+                                shape: ClipShape::Rect {
+                                    x1: lerp(ax1, *bx1, k),
+                                    y1: lerp(ay1, *by1, k),
+                                    x2: lerp(ax2, *bx2, k),
+                                    y2: lerp(ay2, *by2, k),
+                                },
+                            });
+                        } else if k >= 0.5 {
+                            effective_clip = Some(target_clip.clone());
+                        }
+                    } else if k >= 0.5 {
+                        effective_clip = Some(target_clip.clone());
+                    }
+                }
+            }
+        }
+    }
+    effective_clip
+}
+
+fn apply_rect_clip_and_fade_to_region(
+    base: &EncodeRegion,
+    clip: Option<&ClipSpec>,
+    fade_alpha: f32,
+    scales: RenderScales,
+) -> Option<EncodeRegion> {
+    if fade_alpha <= 0.001 {
+        return None;
+    }
+    let Some(clip) = clip else {
+        return scale_region_alpha_and_trim(base, fade_alpha);
+    };
+    let ClipShape::Rect { x1, y1, x2, y2 } = clip.shape else {
+        return None;
+    };
+    let PixelBuffer::Rgba(src) = &base.pixels else {
+        return None;
+    };
+    let bx = base.x as i32;
+    let by = base.y as i32;
+    let bw = base.width as usize;
+    let bh = base.height as usize;
+
+    let rx1 = (x1.min(x2) * scales.scale_x).round() as i32;
+    let rx2 = (x1.max(x2) * scales.scale_x).round() as i32;
+    let ry1 = (y1.min(y2) * scales.scale_y).round() as i32;
+    let ry2 = (y1.max(y2) * scales.scale_y).round() as i32;
+
+    let has_fade = fade_alpha < 0.999;
+    let lut = if has_fade {
+        build_fade_lut(fade_alpha)
+    } else {
+        [0u8; 256]
+    };
+
+    if !clip.inverse {
+        let sx0 = bx.max(rx1);
+        let sy0 = by.max(ry1);
+        let sx1 = (bx + bw as i32).min(rx2);
+        let sy1 = (by + bh as i32).min(ry2);
+        if sx0 >= sx1 || sy0 >= sy1 {
+            return None;
+        }
+        let lx0 = (sx0 - bx) as usize;
+        let ly0 = (sy0 - by) as usize;
+        let lx1 = (sx1 - bx) as usize;
+        let ly1 = (sy1 - by) as usize;
+
+        let mut min_x = lx1;
+        let mut min_y = ly1;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut found = false;
+        for y in ly0..ly1 {
+            let row = y * bw * 4;
+            for x in lx0..lx1 {
+                let a = src[row + x * 4 + 3];
+                let eff_a = if has_fade { lut[a as usize] } else { a };
+                if eff_a != 0 {
+                    found = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+        let nw = max_x - min_x + 1;
+        let nh = max_y - min_y + 1;
+        let mut dst = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            let src_row = ((min_y + y) * bw + min_x) * 4;
+            let dst_row = y * nw * 4;
+            let d_slice = &mut dst[dst_row..dst_row + nw * 4];
+            d_slice.copy_from_slice(&src[src_row..src_row + nw * 4]);
+            if has_fade {
+                for px in d_slice.chunks_exact_mut(4) {
+                    px[3] = lut[px[3] as usize];
+                }
+            }
+        }
+        Some(EncodeRegion::from_rgba(
+            (bx + min_x as i32) as u16,
+            (by + min_y as i32) as u16,
+            nw as u16,
+            nh as u16,
+            dst,
+        ))
+    } else {
+        // Inverse rectangular clip (`\iclip`)
+        let mut min_x = bw;
+        let mut min_y = bh;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut found = false;
+        for y in 0..bh {
+            let sy = by + y as i32;
+            let in_y = sy >= ry1 && sy < ry2;
+            let row = y * bw * 4;
+            for x in 0..bw {
+                let sx = bx + x as i32;
+                if in_y && sx >= rx1 && sx < rx2 {
+                    continue;
+                }
+                let a = src[row + x * 4 + 3];
+                let eff_a = if has_fade { lut[a as usize] } else { a };
+                if eff_a != 0 {
+                    found = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+        let nw = max_x - min_x + 1;
+        let nh = max_y - min_y + 1;
+        let mut dst = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            let src_y = min_y + y;
+            let sy = by + src_y as i32;
+            let in_y = sy >= ry1 && sy < ry2;
+            let src_row = (src_y * bw + min_x) * 4;
+            let dst_row = y * nw * 4;
+            let d_slice = &mut dst[dst_row..dst_row + nw * 4];
+            d_slice.copy_from_slice(&src[src_row..src_row + nw * 4]);
+            for (dx, px) in d_slice.chunks_exact_mut(4).enumerate() {
+                let sx = bx + (min_x + dx) as i32;
+                if in_y && sx >= rx1 && sx < rx2 {
+                    px[3] = 0;
+                } else if has_fade {
+                    px[3] = lut[px[3] as usize];
+                }
+            }
+        }
+        Some(EncodeRegion::from_rgba(
+            (bx + min_x as i32) as u16,
+            (by + min_y as i32) as u16,
+            nw as u16,
+            nh as u16,
+            dst,
+        ))
+    }
+}
+
+struct CachedRegionBase {
+    discrete_phase: u64,
+    cached_dy: f32,
+    collision_box: Option<CollisionBox>,
+    region: Option<EncodeRegion>,
+}
+
+struct CachedMoveBase {
+    discrete_phase: u64,
+    base_anchor_x: i32,
+    base_anchor_y: i32,
+    static_anchor_x: f32,
+    static_anchor_y: f32,
+    block_w: f32,
+    block_h: f32,
+    alignment: u8,
+    effective_clip: Option<ClipSpec>,
+    bitmap: Option<UnclampedBitmap>,
+    too_large: bool,
+}
+
+struct CachedSegmentStatic {
+    seg_id: usize,
+    cached_dy: f32,
+    collision_box: Option<CollisionBox>,
+    region: Option<EncodeRegion>,
+}
+
+struct DocRenderCache {
+    event_kinds: Vec<EventAnimKind>,
+    region_bases: HashMap<usize, CachedRegionBase>,
+    move_bases: HashMap<usize, CachedMoveBase>,
+    segment_statics: HashMap<usize, CachedSegmentStatic>,
+}
+
+impl DocRenderCache {
+    fn new(doc: &ParsedTextDocument) -> Self {
+        let event_kinds = doc.events.iter().map(classify_event).collect();
+        Self {
+            event_kinds,
+            region_bases: HashMap::new(),
+            move_bases: HashMap::new(),
+            segment_statics: HashMap::new(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_cached_move(
+    entry: &CachedMoveBase,
+    ev: &TimedTextEvent,
+    rel_ms: f32,
+    dur_ms: f32,
+    fade_alpha: f32,
+    scales: RenderScales,
+    scratch: &mut Scratch,
+) -> Option<EncodeRegion> {
+    if fade_alpha <= 0.001 {
+        return None;
+    }
+    let bmp = entry.bitmap.as_ref()?;
+    let (cur_ax, cur_ay) = apply_motion_to_anchor(
+        ev,
+        rel_ms,
+        dur_ms,
+        entry.static_anchor_x,
+        entry.static_anchor_y,
+        entry.block_w,
+        entry.block_h,
+        entry.alignment,
+        scales,
+    );
+    let dx = cur_ax as i32 - entry.base_anchor_x;
+    let dy = cur_ay as i32 - entry.base_anchor_y;
+    let dst_left = bmp.left + dx;
+    let dst_top = bmp.top + dy;
+    let sw = scales.screen_w as i32;
+    let sh = scales.screen_h as i32;
+
+    let x0 = dst_left.clamp(0, sw);
+    let y0 = dst_top.clamp(0, sh);
+    let x1 = (dst_left + bmp.width as i32).clamp(0, sw);
+    let y1 = (dst_top + bmp.height as i32).clamp(0, sh);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+
+    // Fast path: completely on-screen, opaque, no Banner/Scroll mask, no static clip.
+    if x0 == dst_left
+        && y0 == dst_top
+        && x1 == dst_left + bmp.width as i32
+        && y1 == dst_top + bmp.height as i32
+        && fade_alpha >= 0.999
+        && ev.effect == EventEffect::None
+        && entry.effective_clip.is_none()
+    {
+        return Some(EncodeRegion::from_rgba(
+            x0 as u16,
+            y0 as u16,
+            bmp.width as u16,
+            bmp.height as u16,
+            bmp.rgba.clone(),
+        ));
+    }
+
+    let cw = (x1 - x0) as usize;
+    let ch = (y1 - y0) as usize;
+    let src_x0 = (x0 - dst_left) as usize;
+    let src_y0 = (y0 - dst_top) as usize;
+    let mut rgba = vec![0u8; cw * ch * 4];
+    for y in 0..ch {
+        let src_off = ((src_y0 + y) * bmp.width + src_x0) * 4;
+        let dst_off = y * cw * 4;
+        rgba[dst_off..dst_off + cw * 4].copy_from_slice(&bmp.rgba[src_off..src_off + cw * 4]);
+    }
+
+    if fade_alpha < 0.999 {
+        let lut = build_fade_lut(fade_alpha);
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = lut[px[3] as usize];
+        }
+    }
+
+    apply_event_effect_mask(&mut rgba, x0, y0, cw, ch, ev.effect, scales);
+
+    if let Some(clip) = &entry.effective_clip {
+        apply_clip_mask(&mut rgba, x0, y0, cw, ch, clip, scales, scratch);
+    }
+
+    EncodeRegion::from_rgba(x0 as u16, y0 as u16, cw as u16, ch as u16, rgba).trim_transparent()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame_cached(
+    doc: &ParsedTextDocument,
+    active: &[(usize, &TimedTextEvent)],
+    seg_id: usize,
+    seg_start: u32,
+    seg_end: u32,
+    time_ms: u32,
+    options: &TextRenderOptions,
+    apply_simple_fade: bool,
+    cache: &mut DocRenderCache,
+    resolver: &mut FontResolver<'_>,
+    scale_ctx: &mut ScaleContext,
+    scratch: &mut Scratch,
+) -> Result<Vec<EncodeRegion>, EncodeError> {
+    let scales = RenderScales::from_doc(doc, options);
+    let max_unclamped_pixels = (scales.screen_w as usize)
+        .saturating_mul(scales.screen_h as usize)
+        .saturating_mul(4)
+        .max(4096 * 4096);
+
+    // Filter to events visible at `time_ms` (fade_alpha > 0.001) and track effective caching kind.
+    struct ActiveItem<'a> {
+        idx: usize,
+        ev: &'a TimedTextEvent,
+        kind: EventAnimKind,
+        use_seg_static: bool,
+        phase: u64,
+        rel_ms: f32,
+        dur_ms: f32,
+        fade_alpha: f32,
+    }
+
+    let mut visible: Vec<ActiveItem<'_>> = Vec::with_capacity(active.len());
+    let mut auto_pos_count = 0usize;
+    for &(idx, ev) in active {
+        let rel_ms = time_ms.saturating_sub(ev.start_ms) as f32;
+        let dur_ms = ev.end_ms.saturating_sub(ev.start_ms).max(1) as f32;
+        let fade_alpha = compute_fade_alpha(ev.fade, rel_ms, dur_ms, apply_simple_fade);
+        if fade_alpha <= 0.001 {
+            continue;
+        }
+        let kind = cache.event_kinds[idx];
+        let use_seg_static =
+            kind == EventAnimKind::Dynamic && !event_is_varying_in_segment(ev, seg_start, seg_end);
+        let phase = event_discrete_phase(ev, time_ms);
+        if event_is_auto_positioned(ev) {
+            auto_pos_count += 1;
+        }
+        visible.push(ActiveItem {
+            idx,
+            ev,
+            kind,
+            use_seg_static,
+            phase,
+            rel_ms,
+            dur_ms,
+            fade_alpha,
+        });
+    }
+
+    if visible.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Step 1: If >= 2 auto-positioned events are simultaneously visible, resolve exact collision
+    // vertical shifts `dy` using the same `compute_collision_dys` solver as `render_frame_internal`.
+    let mut dynamic_layouts: Vec<Option<LaidOutEvent<'_>>> =
+        (0..visible.len()).map(|_| None).collect();
+    let mut resolved_dys: Vec<f32> = vec![0.0; visible.len()];
+
+    if auto_pos_count >= 2 {
+        let mut boxes: Vec<CollisionBox> = Vec::with_capacity(visible.len());
+        let mut box_to_vis: Vec<usize> = Vec::with_capacity(visible.len());
+
+        for (vi, item) in visible.iter().enumerate() {
+            if !event_is_auto_positioned(item.ev) {
+                continue;
+            }
+            match item.kind {
+                EventAnimKind::Static | EventAnimKind::PureFade | EventAnimKind::PureRectClip => {
+                    let needs_init = cache
+                        .region_bases
+                        .get(&item.idx)
+                        .is_none_or(|b| b.discrete_phase != item.phase);
+                    if needs_init {
+                        let skip_clip = item.kind == EventAnimKind::PureRectClip;
+                        if let Some(lo) = layout_event(
+                            item.idx,
+                            doc,
+                            item.ev,
+                            time_ms,
+                            options,
+                            scales,
+                            false,
+                            true,
+                            resolver,
+                        )? {
+                            let cbox = lo.collision_box();
+                            let region = rasterize_event_clamped(
+                                &lo,
+                                scales,
+                                skip_clip,
+                                resolver,
+                                scale_ctx,
+                                scratch,
+                            )?;
+                            cache.region_bases.insert(
+                                item.idx,
+                                CachedRegionBase {
+                                    discrete_phase: item.phase,
+                                    cached_dy: 0.0,
+                                    collision_box: Some(cbox),
+                                    region,
+                                },
+                            );
+                        } else {
+                            cache.region_bases.insert(
+                                item.idx,
+                                CachedRegionBase {
+                                    discrete_phase: item.phase,
+                                    cached_dy: 0.0,
+                                    collision_box: None,
+                                    region: None,
+                                },
+                            );
+                        }
+                    }
+                    if let Some(cbox) = cache
+                        .region_bases
+                        .get(&item.idx)
+                        .and_then(|b| b.collision_box)
+                    {
+                        boxes.push(cbox);
+                        box_to_vis.push(vi);
+                    }
+                }
+                EventAnimKind::Dynamic if item.use_seg_static => {
+                    let needs_init = cache
+                        .segment_statics
+                        .get(&item.idx)
+                        .is_none_or(|b| b.seg_id != seg_id);
+                    if needs_init {
+                        if let Some(lo) = layout_event(
+                            item.idx,
+                            doc,
+                            item.ev,
+                            time_ms,
+                            options,
+                            scales,
+                            apply_simple_fade,
+                            false,
+                            resolver,
+                        )? {
+                            let cbox = lo.collision_box();
+                            let region =
+                                rasterize_event(&lo, scales, resolver, scale_ctx, scratch)?;
+                            cache.segment_statics.insert(
+                                item.idx,
+                                CachedSegmentStatic {
+                                    seg_id,
+                                    cached_dy: 0.0,
+                                    collision_box: Some(cbox),
+                                    region,
+                                },
+                            );
+                        } else {
+                            cache.segment_statics.insert(
+                                item.idx,
+                                CachedSegmentStatic {
+                                    seg_id,
+                                    cached_dy: 0.0,
+                                    collision_box: None,
+                                    region: None,
+                                },
+                            );
+                        }
+                    }
+                    if let Some(cbox) = cache
+                        .segment_statics
+                        .get(&item.idx)
+                        .and_then(|b| b.collision_box)
+                    {
+                        boxes.push(cbox);
+                        box_to_vis.push(vi);
+                    }
+                }
+                EventAnimKind::Dynamic | EventAnimKind::PureMove => {
+                    if let Some(lo) = layout_event(
+                        item.idx,
+                        doc,
+                        item.ev,
+                        time_ms,
+                        options,
+                        scales,
+                        apply_simple_fade,
+                        false,
+                        resolver,
+                    )? {
+                        boxes.push(lo.collision_box());
+                        box_to_vis.push(vi);
+                        dynamic_layouts[vi] = Some(lo);
+                    }
+                }
+            }
+        }
+
+        if boxes.len() >= 2 {
+            let dys =
+                compute_collision_dys(&boxes, doc.script_info.collisions_reverse, scales.screen_h);
+            for (bi, dy) in dys.into_iter().enumerate() {
+                resolved_dys[box_to_vis[bi]] = dy;
+            }
+        }
+    }
+
+    // Step 2: Emit each visible event's region in exact layer/document order using its cache tier.
+    let mut regions: Vec<EncodeRegion> = Vec::with_capacity(visible.len());
+    for (vi, item) in visible.iter().enumerate() {
+        let dy = resolved_dys[vi];
+        match item.kind {
+            EventAnimKind::Static | EventAnimKind::PureFade | EventAnimKind::PureRectClip => {
+                let skip_clip = item.kind == EventAnimKind::PureRectClip;
+                let needs_render = cache.region_bases.get(&item.idx).is_none_or(|b| {
+                    b.discrete_phase != item.phase || (b.cached_dy - dy).abs() > 1e-3
+                });
+                if needs_render {
+                    if let Some(mut lo) = layout_event(
+                        item.idx,
+                        doc,
+                        item.ev,
+                        time_ms,
+                        options,
+                        scales,
+                        false,
+                        true,
+                        resolver,
+                    )? {
+                        let cbox = lo.collision_box();
+                        if dy.abs() > 1e-3 {
+                            lo.block_y += dy;
+                            lo.anchor_y += dy;
+                        }
+                        let region = rasterize_event_clamped(
+                            &lo,
+                            scales,
+                            skip_clip,
+                            resolver,
+                            scale_ctx,
+                            scratch,
+                        )?;
+                        cache.region_bases.insert(
+                            item.idx,
+                            CachedRegionBase {
+                                discrete_phase: item.phase,
+                                cached_dy: dy,
+                                collision_box: Some(cbox),
+                                region,
+                            },
+                        );
+                    } else {
+                        cache.region_bases.insert(
+                            item.idx,
+                            CachedRegionBase {
+                                discrete_phase: item.phase,
+                                cached_dy: dy,
+                                collision_box: None,
+                                region: None,
+                            },
+                        );
+                    }
+                }
+                let base_opt = cache
+                    .region_bases
+                    .get(&item.idx)
+                    .and_then(|b| b.region.as_ref());
+                let reg_opt = match (item.kind, base_opt) {
+                    (_, None) => None,
+                    (EventAnimKind::Static, Some(base)) => Some(base.clone()),
+                    (EventAnimKind::PureFade, Some(base)) => {
+                        scale_region_alpha_and_trim(base, item.fade_alpha)
+                    }
+                    (EventAnimKind::PureRectClip, Some(base)) => {
+                        let eff_clip =
+                            eval_event_rect_clip_at(item.ev, item.rel_ms, item.dur_ms, scales);
+                        apply_rect_clip_and_fade_to_region(
+                            base,
+                            eff_clip.as_ref(),
+                            item.fade_alpha,
+                            scales,
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(reg) = reg_opt {
+                    regions.push(reg);
+                }
+            }
+            EventAnimKind::PureMove => {
+                let needs_render = cache
+                    .move_bases
+                    .get(&item.idx)
+                    .is_none_or(|b| b.discrete_phase != item.phase);
+                if needs_render {
+                    if let Some(lo) = layout_event(
+                        item.idx,
+                        doc,
+                        item.ev,
+                        time_ms,
+                        options,
+                        scales,
+                        false,
+                        true,
+                        resolver,
+                    )? {
+                        match rasterize_event_unclamped(
+                            &lo,
+                            scales,
+                            max_unclamped_pixels,
+                            resolver,
+                            scale_ctx,
+                            scratch,
+                        ) {
+                            UnclampedRasterResult::Bitmap(bmp) => {
+                                cache.move_bases.insert(
+                                    item.idx,
+                                    CachedMoveBase {
+                                        discrete_phase: item.phase,
+                                        base_anchor_x: lo.anchor_x as i32,
+                                        base_anchor_y: lo.anchor_y as i32,
+                                        static_anchor_x: lo.static_anchor_x,
+                                        static_anchor_y: lo.static_anchor_y,
+                                        block_w: lo.block_w,
+                                        block_h: lo.block_h,
+                                        alignment: lo.alignment,
+                                        effective_clip: lo.effective_clip,
+                                        bitmap: Some(bmp),
+                                        too_large: false,
+                                    },
+                                );
+                            }
+                            UnclampedRasterResult::Empty => {
+                                cache.move_bases.insert(
+                                    item.idx,
+                                    CachedMoveBase {
+                                        discrete_phase: item.phase,
+                                        base_anchor_x: lo.anchor_x as i32,
+                                        base_anchor_y: lo.anchor_y as i32,
+                                        static_anchor_x: lo.static_anchor_x,
+                                        static_anchor_y: lo.static_anchor_y,
+                                        block_w: lo.block_w,
+                                        block_h: lo.block_h,
+                                        alignment: lo.alignment,
+                                        effective_clip: lo.effective_clip,
+                                        bitmap: None,
+                                        too_large: false,
+                                    },
+                                );
+                            }
+                            UnclampedRasterResult::TooLarge => {
+                                cache.move_bases.insert(
+                                    item.idx,
+                                    CachedMoveBase {
+                                        discrete_phase: item.phase,
+                                        base_anchor_x: 0,
+                                        base_anchor_y: 0,
+                                        static_anchor_x: 0.0,
+                                        static_anchor_y: 0.0,
+                                        block_w: 0.0,
+                                        block_h: 0.0,
+                                        alignment: lo.alignment,
+                                        effective_clip: None,
+                                        bitmap: None,
+                                        too_large: true,
+                                    },
+                                );
+                            }
+                        }
+                    } else {
+                        cache.move_bases.insert(
+                            item.idx,
+                            CachedMoveBase {
+                                discrete_phase: item.phase,
+                                base_anchor_x: 0,
+                                base_anchor_y: 0,
+                                static_anchor_x: 0.0,
+                                static_anchor_y: 0.0,
+                                block_w: 0.0,
+                                block_h: 0.0,
+                                alignment: 2,
+                                effective_clip: None,
+                                bitmap: None,
+                                too_large: false,
+                            },
+                        );
+                    }
+                }
+                let entry = cache.move_bases.get(&item.idx).unwrap();
+                if entry.too_large {
+                    if let Some(lo) = layout_event(
+                        item.idx,
+                        doc,
+                        item.ev,
+                        time_ms,
+                        options,
+                        scales,
+                        apply_simple_fade,
+                        false,
+                        resolver,
+                    )? {
+                        if let Some(reg) =
+                            rasterize_event(&lo, scales, resolver, scale_ctx, scratch)?
+                        {
+                            regions.push(reg);
+                        }
+                    }
+                } else if let Some(reg) = eval_cached_move(
+                    entry,
+                    item.ev,
+                    item.rel_ms,
+                    item.dur_ms,
+                    item.fade_alpha,
+                    scales,
+                    scratch,
+                ) {
+                    regions.push(reg);
+                }
+            }
+            EventAnimKind::Dynamic if item.use_seg_static => {
+                let needs_render = cache.segment_statics.get(&item.idx).is_none_or(|b| {
+                    b.seg_id != seg_id || (b.cached_dy - dy).abs() > 1e-3
+                });
+                if needs_render {
+                    if let Some(mut lo) = layout_event(
+                        item.idx,
+                        doc,
+                        item.ev,
+                        time_ms,
+                        options,
+                        scales,
+                        apply_simple_fade,
+                        false,
+                        resolver,
+                    )? {
+                        let cbox = lo.collision_box();
+                        if dy.abs() > 1e-3 {
+                            lo.block_y += dy;
+                            lo.anchor_y += dy;
+                        }
+                        let region = rasterize_event(&lo, scales, resolver, scale_ctx, scratch)?;
+                        cache.segment_statics.insert(
+                            item.idx,
+                            CachedSegmentStatic {
+                                seg_id,
+                                cached_dy: dy,
+                                collision_box: Some(cbox),
+                                region,
+                            },
+                        );
+                    } else {
+                        cache.segment_statics.insert(
+                            item.idx,
+                            CachedSegmentStatic {
+                                seg_id,
+                                cached_dy: dy,
+                                collision_box: None,
+                                region: None,
+                            },
+                        );
+                    }
+                }
+                if let Some(reg) = cache
+                    .segment_statics
+                    .get(&item.idx)
+                    .and_then(|b| b.region.as_ref())
+                {
+                    regions.push(reg.clone());
+                }
+            }
+            EventAnimKind::Dynamic => {
+                let lo_opt = if let Some(existing) = dynamic_layouts[vi].take() {
+                    Some(existing)
+                } else {
+                    layout_event(
+                        item.idx,
+                        doc,
+                        item.ev,
+                        time_ms,
+                        options,
+                        scales,
+                        apply_simple_fade,
+                        false,
+                        resolver,
+                    )?
+                };
+                if let Some(mut lo) = lo_opt {
+                    if dy.abs() > 1e-3 {
+                        lo.block_y += dy;
+                        lo.anchor_y += dy;
+                    }
+                    if let Some(reg) = rasterize_event(&lo, scales, resolver, scale_ctx, scratch)? {
+                        regions.push(reg);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(regions)
+}
+
 fn render_frame_internal(
     doc: &ParsedTextDocument,
     time_ms: u32,
@@ -3747,6 +5612,7 @@ fn render_frame_internal(
             options,
             scales,
             apply_simple_fade,
+            false,
             resolver,
         )? {
             laid_out.push(lo);
@@ -3781,7 +5647,6 @@ fn render_frame_internal(
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use crate::encode::PixelBuffer;
 
     /// Discover a native Linux TTF font for text tests, if available.
     fn find_system_ttf() -> Option<Vec<u8>> {
@@ -4876,6 +6741,548 @@ mod tests {
             let emb_cues = engine.render_document(&doc_emb, &opts_640).unwrap();
             assert_eq!(emb_cues.len(), 1);
             assert!(count_opaque_pixels(&emb_cues[0].regions[0]) > 200);
+        }
+    }
+
+    fn max_region_rgba_delta(a: &EncodeRegion, b: &EncodeRegion) -> u8 {
+        assert_eq!(
+            (a.x, a.y, a.width, a.height),
+            (b.x, b.y, b.width, b.height),
+            "region geometry mismatch: ({},{},{}x{}) vs ({},{},{}x{})",
+            a.x,
+            a.y,
+            a.width,
+            a.height,
+            b.x,
+            b.y,
+            b.width,
+            b.height
+        );
+        let (PixelBuffer::Rgba(pa), PixelBuffer::Rgba(pb)) = (&a.pixels, &b.pixels) else {
+            panic!("expected RGBA regions");
+        };
+        assert_eq!(pa.len(), pb.len());
+        pa.iter()
+            .zip(pb.iter())
+            .map(|(&x, &y)| x.abs_diff(y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn assert_document_matches_point_in_time(
+        engine: &mut TextSubtitleEngine,
+        doc: &ParsedTextDocument,
+        opts: &TextRenderOptions,
+        max_allowed_delta: u8,
+    ) -> Vec<EncodeCue> {
+        let cues = engine.render_document(doc, opts).unwrap();
+        assert!(!cues.is_empty(), "expected non-empty cues");
+        let mut worst_delta = 0u8;
+        for cue in &cues {
+            assert!(cue.end_ms > cue.start_ms);
+            assert!(cue.fade.is_none(), "expected discrete frames for parity check");
+            let mid_t = cue.start_ms + (cue.end_ms - cue.start_ms) / 2;
+            let ref_regions = engine.render_event_at_time(doc, mid_t, opts).unwrap();
+            assert_eq!(
+                cue.regions.len(),
+                ref_regions.len(),
+                "region count mismatch at t={mid_t}ms (cue {}..{})",
+                cue.start_ms,
+                cue.end_ms
+            );
+            for (r_cached, r_ref) in cue.regions.iter().zip(ref_regions.iter()) {
+                let d = max_region_rgba_delta(r_cached, r_ref);
+                worst_delta = worst_delta.max(d);
+            }
+        }
+        assert!(
+            worst_delta <= max_allowed_delta,
+            "pixel parity exceeded: worst_delta={worst_delta} > {max_allowed_delta}"
+        );
+        cues
+    }
+
+    #[test]
+    fn anim_cache_exact_parity_fade_clamped_and_complex_plateau() {
+        let mut engine = TextSubtitleEngine::new();
+        let mut style = TextStyle::default();
+        style.outline_x = 2.0;
+        style.outline_y = 2.0;
+        style.shadow_x = 2.0;
+        style.shadow_y = 2.0;
+
+        let opts = TextRenderOptions {
+            screen_width: 640,
+            screen_height: 360,
+            animation_fps: Some(24.0),
+            optimize_simple_fade: false,
+            ..Default::default()
+        };
+
+        // 1. \fad(500,500) over 4000ms: plateau [500,3500) collapses to 1 frame -> 25 cues total.
+        let mut ev_fad = make_drawing_event(0, 4000, square_commands(60.0));
+        ev_fad.fade = Some(FadeEffect::Simple {
+            fade_in_ms: 500,
+            fade_out_ms: 500,
+        });
+        let doc_fad = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![style.clone()],
+            events: vec![ev_fad],
+            embedded_fonts: Vec::new(),
+        };
+        let cues_fad = assert_document_matches_point_in_time(&mut engine, &doc_fad, &opts, 0);
+        assert_eq!(cues_fad.len(), 25, "expected 12 + 1 plateau + 12 = 25 cues");
+
+        // 2. Clamped \fad(500,500) over 600ms (fade_in + fade_out > duration).
+        let mut ev_clamped = make_drawing_event(0, 600, square_commands(60.0));
+        ev_clamped.fade = Some(FadeEffect::Simple {
+            fade_in_ms: 500,
+            fade_out_ms: 500,
+        });
+        let doc_clamped = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![style.clone()],
+            events: vec![ev_clamped],
+            embedded_fonts: Vec::new(),
+        };
+        let cues_clamped =
+            assert_document_matches_point_in_time(&mut engine, &doc_clamped, &opts, 0);
+        assert!(cues_clamped.len() >= 10);
+
+        // 3. Complex \fade(255, 0, 255, 0, 500, 3500, 4000) with hold plateau [500, 3500).
+        let mut ev_complex = make_drawing_event(0, 4000, square_commands(60.0));
+        ev_complex.fade = Some(FadeEffect::Complex {
+            a1: 255,
+            a2: 0,
+            a3: 255,
+            t1: 0,
+            t2: 500,
+            t3: 3500,
+            t4: 4000,
+        });
+        let doc_complex = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![style],
+            events: vec![ev_complex],
+            embedded_fonts: Vec::new(),
+        };
+        let cues_complex =
+            assert_document_matches_point_in_time(&mut engine, &doc_complex, &opts, 0);
+        assert_eq!(cues_complex.len(), 25);
+    }
+
+    #[test]
+    fn anim_cache_exact_parity_partial_offscreen_move_blur_rot_banner_scroll() {
+        let mut engine = TextSubtitleEngine::new();
+        let mut style = TextStyle::default();
+        style.outline_x = 3.0;
+        style.outline_y = 3.0;
+        style.shadow_x = 2.0;
+        style.shadow_y = 2.0;
+
+        let opts = TextRenderOptions {
+            screen_width: 640,
+            screen_height: 360,
+            animation_fps: Some(12.0),
+            optimize_simple_fade: false,
+            ..Default::default()
+        };
+
+        // 1. Partial offscreen \move with \blur2 + \frz25 starting at x=-80, crossing 0..640, exiting at x=720.
+        let mut ev_move = make_drawing_event(0, 2000, square_commands(100.0));
+        ev_move.pos = None;
+        ev_move.alignment_override = Some(5);
+        ev_move.move_effect = Some(MoveEffect {
+            x1: -80.0,
+            y1: 180.0,
+            x2: 720.0,
+            y2: 180.0,
+            t1: Some(0),
+            t2: Some(2000),
+        });
+        ev_move.spans[0].overrides = vec![OverrideOp::Blur(2.0), OverrideOp::RotateZ(25.0)];
+        assert_eq!(classify_event(&ev_move), EventAnimKind::PureMove);
+        let doc_move = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![style.clone()],
+            events: vec![ev_move],
+            embedded_fonts: Vec::new(),
+        };
+        // \frz25 + \blur2 may differ by at most 1 LSB (f32 ULP rounding of `org_x + rotated_dx`).
+        let cues_move = assert_document_matches_point_in_time(&mut engine, &doc_move, &opts, 1);
+        // Verify it actually entered from left (x==0), moved across, and clipped on right.
+        assert!(cues_move.iter().any(|c| c.regions[0].x == 0));
+        assert!(cues_move
+            .iter()
+            .any(|c| c.regions[0].x + c.regions[0].width == 640));
+
+        // 2. \move with fixed screen \org -> must classify as Dynamic and match 0-delta.
+        let mut ev_org_move = make_drawing_event(0, 1000, square_commands(50.0));
+        ev_org_move.pos = None;
+        ev_org_move.origin = Some((320.0, 180.0));
+        ev_org_move.move_effect = Some(MoveEffect {
+            x1: 100.0,
+            y1: 100.0,
+            x2: 500.0,
+            y2: 200.0,
+            t1: None,
+            t2: None,
+        });
+        ev_org_move.spans[0].overrides = vec![OverrideOp::RotateZ(20.0)];
+        assert_eq!(classify_event(&ev_org_move), EventAnimKind::Dynamic);
+        let doc_org = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![style.clone()],
+            events: vec![ev_org_move],
+            embedded_fonts: Vec::new(),
+        };
+        assert_document_matches_point_in_time(&mut engine, &doc_org, &opts, 0);
+
+        // 3. Banner with fadeaway_width + ScrollUp with fadeaway_height.
+        let mut ev_banner = make_drawing_event(0, 1500, square_commands(60.0));
+        ev_banner.pos = None;
+        ev_banner.effect = EventEffect::Banner {
+            delay: 2.0,
+            left_to_right: true,
+            fadeaway_width: 80.0,
+        };
+        assert_eq!(classify_event(&ev_banner), EventAnimKind::PureMove);
+
+        let mut ev_scroll = make_drawing_event(0, 1500, square_commands(50.0));
+        ev_scroll.pos = None;
+        ev_scroll.effect = EventEffect::ScrollUp {
+            y1: 40.0,
+            y2: 320.0,
+            delay: 4.0,
+            fadeaway_height: 40.0,
+        };
+        assert_eq!(classify_event(&ev_scroll), EventAnimKind::PureMove);
+
+        let doc_eff = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![style],
+            events: vec![ev_banner, ev_scroll],
+            embedded_fonts: Vec::new(),
+        };
+        assert_document_matches_point_in_time(&mut engine, &doc_eff, &opts, 0);
+    }
+
+    #[test]
+    fn anim_cache_exact_parity_t_rect_clip_iclip_and_multi_cue_overlap() {
+        let mut engine = TextSubtitleEngine::new();
+        if let Some(ttf) = find_system_ttf() {
+            engine.add_font_data(ttf);
+        }
+        let mut style = TextStyle::default();
+        style.outline_x = 2.0;
+        style.outline_y = 2.0;
+        style.shadow_x = 1.0;
+        style.shadow_y = 1.0;
+
+        let opts = TextRenderOptions {
+            screen_width: 640,
+            screen_height: 360,
+            animation_fps: Some(12.0),
+            optimize_simple_fade: false,
+            ..Default::default()
+        };
+
+        // 1. \t(\clip) and \t(\iclip) with hold plateau [1000, 2000).
+        let mut ev_clip = make_drawing_event(0, 2000, square_commands(120.0));
+        ev_clip.clip = Some(ClipSpec {
+            inverse: false,
+            shape: ClipShape::Rect {
+                x1: 100.0,
+                y1: 100.0,
+                x2: 110.0,
+                y2: 220.0,
+            },
+        });
+        ev_clip.spans[0].transforms.push(AnimatedTransform {
+            t1_ms: Some(0),
+            t2_ms: Some(1000),
+            accel: 1.0,
+            ops: vec![OverrideOp::Clip(ClipSpec {
+                inverse: false,
+                shape: ClipShape::Rect {
+                    x1: 100.0,
+                    y1: 100.0,
+                    x2: 220.0,
+                    y2: 220.0,
+                },
+            })],
+        });
+        assert_eq!(classify_event(&ev_clip), EventAnimKind::PureRectClip);
+
+        let mut ev_iclip = make_drawing_event(0, 2000, square_commands(100.0));
+        ev_iclip.pos = Some((300.0, 100.0));
+        ev_iclip.clip = Some(ClipSpec {
+            inverse: true,
+            shape: ClipShape::Rect {
+                x1: 310.0,
+                y1: 110.0,
+                x2: 320.0,
+                y2: 190.0,
+            },
+        });
+        ev_iclip.spans[0].transforms.push(AnimatedTransform {
+            t1_ms: Some(0),
+            t2_ms: Some(1000),
+            accel: 1.0,
+            ops: vec![OverrideOp::Clip(ClipSpec {
+                inverse: true,
+                shape: ClipShape::Rect {
+                    x1: 310.0,
+                    y1: 110.0,
+                    x2: 380.0,
+                    y2: 190.0,
+                },
+            })],
+        });
+        assert_eq!(classify_event(&ev_iclip), EventAnimKind::PureRectClip);
+
+        let doc_clips = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![style.clone()],
+            events: vec![ev_clip, ev_iclip],
+            embedded_fonts: Vec::new(),
+        };
+        let cues_clips = assert_document_matches_point_in_time(&mut engine, &doc_clips, &opts, 0);
+        // [0, 1000) at 12fps = 12 frames, [1000, 2000) plateau = 1 frame => 13 cues!
+        assert_eq!(cues_clips.len(), 13);
+
+        // 2. Simultaneous multi-cue bad condition:
+        //    Static auto-positioned top sign + fading bottom cue + colliding second bottom cue
+        //    + moving cue + \kf karaoke sweep cue!
+        let mut ev_top = make_drawing_event(0, 2000, square_commands(30.0));
+        ev_top.layer = 0;
+        ev_top.pos = None;
+        ev_top.alignment_override = Some(8);
+        ev_top.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 255, 255])];
+
+        let mut ev_bot_fad = make_drawing_event(0, 2000, square_commands(40.0));
+        ev_bot_fad.layer = 1;
+        ev_bot_fad.pos = None;
+        ev_bot_fad.alignment_override = Some(2);
+        ev_bot_fad.fade = Some(FadeEffect::Simple {
+            fade_in_ms: 400,
+            fade_out_ms: 400,
+        });
+        ev_bot_fad.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 255, 0])];
+
+        let mut ev_bot_collide = make_drawing_event(300, 1700, square_commands(40.0));
+        ev_bot_collide.layer = 2;
+        ev_bot_collide.pos = None;
+        ev_bot_collide.alignment_override = Some(2);
+        ev_bot_collide.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 0, 255])];
+
+        let mut ev_mov = make_drawing_event(0, 2000, square_commands(35.0));
+        ev_mov.layer = 3;
+        ev_mov.pos = None;
+        ev_mov.move_effect = Some(MoveEffect {
+            x1: -20.0,
+            y1: 160.0,
+            x2: 650.0,
+            y2: 160.0,
+            t1: Some(200),
+            t2: Some(1800),
+        });
+        ev_mov.fade = Some(FadeEffect::Simple {
+            fade_in_ms: 300,
+            fade_out_ms: 300,
+        });
+
+        let mut ev_kf = make_drawing_event(500, 1500, square_commands(80.0));
+        ev_kf.layer = 4;
+        ev_kf.pos = Some((260.0, 60.0));
+        ev_kf.spans[0].karaoke = Some(KaraokeTiming {
+            kind: KaraokeKind::Fill,
+            start_offset_ms: 0,
+            duration_ms: 1000,
+        });
+
+        let doc_multi = ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(640.0),
+                play_res_y: Some(360.0),
+                ..Default::default()
+            },
+            styles: vec![style],
+            events: vec![ev_top, ev_bot_fad, ev_bot_collide, ev_mov, ev_kf],
+            embedded_fonts: Vec::new(),
+        };
+        assert_document_matches_point_in_time(&mut engine, &doc_multi, &opts, 0);
+    }
+
+    #[test]
+    fn fallback_priority_embedded_beats_system_and_no_eager_face_loading() {
+        let Some(ttf) = find_system_ttf() else {
+            return;
+        };
+
+        // 1. Embedded font reuse across repeated `render_event_at_time` avoids re-cloning.
+        let mut engine = TextSubtitleEngine::new();
+        let opts = TextRenderOptions {
+            screen_width: 640,
+            screen_height: 360,
+            ..Default::default()
+        };
+        let mut doc = plain_cues_to_document(
+            &[PlainTextCue {
+                start_ms: 0,
+                end_ms: 1000,
+                text: "Embedded Cache Reuse".to_string(),
+                style: None,
+                forced: false,
+            }],
+            &opts,
+        );
+        doc.embedded_fonts.push(EmbeddedFont {
+            name: "Emb.ttf".to_string(),
+            data: ttf.clone(),
+        });
+        let _ = engine.render_event_at_time(&doc, 100, &opts).unwrap();
+        let ptr1 = Arc::as_ptr(&engine.font_store.embedded_fonts_cache.as_ref().unwrap().sources[0].1);
+        let _ = engine.render_event_at_time(&doc, 500, &opts).unwrap();
+        let ptr2 = Arc::as_ptr(&engine.font_store.embedded_fonts_cache.as_ref().unwrap().sources[0].1);
+        assert_eq!(ptr1, ptr2, "embedded font Arc should be reused without re-cloning");
+
+        // 2. Embedded face beats engine face on identical style/weight during fallback resolution.
+        engine.add_font_data(ttf);
+        {
+            let mut resolver = engine.font_store.make_resolver(&doc.embedded_fonts, &[]);
+            let dummy_pref = MatchedFace {
+                key: FontKey::Engine(FontId::dummy()),
+                faux_bold: false,
+                faux_italic: false,
+            };
+            let matched = resolver.resolve_for_char('A', dummy_pref, 400, false, &[]);
+            assert!(
+                matches!(matched.key, FontKey::Embedded(_)),
+                "embedded face must win over engine face at equal weight/italic, got {:?}",
+                matched.key
+            );
+        }
+
+        // 3. System-font fallback OOM regression guard: probing fallback chars must NOT load
+        //    every system face into `face_cache`!
+        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+        {
+            let mut sys_engine = TextSubtitleEngine::new();
+            sys_engine.load_system_fonts();
+            let total_faces = sys_engine.font_count();
+            if total_faces > 50 {
+                let cues = sys_engine
+                    .render_plain_cues(
+                        &[PlainTextCue {
+                            start_ms: 0,
+                            end_ms: 1000,
+                            text: "Hello ♪ 世界".to_string(),
+                            style: None,
+                            forced: false,
+                        }],
+                        &opts,
+                    )
+                    .unwrap();
+                assert_eq!(cues.len(), 1);
+                let loaded_faces = sys_engine.font_store.face_cache.len();
+                assert!(
+                    loaded_faces <= 10,
+                    "fallback loaded {loaded_faces}/{total_faces} faces; must only load winning faces!"
+                );
+
+                // 4. `.ttc` / multi-face file deduplication: loading two faces from the same
+                //    `FontSource::File(path)` must share a single `Arc` buffer (`Arc::ptr_eq`).
+                let mut by_path: HashMap<std::path::PathBuf, Vec<FontId>> = HashMap::new();
+                for face in sys_engine.font_store.db.faces() {
+                    if let FontSource::File(path) = &face.source {
+                        by_path.entry(path.clone()).or_default().push(face.id);
+                    }
+                }
+                if let Some((_path, ids)) = by_path.into_iter().find(|(_, ids)| ids.len() >= 2) {
+                    let mut resolver = sys_engine.font_store.make_resolver(&[], &[]);
+                    let ptr_a = {
+                        let f = resolver.get_face(FontKey::Engine(ids[0])).unwrap();
+                        Arc::as_ptr(&f.data) as *const ()
+                    };
+                    let ptr_b = {
+                        let f = resolver.get_face(FontKey::Engine(ids[1])).unwrap();
+                        Arc::as_ptr(&f.data) as *const ()
+                    };
+                    assert_eq!(
+                        ptr_a, ptr_b,
+                        "multiple faces in one font collection file must share one Arc buffer"
+                    );
+                }
+
+                // 5. Fallback style/weight priority: requesting italic or bold must prefer a
+                //    matching italic/bold face over a mismatched weight/style face.
+                {
+                    let mut resolver = sys_engine.font_store.make_resolver(&[], &[]);
+                    let dummy_pref = MatchedFace {
+                        key: FontKey::Engine(FontId::dummy()),
+                        faux_bold: false,
+                        faux_italic: false,
+                    };
+                    let matched_bold = resolver.resolve_for_char('A', dummy_pref, 700, false, &[]);
+                    let matched_italic = resolver.resolve_for_char('A', dummy_pref, 400, true, &[]);
+                    let FontKey::Engine(bold_id) = matched_bold.key else {
+                        panic!("expected engine face");
+                    };
+                    let FontKey::Engine(ital_id) = matched_italic.key else {
+                        panic!("expected engine face");
+                    };
+                    let bold_info = sys_engine.font_store.db.face(bold_id).unwrap();
+                    let ital_info = sys_engine.font_store.db.face(ital_id).unwrap();
+                    assert!(
+                        bold_info.weight.0 >= 600,
+                        "bold fallback should prefer bold weight, got {}",
+                        bold_info.weight.0
+                    );
+                    assert!(
+                        matches!(ital_info.style, FontStyle::Italic | FontStyle::Oblique),
+                        "italic fallback should prefer italic/oblique style, got {:?}",
+                        ital_info.style
+                    );
+                }
+            }
         }
     }
 }
