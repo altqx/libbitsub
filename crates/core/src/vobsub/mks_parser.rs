@@ -25,6 +25,7 @@ const EBML_ID_CLUSTER: u32 = 0x1F43_B675;
 const EBML_ID_CLUSTER_TIMESTAMP: u32 = 0xE7;
 const EBML_ID_BLOCK_GROUP: u32 = 0xA0;
 const EBML_ID_BLOCK: u32 = 0xA1;
+const EBML_ID_BLOCK_DURATION: u32 = 0x9B;
 const EBML_ID_SIMPLE_BLOCK: u32 = 0xA3;
 
 const MATROSKA_SUBTITLE_TRACK_TYPE: u64 = 0x11;
@@ -56,11 +57,59 @@ struct ParsedTrack {
 }
 
 #[derive(Debug, Clone, Default)]
-enum TrackCompression {
+pub(crate) enum TrackCompression {
     #[default]
     None,
     Zlib,
     HeaderStrip(Range<usize>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MksCue {
+    pub(crate) timestamp_ms: u32,
+    pub(crate) duration_ms: Option<u32>,
+    pub(crate) range: Range<usize>,
+    /// For `TrackCompression::HeaderStrip`, whether the stripped prefix applies
+    /// to this cue (true for the first SPU in a block, false for subsequent
+    /// concatenated SPUs in the same block).
+    pub(crate) apply_header_strip: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MksIndex {
+    pub(crate) idx_header: String,
+    pub(crate) language: Option<String>,
+    pub(crate) track_id: Option<String>,
+    pub(crate) compression: TrackCompression,
+    pub(crate) cues: Vec<MksCue>,
+}
+
+#[derive(Debug, Clone)]
+struct RawMksCue {
+    timestamp_ticks: u64,
+    duration_ticks: Option<u64>,
+    range: Range<usize>,
+    apply_header_strip: bool,
+}
+
+#[derive(Debug, Default)]
+struct RawMksCues {
+    cues: Vec<RawMksCue>,
+    raw_bytes: usize,
+}
+
+impl RawMksCues {
+    fn push(&mut self, cue: RawMksCue) -> Result<(), String> {
+        if self.cues.len() >= MAX_TRACK_FRAMES {
+            return Err("Matroska subtitle track exceeds supported frame count".to_string());
+        }
+        self.raw_bytes = self.raw_bytes.saturating_add(cue.range.len());
+        if self.raw_bytes > MAX_EXTRACTED_SUB_SIZE {
+            return Err("Extracted VobSub output exceeds supported size limit".to_string());
+        }
+        self.cues.push(cue);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -120,41 +169,301 @@ struct SegmentBounds {
     data_end: usize,
 }
 
-pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
+/// Index a Matroska subtitle container in a single pass without decompressing
+/// zlib cue payloads. Cues are inflated lazily on render or duration fallback.
+pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
     let segment = find_segment(data)?;
     let mut timescale_ns = 1_000_000u64;
-    let tracks = parse_segment_headers(data, &segment, &mut timescale_ns)?;
+    let mut selected_track: Option<ParsedTrack> = None;
+    let mut raw_cues = RawMksCues::default();
+    let mut deferred_clusters: Vec<Range<usize>> = Vec::new();
 
-    let selected_track = tracks
-        .into_iter()
-        .find(|track| track.codec_id == "S_VOBSUB")
+    let mut pos = segment.data_start;
+    while pos < segment.data_end {
+        let (id, data_start, data_end) = next_element(data, pos, segment.data_end)?;
+        match id {
+            EBML_ID_SEGMENT_INFO => {
+                parse_segment_info(data, data_start, data_end, &mut timescale_ns)?;
+            }
+            EBML_ID_TRACKS if selected_track.is_none() => {
+                selected_track = parse_tracks_first_vobsub(data, data_start, data_end)?;
+            }
+            EBML_ID_CLUSTER => {
+                if let Some(track) = selected_track.as_ref() {
+                    index_cluster(data, data_start, data_end, track, &mut raw_cues)?;
+                } else {
+                    deferred_clusters.push(data_start..data_end);
+                }
+            }
+            _ => {}
+        }
+        pos = data_end;
+    }
+
+    let selected_track = selected_track
         .ok_or_else(|| "No S_VOBSUB track found in Matroska subtitle container".to_string())?;
 
     let codec_private = selected_track
         .codec_private
         .clone()
         .ok_or_else(|| "Selected S_VOBSUB track is missing CodecPrivate metadata".to_string())?;
-
     if codec_private.is_empty() {
         return Err("Selected S_VOBSUB track is missing CodecPrivate metadata".to_string());
     }
 
-    let mut frames = parse_segment_clusters(data, &segment, &selected_track, timescale_ns)?.frames;
-    if frames.is_empty() {
-        return Err("Selected S_VOBSUB track contained no subtitle blocks".to_string());
-    }
-
-    frames.sort_by_key(|frame| frame.timestamp_ms);
-
-    let mut sub_data = Vec::new();
-    let mut idx_content = normalize_idx_header(&data[codec_private]);
-    if idx_content.trim().is_empty() {
+    let idx_header = normalize_idx_header(&data[codec_private]);
+    if idx_header.trim().is_empty() {
         return Err(
             "Selected S_VOBSUB track has an empty or invalid CodecPrivate header".to_string(),
         );
     }
 
-    for frame in &frames {
+    for cluster in deferred_clusters {
+        index_cluster(
+            data,
+            cluster.start,
+            cluster.end,
+            &selected_track,
+            &mut raw_cues,
+        )?;
+    }
+
+    if raw_cues.cues.is_empty() {
+        return Err("Selected S_VOBSUB track contained no subtitle blocks".to_string());
+    }
+
+    let mut cues = Vec::with_capacity(raw_cues.cues.len());
+    for raw in raw_cues.cues {
+        let timestamp_ms = timestamp_to_ms(raw.timestamp_ticks, timescale_ns)?;
+        let duration_ms = match raw.duration_ticks {
+            Some(ticks) if ticks > 0 => {
+                let ms = timestamp_to_ms(ticks, timescale_ns)?;
+                if ms > 0 { Some(ms) } else { None }
+            }
+            _ => None,
+        };
+        cues.push(MksCue {
+            timestamp_ms,
+            duration_ms,
+            range: raw.range,
+            apply_header_strip: raw.apply_header_strip,
+        });
+    }
+
+    // Preserve original block/sub-packet ordering for equal timestamps.
+    cues.sort_by_key(|cue| cue.timestamp_ms);
+
+    Ok(MksIndex {
+        idx_header,
+        language: selected_track.language.filter(|value| !value.is_empty()),
+        track_id: Some(
+            selected_track
+                .name
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| selected_track.track_num.to_string()),
+        ),
+        compression: selected_track.compression,
+        cues,
+    })
+}
+
+/// Lazily decode a single indexed MKS cue into a `SubtitlePacket` without any
+/// synthetic MPEG-2 PS/PES wrapping.
+pub(crate) fn decode_mks_cue_packet(
+    mks_data: &[u8],
+    compression: &TrackCompression,
+    cue: &MksCue,
+) -> Option<super::SubtitlePacket> {
+    let payload = mks_data.get(cue.range.clone())?;
+    match compression {
+        TrackCompression::None => super::parse_subtitle_data(
+            super::SubtitlePacketData::SharedRange {
+                start: cue.range.start,
+                end: cue.range.end,
+            },
+            mks_data,
+            cue.timestamp_ms,
+        ),
+        TrackCompression::Zlib => {
+            let inflated =
+                decompress_to_vec_zlib_with_limit(payload, MAX_BLOCK_PAYLOAD_SIZE).ok()?;
+            let ranges = split_vobsub_packets(&inflated).ok()?;
+            if ranges.len() == 1 && ranges[0].start == 0 && ranges[0].end == inflated.len() {
+                super::parse_subtitle_data(
+                    super::SubtitlePacketData::Owned(inflated),
+                    &[],
+                    cue.timestamp_ms,
+                )
+            } else {
+                // Concatenated SPU packets inside a single zlib block: prefer the
+                // last visible packet, falling back to the last valid packet.
+                let mut fallback = None;
+                for range in ranges.into_iter().rev() {
+                    let sub_pkt = super::parse_subtitle_data(
+                        super::SubtitlePacketData::Owned(inflated[range].to_vec()),
+                        &[],
+                        cue.timestamp_ms,
+                    );
+                    if let Some(pkt) = sub_pkt {
+                        if pkt.width > 0 && pkt.height > 0 {
+                            return Some(pkt);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(pkt);
+                        }
+                    }
+                }
+                fallback
+            }
+        }
+        TrackCompression::HeaderStrip(prefix) => {
+            if !cue.apply_header_strip {
+                return super::parse_subtitle_data(
+                    super::SubtitlePacketData::SharedRange {
+                        start: cue.range.start,
+                        end: cue.range.end,
+                    },
+                    mks_data,
+                    cue.timestamp_ms,
+                );
+            }
+            let prefix_slice = mks_data.get(prefix.clone())?;
+            let total_len = prefix_slice.len().checked_add(payload.len())?;
+            if total_len > MAX_BLOCK_PAYLOAD_SIZE {
+                return None;
+            }
+            let mut out = Vec::with_capacity(total_len);
+            out.extend_from_slice(prefix_slice);
+            out.extend_from_slice(payload);
+            super::parse_subtitle_data(super::SubtitlePacketData::Owned(out), &[], cue.timestamp_ms)
+        }
+    }
+}
+
+pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
+    let segment = find_segment(data)?;
+    let mut timescale_ns = 1_000_000u64;
+    let mut selected_track: Option<ParsedTrack> = None;
+    let mut raw_cues = RawMksCues::default();
+    let mut deferred_clusters: Vec<Range<usize>> = Vec::new();
+
+    let mut pos = segment.data_start;
+    while pos < segment.data_end {
+        let (id, data_start, data_end) = next_element(data, pos, segment.data_end)?;
+        match id {
+            EBML_ID_SEGMENT_INFO => {
+                parse_segment_info(data, data_start, data_end, &mut timescale_ns)?;
+            }
+            EBML_ID_TRACKS if selected_track.is_none() => {
+                selected_track = parse_tracks_first_vobsub(data, data_start, data_end)?;
+            }
+            EBML_ID_CLUSTER => {
+                if let Some(track) = selected_track.as_ref() {
+                    index_cluster(data, data_start, data_end, track, &mut raw_cues)?;
+                } else {
+                    deferred_clusters.push(data_start..data_end);
+                }
+            }
+            _ => {}
+        }
+        pos = data_end;
+    }
+
+    let selected_track = selected_track
+        .ok_or_else(|| "No S_VOBSUB track found in Matroska subtitle container".to_string())?;
+
+    let codec_private = selected_track
+        .codec_private
+        .clone()
+        .ok_or_else(|| "Selected S_VOBSUB track is missing CodecPrivate metadata".to_string())?;
+    if codec_private.is_empty() {
+        return Err("Selected S_VOBSUB track is missing CodecPrivate metadata".to_string());
+    }
+
+    let idx_header = normalize_idx_header(&data[codec_private]);
+    if idx_header.trim().is_empty() {
+        return Err(
+            "Selected S_VOBSUB track has an empty or invalid CodecPrivate header".to_string(),
+        );
+    }
+
+    for cluster in deferred_clusters {
+        index_cluster(
+            data,
+            cluster.start,
+            cluster.end,
+            &selected_track,
+            &mut raw_cues,
+        )?;
+    }
+
+    if raw_cues.cues.is_empty() {
+        return Err("Selected S_VOBSUB track contained no subtitle blocks".to_string());
+    }
+
+    let mut frames = TrackFrames::default();
+    frames.frames.reserve(raw_cues.cues.len());
+    for raw in raw_cues.cues {
+        let timestamp_ms = timestamp_to_ms(raw.timestamp_ticks, timescale_ns)?;
+        let payload_slice = &data[raw.range.clone()];
+        let decoded = match (&selected_track.compression, raw.apply_header_strip) {
+            (TrackCompression::HeaderStrip(_), false) => TrackPayload::BorrowedRange(raw.range),
+            _ => decode_track_payload(payload_slice, raw.range, data, &selected_track.compression)?,
+        };
+        let ranges = split_vobsub_packets(decoded.as_slice(data))?;
+        if ranges.len() == 1 {
+            let range = &ranges[0];
+            let payload = match decoded {
+                TrackPayload::BorrowedRange(base) => {
+                    TrackPayload::BorrowedRange(base.start + range.start..base.start + range.end)
+                }
+                TrackPayload::Owned(bytes) => {
+                    if range.start == 0 && range.end == bytes.len() {
+                        TrackPayload::Owned(bytes)
+                    } else {
+                        TrackPayload::Owned(bytes[range.clone()].to_vec())
+                    }
+                }
+            };
+            frames.push(TrackFrame {
+                timestamp_ms,
+                payload,
+            })?;
+        } else {
+            for range in ranges {
+                let payload = match &decoded {
+                    TrackPayload::BorrowedRange(base) => TrackPayload::BorrowedRange(
+                        base.start + range.start..base.start + range.end,
+                    ),
+                    TrackPayload::Owned(bytes) => TrackPayload::Owned(bytes[range].to_vec()),
+                };
+                frames.push(TrackFrame {
+                    timestamp_ms,
+                    payload,
+                })?;
+            }
+        }
+    }
+
+    frames.frames.sort_by_key(|frame| frame.timestamp_ms);
+
+    // Pre-size output buffers: 29 bytes of PS/PES header per frame + 44 bytes per IDX line.
+    const PS_PES_OVERHEAD_PER_FRAME: usize = 29;
+    let estimated_sub = frames
+        .payload_bytes
+        .saturating_add(
+            frames
+                .frames
+                .len()
+                .saturating_mul(PS_PES_OVERHEAD_PER_FRAME),
+        )
+        .min(MAX_EXTRACTED_SUB_SIZE);
+    let mut sub_data = Vec::with_capacity(estimated_sub);
+    let mut idx_content =
+        String::with_capacity(idx_header.len() + frames.frames.len().saturating_mul(44));
+    idx_content.push_str(&idx_header);
+
+    for frame in &frames.frames {
         if sub_data.len() >= MAX_EXTRACTED_SUB_SIZE {
             return Err("Extracted VobSub output exceeds supported size limit".to_string());
         }
@@ -220,29 +529,6 @@ fn find_segment(data: &[u8]) -> Result<SegmentBounds, String> {
     Err("Matroska Segment element not found".to_string())
 }
 
-fn parse_segment_headers(
-    data: &[u8],
-    segment: &SegmentBounds,
-    timescale_ns: &mut u64,
-) -> Result<Vec<ParsedTrack>, String> {
-    let mut tracks = Vec::new();
-    let mut pos = segment.data_start;
-
-    while pos < segment.data_end {
-        let (id, data_start, data_end) = next_element(data, pos, segment.data_end)?;
-
-        match id {
-            EBML_ID_SEGMENT_INFO => parse_segment_info(data, data_start, data_end, timescale_ns)?,
-            EBML_ID_TRACKS => parse_tracks(data, data_start, data_end, &mut tracks)?,
-            _ => {}
-        }
-
-        pos = data_end;
-    }
-
-    Ok(tracks)
-}
-
 fn parse_segment_info(
     data: &[u8],
     start: usize,
@@ -262,12 +548,11 @@ fn parse_segment_info(
     Ok(())
 }
 
-fn parse_tracks(
+fn parse_tracks_first_vobsub(
     data: &[u8],
     start: usize,
     end: usize,
-    tracks: &mut Vec<ParsedTrack>,
-) -> Result<(), String> {
+) -> Result<Option<ParsedTrack>, String> {
     let mut pos = start;
 
     while pos < end {
@@ -275,13 +560,13 @@ fn parse_tracks(
         if id == EBML_ID_TRACK_ENTRY {
             let track = parse_track_entry(data, data_start, data_end)?;
             if track.codec_id == "S_VOBSUB" {
-                tracks.push(track);
+                return Ok(Some(track));
             }
         }
         pos = data_end;
     }
 
-    Ok(())
+    Ok(None)
 }
 
 fn parse_track_entry(data: &[u8], start: usize, end: usize) -> Result<ParsedTrack, String> {
@@ -322,40 +607,12 @@ fn parse_track_entry(data: &[u8], start: usize, end: usize) -> Result<ParsedTrac
     Ok(track)
 }
 
-fn parse_segment_clusters(
-    data: &[u8],
-    segment: &SegmentBounds,
-    selected_track: &ParsedTrack,
-    timescale_ns: u64,
-) -> Result<TrackFrames, String> {
-    let mut frames = TrackFrames::default();
-    let mut pos = segment.data_start;
-
-    while pos < segment.data_end {
-        let (id, data_start, data_end) = next_element(data, pos, segment.data_end)?;
-        if id == EBML_ID_CLUSTER {
-            parse_cluster(
-                data,
-                data_start,
-                data_end,
-                selected_track,
-                timescale_ns,
-                &mut frames,
-            )?;
-        }
-        pos = data_end;
-    }
-
-    Ok(frames)
-}
-
-fn parse_cluster(
+fn index_cluster(
     data: &[u8],
     start: usize,
     end: usize,
     selected_track: &ParsedTrack,
-    timescale_ns: u64,
-    frames: &mut TrackFrames,
+    cues: &mut RawMksCues,
 ) -> Result<(), String> {
     let mut cluster_timestamp = 0i64;
     let mut pos = start;
@@ -368,25 +625,24 @@ fn parse_cluster(
                 cluster_timestamp = read_uint(data, data_start, data_end)? as i64;
             }
             EBML_ID_SIMPLE_BLOCK => {
-                parse_block(
+                index_block(
                     data,
                     data_start,
                     data_end,
                     selected_track,
                     cluster_timestamp,
-                    timescale_ns,
-                    frames,
+                    None,
+                    cues,
                 )?;
             }
             EBML_ID_BLOCK_GROUP => {
-                parse_block_group(
+                index_block_group(
                     data,
                     data_start,
                     data_end,
                     selected_track,
                     cluster_timestamp,
-                    timescale_ns,
-                    frames,
+                    cues,
                 )?;
             }
             _ => {}
@@ -398,44 +654,55 @@ fn parse_cluster(
     Ok(())
 }
 
-fn parse_block_group(
+fn index_block_group(
     data: &[u8],
     start: usize,
     end: usize,
     selected_track: &ParsedTrack,
     cluster_timestamp: i64,
-    timescale_ns: u64,
-    frames: &mut TrackFrames,
+    cues: &mut RawMksCues,
 ) -> Result<(), String> {
+    let mut block_range: Option<Range<usize>> = None;
+    let mut block_duration_ticks: Option<u64> = None;
     let mut pos = start;
 
     while pos < end {
         let (id, data_start, data_end) = next_element(data, pos, end)?;
-        if id == EBML_ID_BLOCK {
-            return parse_block(
-                data,
-                data_start,
-                data_end,
-                selected_track,
-                cluster_timestamp,
-                timescale_ns,
-                frames,
-            );
+        match id {
+            EBML_ID_BLOCK => {
+                block_range = Some(data_start..data_end);
+            }
+            EBML_ID_BLOCK_DURATION => {
+                block_duration_ticks = Some(read_uint(data, data_start, data_end)?);
+            }
+            _ => {}
         }
         pos = data_end;
+    }
+
+    if let Some(range) = block_range {
+        index_block(
+            data,
+            range.start,
+            range.end,
+            selected_track,
+            cluster_timestamp,
+            block_duration_ticks,
+            cues,
+        )?;
     }
 
     Ok(())
 }
 
-fn parse_block(
+fn index_block(
     source_data: &[u8],
     start: usize,
     end: usize,
     selected_track: &ParsedTrack,
     cluster_timestamp: i64,
-    timescale_ns: u64,
-    frames: &mut TrackFrames,
+    duration_ticks: Option<u64>,
+    cues: &mut RawMksCues,
 ) -> Result<(), String> {
     let data = &source_data[start..end];
     let (track_num, track_num_len) =
@@ -470,27 +737,106 @@ fn parse_block(
     if absolute_ticks < 0 {
         return Err("Matroska subtitle block timestamp underflowed before zero".to_string());
     }
+    let timestamp_ticks = absolute_ticks as u64;
 
-    let timestamp_ms = timestamp_to_ms(absolute_ticks as u64, timescale_ns)?;
-
-    let decoded = decode_track_payload(
-        payload,
-        payload_start..payload_end,
-        source_data,
-        &selected_track.compression,
-    )?;
-    for range in split_vobsub_packets(decoded.as_slice(source_data))? {
-        let payload = match &decoded {
-            TrackPayload::BorrowedRange(base) => {
-                TrackPayload::BorrowedRange(base.start + range.start..base.start + range.end)
+    match &selected_track.compression {
+        TrackCompression::Zlib => {
+            // Defer zlib decompression until cue render or duration fallback.
+            cues.push(RawMksCue {
+                timestamp_ticks,
+                duration_ticks,
+                range: payload_start..payload_end,
+                apply_header_strip: false,
+            })?;
+        }
+        TrackCompression::None => {
+            // Fast path for normal single-SPU blocks: 4-byte header check, zero allocations.
+            if payload.len() >= 4 {
+                let packet_size = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+                let dcsq_offset = u16::from_be_bytes([payload[2], payload[3]]) as usize;
+                if packet_size == payload.len() && (4..=packet_size).contains(&dcsq_offset) {
+                    cues.push(RawMksCue {
+                        timestamp_ticks,
+                        duration_ticks,
+                        range: payload_start..payload_end,
+                        apply_header_strip: false,
+                    })?;
+                    return Ok(());
+                }
             }
-            TrackPayload::Owned(bytes) => TrackPayload::Owned(bytes[range].to_vec()),
-        };
-        frames.push(TrackFrame {
-            timestamp_ms,
-            payload,
-        })?;
+            for range in split_vobsub_packets(payload)? {
+                cues.push(RawMksCue {
+                    timestamp_ticks,
+                    duration_ticks,
+                    range: payload_start + range.start..payload_start + range.end,
+                    apply_header_strip: false,
+                })?;
+            }
+        }
+        TrackCompression::HeaderStrip(prefix) => {
+            let prefix_slice = &source_data[prefix.clone()];
+            let total_len = prefix_slice.len().saturating_add(payload.len());
+            if total_len > MAX_BLOCK_PAYLOAD_SIZE {
+                return Err(
+                    "Header-stripped Matroska subtitle block exceeds supported size limit"
+                        .to_string(),
+                );
+            }
+            if total_len < 4 {
+                return Err(
+                    "Matroska subtitle block is too short to contain a VobSub packet".to_string(),
+                );
+            }
+            // Read the first 4 bytes across prefix ++ payload without allocating.
+            let byte_at = |i: usize| -> u8 {
+                if i < prefix_slice.len() {
+                    prefix_slice[i]
+                } else {
+                    payload[i - prefix_slice.len()]
+                }
+            };
+            let first_size = u16::from_be_bytes([byte_at(0), byte_at(1)]) as usize;
+            let first_dcsq = u16::from_be_bytes([byte_at(2), byte_at(3)]) as usize;
+            if first_size == total_len && (4..=first_size).contains(&first_dcsq) {
+                cues.push(RawMksCue {
+                    timestamp_ticks,
+                    duration_ticks,
+                    range: payload_start..payload_end,
+                    apply_header_strip: true,
+                })?;
+                return Ok(());
+            }
+            // Concatenated SPU packets inside a header-stripped block (or malformed):
+            // reconstruct once to validate and record exact sub-ranges.
+            let mut combined = Vec::with_capacity(total_len);
+            combined.extend_from_slice(prefix_slice);
+            combined.extend_from_slice(payload);
+            let ranges = split_vobsub_packets(&combined)?;
+            for (idx, range) in ranges.into_iter().enumerate() {
+                if idx == 0 {
+                    // First packet starts with the stripped prefix; remainder lives in payload.
+                    let payload_end_0 =
+                        payload_start + range.end.saturating_sub(prefix_slice.len());
+                    cues.push(RawMksCue {
+                        timestamp_ticks,
+                        duration_ticks,
+                        range: payload_start..payload_end_0,
+                        apply_header_strip: true,
+                    })?;
+                } else {
+                    let sub_start = payload_start + range.start.saturating_sub(prefix_slice.len());
+                    let sub_end = payload_start + range.end.saturating_sub(prefix_slice.len());
+                    cues.push(RawMksCue {
+                        timestamp_ticks,
+                        duration_ticks,
+                        range: sub_start..sub_end,
+                        apply_header_strip: false,
+                    })?;
+                }
+            }
+        }
     }
+
     Ok(())
 }
 
@@ -983,6 +1329,197 @@ mod tests {
             .expect("expected first cue from real MKS fixture to render");
         assert!(frame.width() > 0);
         assert!(frame.height() > 0);
+    }
+
+    #[test]
+    fn lazy_mks_matches_eager_extract_across_all_294_real_cues() {
+        let mks_data = include_bytes!("../testfiles/vobsub.mks");
+        let extracted = extract_vobsub_from_mks(mks_data).expect("eager extract");
+
+        let mut eager_parser = VobSubParser::new();
+        eager_parser.load_from_data(&extracted.idx_content, extracted.sub_data);
+
+        let mut lazy_parser = VobSubParser::new();
+        lazy_parser
+            .load_from_mks(mks_data)
+            .expect("lazy load_from_mks");
+
+        assert_eq!(lazy_parser.count(), eager_parser.count());
+        assert_eq!(lazy_parser.screen_width(), eager_parser.screen_width());
+        assert_eq!(lazy_parser.screen_height(), eager_parser.screen_height());
+        assert!(lazy_parser.has_sub_data());
+        assert_eq!(lazy_parser.get_timestamps(), eager_parser.get_timestamps());
+
+        let lazy_ends = lazy_parser.get_cue_end_times();
+        let eager_ends = eager_parser.get_cue_end_times();
+        assert_eq!(lazy_ends.len(), eager_ends.len());
+        for i in 0..lazy_ends.len() {
+            // BlockDuration in mkvmerge rounds delay*1024/90 vs floor truncation (+/-1ms).
+            assert!(
+                (lazy_ends[i] - eager_ends[i]).abs() <= 1.0,
+                "cue {i} end time mismatch: lazy={} vs eager={}",
+                lazy_ends[i],
+                eager_ends[i]
+            );
+            assert_eq!(lazy_ends[i], lazy_parser.get_cue_end_time(i));
+            assert_eq!(eager_ends[i], eager_parser.get_cue_end_time(i));
+        }
+
+        // Verify every single rendered frame is bit-exact.
+        for i in 0..lazy_parser.count() {
+            let lf = lazy_parser.render_at_index(i).expect("lazy render");
+            let ef = eager_parser.render_at_index(i).expect("eager render");
+            assert_eq!(
+                (
+                    lf.screen_width,
+                    lf.screen_height,
+                    lf.x,
+                    lf.y,
+                    lf.width,
+                    lf.height
+                ),
+                (
+                    ef.screen_width,
+                    ef.screen_height,
+                    ef.x,
+                    ef.y,
+                    ef.width,
+                    ef.height
+                ),
+                "geometry mismatch at cue {i}"
+            );
+            assert_eq!(lf.rgba, ef.rgba, "RGBA mismatch at cue {i}");
+        }
+    }
+
+    #[test]
+    fn lazy_mks_supports_zlib_uncompressed_header_strip_multitrack_and_missing_duration() {
+        let idx_content = include_str!("../testfiles/vobsub.idx");
+        let sub_data = include_bytes!("../testfiles/vobsub.sub");
+        let idx_header = extract_idx_header(idx_content);
+        let spu = extract_first_spu_payload(sub_data);
+
+        // Build expected frame from eager extraction of uncompressed single-track MKS.
+        let ref_mks = build_test_mks(&idx_header, &spu, 1_500, "eng", 1);
+        let mut ref_parser = VobSubParser::new();
+        let ref_ext = extract_vobsub_from_mks(&ref_mks).unwrap();
+        ref_parser.load_from_data(&ref_ext.idx_content, ref_ext.sub_data);
+        let ref_frame = ref_parser.render_at_index(0).unwrap();
+        let ref_end = ref_parser.get_cue_end_time(0);
+
+        // 1. Zlib without BlockDuration (SimpleBlock -> falls back to SPU duration).
+        let zlib_payload = compress_to_vec_zlib(&spu, 6);
+        let mks_zlib = build_test_mks_with_compression(
+            &idx_header,
+            &zlib_payload,
+            TrackCompression::Zlib,
+            1_500,
+            "eng",
+            1,
+        );
+        let mut p_zlib = VobSubParser::new();
+        p_zlib.load_from_mks(&mks_zlib).expect("zlib mks");
+        assert_eq!(p_zlib.get_cue_end_times(), vec![ref_end]);
+        assert_eq!(p_zlib.render_at_index(0).unwrap().rgba, ref_frame.rgba);
+
+        // 2. Zlib with concatenated [stop_spu, visible_spu] inside one block.
+        let mut concat = vec![0x00, 0x0A, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF];
+        concat.extend_from_slice(&spu);
+        let concat_zlib = compress_to_vec_zlib(&concat, 6);
+        let mks_concat_zlib = build_test_mks_with_compression(
+            &idx_header,
+            &concat_zlib,
+            TrackCompression::Zlib,
+            1_500,
+            "eng",
+            1,
+        );
+        let mut p_cz = VobSubParser::new();
+        p_cz.load_from_mks(&mks_concat_zlib)
+            .expect("concat zlib mks");
+        assert_eq!(p_cz.render_at_index(0).unwrap().rgba, ref_frame.rgba);
+
+        // 3. Header-stripped compression (strip first 2 bytes of SPU) + multi-track + BlockDuration.
+        let prefix = &spu[..2];
+        let stripped = &spu[2..];
+        let ebml_header = element(0x1A45_DFA3, &element(0x4286, &[0x01]));
+        let info = element(
+            EBML_ID_SEGMENT_INFO,
+            &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
+        );
+        // Track 1: non-subtitle video track (must be ignored)
+        let track1 = element(
+            EBML_ID_TRACK_ENTRY,
+            &[
+                element(EBML_ID_TRACK_NUMBER, &[1]),
+                element(EBML_ID_TRACK_TYPE, &[1]),
+                element(EBML_ID_CODEC_ID, b"V_MPEG4/ISO/AVC"),
+            ]
+            .concat(),
+        );
+        // Track 2: header-stripped S_VOBSUB
+        let comp_body = [
+            element(EBML_ID_CONTENT_COMP_ALGO, &[3]),
+            element(EBML_ID_CONTENT_COMP_SETTINGS, prefix),
+        ]
+        .concat();
+        let track2 = element(
+            EBML_ID_TRACK_ENTRY,
+            &[
+                element(EBML_ID_TRACK_NUMBER, &[2]),
+                element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
+                element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
+                element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
+                element(EBML_ID_LANGUAGE, b"fra"),
+                element(EBML_ID_NAME, b"French"),
+                element(
+                    EBML_ID_CONTENT_ENCODINGS,
+                    &element(
+                        EBML_ID_CONTENT_ENCODING,
+                        &element(EBML_ID_CONTENT_COMPRESSION, &comp_body),
+                    ),
+                ),
+            ]
+            .concat(),
+        );
+        let tracks = element(EBML_ID_TRACKS, &[track1, track2].concat());
+        // BlockGroup with BlockDuration BEFORE Block to verify order-independence.
+        let bg = [
+            element(EBML_ID_BLOCK_DURATION, &encode_uint(2_345)),
+            element(EBML_ID_BLOCK, &build_simple_block(2, 0, stripped)),
+        ]
+        .concat();
+        let cluster = element(
+            EBML_ID_CLUSTER,
+            &[
+                element(EBML_ID_CLUSTER_TIMESTAMP, &encode_uint(1_500)),
+                element(
+                    EBML_ID_SIMPLE_BLOCK,
+                    &build_simple_block(1, 0, &[0xAA, 0xBB]),
+                ),
+                element(EBML_ID_BLOCK_GROUP, &bg),
+            ]
+            .concat(),
+        );
+        let mks_hs = [
+            ebml_header,
+            element(EBML_ID_SEGMENT, &[info, tracks, cluster].concat()),
+        ]
+        .concat();
+
+        let mut p_hs = VobSubParser::new();
+        p_hs.load_from_mks(&mks_hs).expect("header-strip mks");
+        assert_eq!(p_hs.count(), 1);
+        assert_eq!(p_hs.language(), "fra");
+        assert_eq!(p_hs.track_id(), "French");
+        assert_eq!(p_hs.get_cue_end_times(), vec![1_500.0 + 2_345.0]);
+        assert_eq!(p_hs.render_at_index(0).unwrap().rgba, ref_frame.rgba);
+
+        // Also verify eager extract_vobsub_from_mks handles header-stripped multi-track identically.
+        let ext_hs = extract_vobsub_from_mks(&mks_hs).expect("eager header-strip");
+        let mut p_ext_hs = VobSubParser::new();
+        p_ext_hs.load_from_data(&ext_hs.idx_content, ext_hs.sub_data);
+        assert_eq!(p_ext_hs.render_at_index(0).unwrap().rgba, ref_frame.rgba);
     }
 
     #[test]
