@@ -222,6 +222,19 @@ impl DvbParser {
         cue.frame.as_ref().map(CueSnapshot::compose)
     }
 
+    /// Render subtitle at the given index with tight transparent-margin cropping
+    /// performed directly on the indexed region planes before RGBA expansion.
+    pub fn render_cropped_at_index(&mut self, index: usize) -> Option<DvbFrame> {
+        self.last_render_issue = None;
+
+        let Some(cue) = self.cues.get(index) else {
+            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+            return None;
+        };
+
+        cue.frame.as_ref().map(CueSnapshot::compose_cropped)
+    }
+
     pub fn render_at_timestamp(&mut self, time_seconds: f64) -> Option<DvbFrame> {
         let index = self.find_index_at_timestamp(time_seconds * 1000.0);
         if index < 0 {

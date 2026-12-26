@@ -26,13 +26,16 @@ export function isWorkerAvailable(): boolean {
 }
 
 /** Create inline worker script with embedded WASM loader. */
-function createWorkerScript(): string {
+export function createWorkerScript(): string {
   return `
 let wasmModule = null;
+let wasmMemory = null;
 const pgsParsers = new Map();
 const dvbParsers = new Map();
 const vobSubParsers = new Map();
 const offscreenSurfaces = new Map();
+const OFFSCREEN_CACHE_MAX_FRAMES = 16;
+const OFFSCREEN_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 
 function buildPgsMetadata(parser) {
     return {
@@ -64,7 +67,68 @@ function buildVobSubMetadata(parser) {
     };
 }
 
+function releaseCachedOffscreenEntry(entry) {
+    if (!entry || !entry.compositions) return;
+    for (const comp of entry.compositions) {
+        if (comp && comp.canvas) {
+            comp.canvas.width = 0;
+            comp.canvas.height = 0;
+        }
+    }
+}
+
+function clearOffscreenSurfaceCache(sessionId) {
+    const surface = offscreenSurfaces.get(sessionId);
+    if (!surface || !surface.frameCache) return;
+    for (const entry of surface.frameCache.values()) {
+        releaseCachedOffscreenEntry(entry);
+    }
+    surface.frameCache.clear();
+    surface.frameCacheBytes = 0;
+}
+
+function getOffscreenCachedFrame(surface, key) {
+    if (!surface.frameCache) return undefined;
+    const entry = surface.frameCache.get(key);
+    if (entry === undefined) return undefined;
+    // Refresh LRU order.
+    surface.frameCache.delete(key);
+    surface.frameCache.set(key, entry);
+    return entry;
+}
+
+function setOffscreenCachedFrame(surface, key, entry) {
+    if (!surface.frameCache || entry.bytes > OFFSCREEN_CACHE_MAX_BYTES) return;
+    const existing = surface.frameCache.get(key);
+    if (existing) {
+        surface.frameCacheBytes -= existing.bytes;
+        releaseCachedOffscreenEntry(existing);
+        surface.frameCache.delete(key);
+    }
+    surface.frameCache.set(key, entry);
+    surface.frameCacheBytes += entry.bytes;
+    while (
+        surface.frameCache.size > OFFSCREEN_CACHE_MAX_FRAMES ||
+        (surface.frameCache.size > 1 && surface.frameCacheBytes > OFFSCREEN_CACHE_MAX_BYTES)
+    ) {
+        const oldestKey = surface.frameCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = surface.frameCache.get(oldestKey);
+        surface.frameCache.delete(oldestKey);
+        if (oldest) {
+            surface.frameCacheBytes -= oldest.bytes;
+            releaseCachedOffscreenEntry(oldest);
+        }
+    }
+}
+
 function detachOffscreenSurface(sessionId) {
+    clearOffscreenSurfaceCache(sessionId);
+    const surface = offscreenSurfaces.get(sessionId);
+    if (surface && surface.buffer) {
+        surface.buffer.width = 0;
+        surface.buffer.height = 0;
+    }
     offscreenSurfaces.delete(sessionId);
 }
 
@@ -164,46 +228,236 @@ function computeOffscreenLayout(frame, canvasWidth, canvasHeight, settings) {
     return { scaleX, scaleY, shiftX, shiftY, opacity };
 }
 
-function presentFrameToOffscreen(surface, frame, canvasWidth, canvasHeight, settings) {
+function getZeroCopyWasmImageData(ptr, len, width, height, fallbackGetRgba) {
+    const expected = width * height * 4;
+    if (
+        wasmMemory &&
+        ptr > 0 &&
+        len === expected &&
+        wasmMemory.buffer instanceof ArrayBuffer &&
+        ptr + len <= wasmMemory.buffer.byteLength
+    ) {
+        // Zero-copy view directly into WASM linear memory. Must be consumed
+        // synchronously before any further WASM allocation or frame.free().
+        const view = new Uint8ClampedArray(wasmMemory.buffer, ptr, len);
+        return new ImageData(view, width, height);
+    }
+    const rgba = fallbackGetRgba();
+    if (!rgba || rgba.length !== expected) return null;
+    const clamped = rgba instanceof Uint8ClampedArray
+        ? rgba
+        : new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    return new ImageData(clamped, width, height);
+}
+
+function drawSurfaceBufferGrowOnly(surface, imageData, width, height, dx, dy, dw, dh) {
+    const buf = surface.buffer;
+    if (buf.width < width || buf.height < height) {
+        buf.width = Math.max(buf.width, width);
+        buf.height = Math.max(buf.height, height);
+    }
+    surface.bufferCtx.putImageData(imageData, 0, 0);
+    // Clear 1px right/bottom border outside (width, height) to prevent bilinear bleed.
+    if (buf.width > width) {
+        surface.bufferCtx.clearRect(width, 0, 1, Math.min(buf.height, height + 1));
+    }
+    if (buf.height > height) {
+        surface.bufferCtx.clearRect(0, height, Math.min(buf.width, width + 1), 1);
+    }
+    surface.ctx.drawImage(buf, 0, 0, width, height, dx, dy, dw, dh);
+}
+
+function presentCachedEntryToOffscreen(surface, entry, canvasWidth, canvasHeight, settings) {
     const ctx = surface.ctx;
     const canvas = surface.canvas;
     if (canvas.width !== canvasWidth) canvas.width = canvasWidth;
     if (canvas.height !== canvasHeight) canvas.height = canvasHeight;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    if (!frame || !frame.compositions || frame.compositions.length === 0) {
-        return { status: frame ? 'empty' : 'cleared', width: frame?.width || 0, height: frame?.height || 0, compositionCount: 0 };
+    if (!entry || !entry.compositions || entry.compositions.length === 0) {
+        return {
+            status: entry ? 'empty' : 'cleared',
+            width: entry?.width || 0,
+            height: entry?.height || 0,
+            compositionCount: 0,
+            bounds: null
+        };
     }
 
-    const layout = computeOffscreenLayout(frame, canvas.width, canvas.height, settings);
+    const layout = computeOffscreenLayout(entry, canvas.width, canvas.height, settings);
     ctx.save();
     ctx.globalAlpha = layout.opacity;
 
-    for (const comp of frame.compositions) {
-        if (!comp.width || !comp.height || !comp.rgba) continue;
-        if (surface.buffer.width !== comp.width || surface.buffer.height !== comp.height) {
-            surface.buffer.width = comp.width;
-            surface.buffer.height = comp.height;
-        }
-        const pixels = comp.rgba instanceof Uint8ClampedArray
-            ? comp.rgba
-            : new Uint8ClampedArray(comp.rgba.buffer, comp.rgba.byteOffset, comp.rgba.byteLength);
-        surface.bufferCtx.putImageData(new ImageData(pixels, comp.width, comp.height), 0, 0);
+    for (const comp of entry.compositions) {
         const scaledWidth = comp.width * layout.scaleX;
         const scaledHeight = comp.height * layout.scaleY;
         const adjustedX = comp.x * layout.scaleX + layout.shiftX;
         const adjustedY = comp.y * layout.scaleY + layout.shiftY;
-        ctx.drawImage(surface.buffer, adjustedX, adjustedY, scaledWidth, scaledHeight);
+        ctx.drawImage(comp.canvas, adjustedX, adjustedY, scaledWidth, scaledHeight);
     }
 
     ctx.restore();
     return {
         status: 'rendered',
-        width: frame.width,
-        height: frame.height,
-        compositionCount: frame.compositions.length,
-        bounds: getCompositionBounds(frame.compositions)
+        width: entry.width,
+        height: entry.height,
+        compositionCount: entry.compositions.length,
+        bounds: entry.bounds
     };
+}
+
+function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, renderIssue, canvasWidth, canvasHeight, settings) {
+    try {
+        const frameWidth = isVobSub ? rendered.screenWidth : rendered.width;
+        const frameHeight = isVobSub ? rendered.screenHeight : rendered.height;
+        const compMeta = [];
+        let totalBytes = 0;
+
+        if (isVobSub) {
+            const width = rendered.width;
+            const height = rendered.height;
+            const len = typeof rendered.getRgbaLen === 'function' ? rendered.getRgbaLen() : width * height * 4;
+            if (width > 0 && height > 0 && len === width * height * 4) {
+                const ptr = typeof rendered.getRgbaPtr === 'function' ? rendered.getRgbaPtr() : 0;
+                compMeta.push({
+                    index: 0,
+                    x: rendered.x,
+                    y: rendered.y,
+                    width,
+                    height,
+                    ptr,
+                    len
+                });
+                totalBytes += len;
+            }
+        } else {
+            const count = rendered.compositionCount;
+            for (let i = 0; i < count; i++) {
+                const width = rendered.getCompositionWidth(i);
+                const height = rendered.getCompositionHeight(i);
+                const len = typeof rendered.getCompositionRgbaLen === 'function'
+                    ? rendered.getCompositionRgbaLen(i)
+                    : width * height * 4;
+                if (width > 0 && height > 0 && len === width * height * 4) {
+                    const ptr = typeof rendered.getCompositionRgbaPtr === 'function'
+                        ? rendered.getCompositionRgbaPtr(i)
+                        : 0;
+                    compMeta.push({
+                        index: i,
+                        x: rendered.getCompositionX(i),
+                        y: rendered.getCompositionY(i),
+                        width,
+                        height,
+                        ptr,
+                        len
+                    });
+                    totalBytes += len;
+                }
+            }
+        }
+
+        if (compMeta.length === 0) {
+            const emptyEntry = {
+                width: frameWidth,
+                height: frameHeight,
+                compositions: [],
+                bounds: null,
+                bytes: 0
+            };
+            if (!renderIssue) {
+                setOffscreenCachedFrame(surface, cacheKey, emptyEntry);
+            }
+            return presentCachedEntryToOffscreen(surface, emptyEntry, canvasWidth, canvasHeight, settings);
+        }
+
+        // Fast cached path: upload each tight-cropped composition directly from the
+        // zero-copy WASM view into its own tightly sized OffscreenCanvas once, then
+        // blit via drawImage on this frame and all future cache hits!
+        if (totalBytes <= OFFSCREEN_CACHE_MAX_BYTES) {
+            const cachedComps = [];
+            let allUploaded = true;
+            for (const m of compMeta) {
+                const imageData = getZeroCopyWasmImageData(
+                    m.ptr,
+                    m.len,
+                    m.width,
+                    m.height,
+                    () => (isVobSub ? rendered.getRgba() : rendered.getCompositionRgba(m.index))
+                );
+                if (!imageData) continue;
+                const compCanvas = new OffscreenCanvas(m.width, m.height);
+                const compCtx = compCanvas.getContext('2d', { alpha: true });
+                if (!compCtx) {
+                    allUploaded = false;
+                    break;
+                }
+                compCtx.putImageData(imageData, 0, 0);
+                cachedComps.push({
+                    canvas: compCanvas,
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
+                    bytes: m.len
+                });
+            }
+            if (allUploaded) {
+                const entry = {
+                    width: frameWidth,
+                    height: frameHeight,
+                    compositions: cachedComps,
+                    bounds: getCompositionBounds(cachedComps),
+                    bytes: totalBytes
+                };
+                if (!renderIssue) {
+                    setOffscreenCachedFrame(surface, cacheKey, entry);
+                }
+                return presentCachedEntryToOffscreen(surface, entry, canvasWidth, canvasHeight, settings);
+            }
+            for (const comp of cachedComps) {
+                comp.canvas.width = 0;
+                comp.canvas.height = 0;
+            }
+        }
+
+        // Direct uncached fallback for oversized frames (> OFFSCREEN_CACHE_MAX_BYTES):
+        // paint synchronously via grow-only surface.buffer from the zero-copy WASM view.
+        const ctx = surface.ctx;
+        const canvas = surface.canvas;
+        if (canvas.width !== canvasWidth) canvas.width = canvasWidth;
+        if (canvas.height !== canvasHeight) canvas.height = canvasHeight;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        const layoutFrame = { width: frameWidth, height: frameHeight, compositions: compMeta };
+        const layout = computeOffscreenLayout(layoutFrame, canvas.width, canvas.height, settings);
+        ctx.save();
+        ctx.globalAlpha = layout.opacity;
+        for (const m of compMeta) {
+            const imageData = getZeroCopyWasmImageData(
+                m.ptr,
+                m.len,
+                m.width,
+                m.height,
+                () => (isVobSub ? rendered.getRgba() : rendered.getCompositionRgba(m.index))
+            );
+            if (!imageData) continue;
+            const scaledWidth = m.width * layout.scaleX;
+            const scaledHeight = m.height * layout.scaleY;
+            const adjustedX = m.x * layout.scaleX + layout.shiftX;
+            const adjustedY = m.y * layout.scaleY + layout.shiftY;
+            drawSurfaceBufferGrowOnly(surface, imageData, m.width, m.height, adjustedX, adjustedY, scaledWidth, scaledHeight);
+        }
+        ctx.restore();
+        return {
+            status: 'rendered',
+            width: frameWidth,
+            height: frameHeight,
+            compositionCount: compMeta.length,
+            bounds: getCompositionBounds(compMeta)
+        };
+    } finally {
+        rendered.free?.();
+    }
 }
 
 async function initWasm(wasmUrl, glueUrl) {
@@ -216,30 +470,47 @@ async function initWasm(wasmUrl, glueUrl) {
         jsGlueUrl = derivedUrl.href;
     }
     const mod = await import(jsGlueUrl);
-    await mod.default({ module_or_path: wasmUrl });
+    const wasmExports = await mod.default({ module_or_path: wasmUrl });
     wasmModule = mod;
+    wasmMemory = wasmExports && wasmExports.memory ? wasmExports.memory : null;
 }
 
 function convertFrame(frame, isVobSub) {
-    const compositions = [];
-    if (isVobSub) {
-        const rgba = frame.getRgba();
-        if (frame.width > 0 && frame.height > 0 && rgba.length === frame.width * frame.height * 4) {
-            compositions.push({ rgba, x: frame.x, y: frame.y, width: frame.width, height: frame.height });
+    try {
+        const compositions = [];
+        if (isVobSub) {
+            const width = frame.width;
+            const height = frame.height;
+            if (width > 0 && height > 0) {
+                const rgba = frame.getRgba();
+                if (rgba.length === width * height * 4) {
+                    compositions.push({ rgba, x: frame.x, y: frame.y, width, height });
+                }
+            }
+            return { width: frame.screenWidth, height: frame.screenHeight, compositions, preTrimmed: true };
         }
-        return { width: frame.screenWidth, height: frame.screenHeight, compositions };
-    }
 
-    for (let i = 0; i < frame.compositionCount; i++) {
-        const comp = frame.getComposition(i);
-        if (!comp) continue;
-        const rgba = comp.getRgba();
-        if (comp.width > 0 && comp.height > 0 && rgba.length === comp.width * comp.height * 4) {
-            compositions.push({ rgba, x: comp.x, y: comp.y, width: comp.width, height: comp.height });
+        const count = frame.compositionCount;
+        for (let i = 0; i < count; i++) {
+            const width = frame.getCompositionWidth(i);
+            const height = frame.getCompositionHeight(i);
+            if (width === 0 || height === 0) continue;
+            const rgba = frame.getCompositionRgba(i);
+            if (rgba.length === width * height * 4) {
+                compositions.push({
+                    rgba,
+                    x: frame.getCompositionX(i),
+                    y: frame.getCompositionY(i),
+                    width,
+                    height
+                });
+            }
         }
-    }
 
-    return { width: frame.width, height: frame.height, compositions };
+        return { width: frame.width, height: frame.height, compositions, preTrimmed: true };
+    } finally {
+        frame.free?.();
+    }
 }
 
 function postResponse(response, transfer, id) {
@@ -293,6 +564,7 @@ self.onmessage = async function(event) {
                 // Send only timestamps added by this chunk (from timestampBase).
                 const timestampBase = parser.count;
                 const added = parser.feed(new Uint8Array(request.data));
+                if (added > 0) clearOffscreenSurfaceCache(request.sessionId);
                 const timestamps = parser.getTimestampsFrom(timestampBase);
                 postResponse(
                     { type: 'pgsProgress', count: parser.count, added, partial: true, metadata: buildPgsMetadata(parser), timestamps, timestampBase },
@@ -308,6 +580,7 @@ self.onmessage = async function(event) {
                     break;
                 }
                 const count = parser.finishFeed();
+                clearOffscreenSurfaceCache(request.sessionId);
                 const timestamps = parser.getTimestamps();
                 postResponse(
                     { type: 'pgsProgress', count, added: 0, partial: false, metadata: buildPgsMetadata(parser), timestamps },
@@ -323,6 +596,7 @@ self.onmessage = async function(event) {
                     pgsParsers.set(request.sessionId, parser);
                 }
                 parser.reset();
+                clearOffscreenSurfaceCache(request.sessionId);
                 const timestamps = parser.getTimestamps();
                 postResponse(
                     { type: 'pgsProgress', count: 0, added: 0, partial: true, metadata: buildPgsMetadata(parser), timestamps },
@@ -370,6 +644,7 @@ self.onmessage = async function(event) {
                 // whose end time a new cue can shorten.
                 const previousCount = parser.count;
                 const added = parser.feed(new Uint8Array(request.data));
+                if (added > 0) clearOffscreenSurfaceCache(request.sessionId);
                 const timestampBase = added > 0 ? Math.max(0, previousCount - 1) : parser.count;
                 const timestamps = parser.getTimestampsFrom(timestampBase);
                 const endTimestamps = parser.getEndTimestampsFrom(timestampBase);
@@ -388,6 +663,7 @@ self.onmessage = async function(event) {
                 }
                 const previousCount = parser.count;
                 parser.finishFeed();
+                clearOffscreenSurfaceCache(request.sessionId);
                 const count = parser.count;
                 const added = count - previousCount;
                 const timestamps = parser.getTimestamps();
@@ -406,6 +682,7 @@ self.onmessage = async function(event) {
                     dvbParsers.set(request.sessionId, parser);
                 }
                 parser.reset();
+                clearOffscreenSurfaceCache(request.sessionId);
                 const timestamps = parser.getTimestamps();
                 const endTimestamps = parser.getEndTimestamps();
                 postResponse(
@@ -455,6 +732,7 @@ self.onmessage = async function(event) {
                     break;
                 }
                 parser.attachSubData(new Uint8Array(request.subData));
+                clearOffscreenSurfaceCache(request.sessionId);
                 const timestamps = parser.getTimestamps();
                 postResponse(
                     {
@@ -561,16 +839,19 @@ self.onmessage = async function(event) {
             }
             case 'clearPgsCache': {
                 pgsParsers.get(request.sessionId)?.clearCache();
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'cleared' }, [], _id);
                 break;
             }
             case 'clearDvbCache': {
                 dvbParsers.get(request.sessionId)?.clearCache();
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'cleared' }, [], _id);
                 break;
             }
             case 'clearVobSubCache': {
                 vobSubParsers.get(request.sessionId)?.clearCache();
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'cleared' }, [], _id);
                 break;
             }
@@ -580,6 +861,7 @@ self.onmessage = async function(event) {
                     parser.free();
                     pgsParsers.delete(request.sessionId);
                 }
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
@@ -589,6 +871,7 @@ self.onmessage = async function(event) {
                     parser.free();
                     dvbParsers.delete(request.sessionId);
                 }
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
@@ -598,21 +881,25 @@ self.onmessage = async function(event) {
                     parser.free();
                     vobSubParsers.delete(request.sessionId);
                 }
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'disposed' }, [], _id);
                 break;
             }
             case 'setVobSubDebandEnabled': {
                 vobSubParsers.get(request.sessionId)?.setDebandEnabled(request.enabled);
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'debandSet' }, [], _id);
                 break;
             }
             case 'setVobSubDebandThreshold': {
                 vobSubParsers.get(request.sessionId)?.setDebandThreshold(request.threshold);
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'debandSet' }, [], _id);
                 break;
             }
             case 'setVobSubDebandRange': {
                 vobSubParsers.get(request.sessionId)?.setDebandRange(request.range);
+                clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'debandSet' }, [], _id);
                 break;
             }
@@ -633,7 +920,14 @@ self.onmessage = async function(event) {
                 if (!bufferCtx) {
                     throw new Error('OffscreenCanvas buffer 2D context unavailable');
                 }
-                offscreenSurfaces.set(request.sessionId, { canvas, ctx, buffer, bufferCtx });
+                offscreenSurfaces.set(request.sessionId, {
+                    canvas,
+                    ctx,
+                    buffer,
+                    bufferCtx,
+                    frameCache: new Map(),
+                    frameCacheBytes: 0
+                });
                 postResponse({ type: 'offscreenAttached' }, [], _id);
                 break;
             }
@@ -683,38 +977,58 @@ self.onmessage = async function(event) {
                     break;
                 }
 
-                let frame = null;
+                const cacheKey = request.format + ':' + request.index;
+                const cachedEntry = getOffscreenCachedFrame(surface, cacheKey);
+                if (cachedEntry !== undefined) {
+                    const presented = presentCachedEntryToOffscreen(
+                        surface,
+                        cachedEntry,
+                        canvasWidth,
+                        canvasHeight,
+                        settings
+                    );
+                    postResponse({
+                        type: 'offscreenPresented',
+                        status: presented.status,
+                        renderIssue: '',
+                        width: presented.width,
+                        height: presented.height,
+                        compositionCount: presented.compositionCount,
+                        bounds: presented.bounds || null
+                    }, [], _id);
+                    break;
+                }
+
+                let rendered = null;
                 let renderIssue = '';
+                const isVobSub = request.format === 'vobsub';
                 if (request.format === 'pgs') {
                     const parser = pgsParsers.get(request.sessionId);
                     if (!parser) {
                         postResponse({ type: 'offscreenPresented', status: 'failed', fatal: true, renderIssue: 'PARSER_MISSING' }, [], _id);
                         break;
                     }
-                    const rendered = parser.renderAtIndex(request.index);
+                    rendered = parser.renderAtIndex(request.index);
                     renderIssue = parser.lastRenderIssue || '';
-                    frame = rendered ? convertFrame(rendered, false) : null;
                 } else if (request.format === 'dvb') {
                     const parser = dvbParsers.get(request.sessionId);
                     if (!parser) {
                         postResponse({ type: 'offscreenPresented', status: 'failed', fatal: true, renderIssue: 'PARSER_MISSING' }, [], _id);
                         break;
                     }
-                    const rendered = parser.renderAtIndex(request.index);
+                    rendered = parser.renderAtIndex(request.index);
                     renderIssue = parser.lastRenderIssue || '';
-                    frame = rendered ? convertFrame(rendered, false) : null;
                 } else {
                     const parser = vobSubParsers.get(request.sessionId);
                     if (!parser) {
                         postResponse({ type: 'offscreenPresented', status: 'failed', fatal: true, renderIssue: 'PARSER_MISSING' }, [], _id);
                         break;
                     }
-                    const rendered = parser.renderAtIndex(request.index);
+                    rendered = parser.renderAtIndex(request.index);
                     renderIssue = parser.lastRenderIssue || '';
-                    frame = rendered ? convertFrame(rendered, true) : null;
                 }
 
-                if (!frame) {
+                if (!rendered) {
                     if (surface.canvas.width !== canvasWidth) surface.canvas.width = canvasWidth;
                     if (surface.canvas.height !== canvasHeight) surface.canvas.height = canvasHeight;
                     surface.ctx.clearRect(0, 0, surface.canvas.width, surface.canvas.height);
@@ -727,7 +1041,16 @@ self.onmessage = async function(event) {
                     break;
                 }
 
-                const presented = presentFrameToOffscreen(surface, frame, canvasWidth, canvasHeight, settings);
+                const presented = presentWasmFrameToOffscreen(
+                    surface,
+                    cacheKey,
+                    rendered,
+                    isVobSub,
+                    renderIssue,
+                    canvasWidth,
+                    canvasHeight,
+                    settings
+                );
                 postResponse({
                     type: 'offscreenPresented',
                     status: presented.status,

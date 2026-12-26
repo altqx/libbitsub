@@ -64,6 +64,78 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
     output
 }
 
+/// Apply the debanding filter to a tightly cropped RGBA sub-rectangle while
+/// producing bit-exact results with full-frame `apply_deband`.
+///
+/// Uses original full-frame coordinates `(crop_x + cx, crop_y + cy)` for the
+/// deterministic offset hash and clamping, and returns `outside_color` for any
+/// reference sample that falls outside the tight opaque bounding box (valid
+/// whenever all transparent pixels outside the tight box share `outside_color`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_deband_cropped(
+    rgba: &[u8],
+    crop_w: usize,
+    crop_h: usize,
+    full_w: usize,
+    full_h: usize,
+    crop_x: usize,
+    crop_y: usize,
+    outside_color: [u8; 4],
+    config: &DebandConfig,
+) -> Vec<u8> {
+    if !config.enabled || crop_w == 0 || crop_h == 0 || full_w == 0 || full_h == 0 {
+        return rgba.to_vec();
+    }
+
+    let mut output = vec![0u8; rgba.len()];
+    let range = config.range as i32;
+    let max_fx = full_w as i32 - 1;
+    let max_fy = full_h as i32 - 1;
+    let crop_x_end = crop_x + crop_w;
+    let crop_y_end = crop_y + crop_h;
+
+    let sample_at = |orig_x: usize, orig_y: usize, dx: i32, dy: i32| -> [u8; 4] {
+        let nx = (orig_x as i32 + dx).clamp(0, max_fx) as usize;
+        let ny = (orig_y as i32 + dy).clamp(0, max_fy) as usize;
+        if nx >= crop_x && nx < crop_x_end && ny >= crop_y && ny < crop_y_end {
+            let idx = ((ny - crop_y) * crop_w + (nx - crop_x)) * 4;
+            read_pixel(rgba, idx)
+        } else {
+            outside_color
+        }
+    };
+
+    for cy in 0..crop_h {
+        let orig_y = crop_y + cy;
+        let row_base = cy * crop_w;
+        for cx in 0..crop_w {
+            let idx = (row_base + cx) * 4;
+            let src = read_pixel(rgba, idx);
+
+            // Skip fully transparent pixels
+            if src[3] == 0 {
+                write_pixel(&mut output, idx, src);
+                continue;
+            }
+
+            let orig_x = crop_x + cx;
+            let (ox, oy) = sample_offset(config.seed, orig_x as u32, orig_y as u32, range);
+
+            let refs = [
+                sample_at(orig_x, orig_y, 0, -oy), // up
+                sample_at(orig_x, orig_y, 0, oy),  // down
+                sample_at(orig_x, orig_y, -ox, 0), // left
+                sample_at(orig_x, orig_y, ox, 0),  // right
+            ];
+
+            let blended = blend_deband(src, refs, config.threshold);
+            write_pixel(&mut output, idx, blended);
+        }
+    }
+
+    output
+}
+
 /// Read RGBA pixel at byte offset.
 #[inline]
 fn read_pixel(rgba: &[u8], idx: usize) -> [u8; 4] {

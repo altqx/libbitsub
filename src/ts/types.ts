@@ -49,12 +49,7 @@ export type SubtitleDiagnosticErrorCode =
 
 /** Stable diagnostic warning code. */
 export type SubtitleDiagnosticWarningCode =
-  | 'BAD_IDX'
-  | 'INVALID_FRAME_DATA'
-  | 'INVALID_SUBTITLE_DATA'
-  | 'MISSING_PALETTE'
-  | 'RANGE_FALLBACK'
-  | 'WORKER_FALLBACK'
+  'BAD_IDX' | 'INVALID_FRAME_DATA' | 'INVALID_SUBTITLE_DATA' | 'MISSING_PALETTE' | 'RANGE_FALLBACK' | 'WORKER_FALLBACK'
 
 /** Strategy used to fetch a subtitle asset. */
 export type AssetFetchStrategy = 'memory' | 'stream' | 'range-chunks' | 'basic'
@@ -142,10 +137,7 @@ export interface SubtitleRenderedFrameData {
 
 /** Canvas target accepted by toCanvas(). */
 export type SubtitleFrameCanvasTarget =
-  | HTMLCanvasElement
-  | OffscreenCanvas
-  | CanvasRenderingContext2D
-  | OffscreenCanvasRenderingContext2D
+  HTMLCanvasElement | OffscreenCanvas | CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 
 /** Options for drawing a rendered frame onto a canvas. */
 export interface SubtitleFrameCanvasOptions extends SubtitleFrameRenderOptions {
@@ -433,6 +425,8 @@ export interface FrameData {
   width: number
   height: number
   compositions: CompositionData[]
+  /** True when WASM already cropped transparent margins from every composition. */
+  preTrimmed?: boolean
 }
 
 /** Metadata describing a worker OffscreenCanvas session. */

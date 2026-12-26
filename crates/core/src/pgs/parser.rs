@@ -5,10 +5,13 @@ use std::collections::HashMap;
 
 use super::{
     AssembledObject, DisplaySet, DisplaySetParseAttempt, MAX_PGS_BITMAP_PIXELS,
-    ObjectDefinitionSegment, PaletteDefinitionSegment, WindowDefinition, apply_palette_rgba_bytes,
-    decode_rle_to_indexed,
+    ObjectDefinitionSegment, PaletteDefinitionSegment, WindowDefinition,
+    apply_palette_cropped_rgba_bytes, apply_palette_rgba_bytes, decode_rle_cropped_to_rgba,
+    decode_rle_to_indexed, scan_rle_opaque_bounds,
 };
-use crate::utils::binary_search_timestamp;
+use crate::utils::{
+    binary_search_timestamp, palette_alpha_nonzero_table, scan_indexed_opaque_bounds,
+};
 
 const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FRAME_COMPOSITIONS: usize = 256;
@@ -390,6 +393,164 @@ impl PgsParser {
         }
 
         if compositions.is_empty() {
+            self.last_render_issue = Some("EMPTY_RENDER".to_string());
+        }
+
+        Some(SubtitleFrame {
+            width,
+            height,
+            compositions,
+        })
+    }
+
+    /// Render subtitle at the given index with tight transparent-margin cropping
+    /// directly from PGS RLE (or cached indexed planes).
+    ///
+    /// Allocates only the opaque bounding box per composition, respects PCS
+    /// `CompositionObject` cropping (`crop_x/y/width/height`), and omits fully
+    /// transparent compositions cleanly.
+    pub fn render_cropped_at_index(&mut self, index: usize) -> Option<SubtitleFrame> {
+        self.last_render_issue = None;
+
+        if index >= self.display_sets.len() {
+            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+            return None;
+        }
+
+        let boundary_index = self.find_boundary_index(index);
+        self.ensure_context_for_index(boundary_index, index);
+
+        let ds = &self.display_sets[index];
+        let Some(composition) = ds.composition.as_ref() else {
+            self.last_render_issue = Some("MISSING_COMPOSITION".to_string());
+            return None;
+        };
+
+        if composition.composition_objects.is_empty() {
+            self.last_render_issue = Some("EMPTY_CUE".to_string());
+            return None;
+        }
+
+        let width = composition.width;
+        let height = composition.height;
+
+        let Some(context) = self.cached_context.as_ref() else {
+            self.last_render_issue = Some("RENDER_CONTEXT_UNAVAILABLE".to_string());
+            return None;
+        };
+
+        let Some(palette) = context.palettes.get(&composition.palette_id) else {
+            self.last_render_issue = Some("MISSING_PALETTE".to_string());
+            return None;
+        };
+
+        let opaque_table = palette_alpha_nonzero_table(&palette.rgba);
+        let any_opaque = opaque_table.iter().any(|&v| v);
+
+        let mut compositions = Vec::new();
+        let mut total_pixels = 0usize;
+        let mut had_valid_object = false;
+
+        for comp_obj in &composition.composition_objects {
+            if compositions.len() >= MAX_FRAME_COMPOSITIONS {
+                self.last_render_issue = Some("FRAME_COMPOSITION_LIMIT_EXCEEDED".to_string());
+                break;
+            }
+            let Some(obj) = context.objects.get(&comp_obj.object_id) else {
+                continue;
+            };
+            let _window = context.windows.get(&comp_obj.window_id);
+
+            let Some(pixel_count) = Self::bitmap_pixel_count(obj.width, obj.height) else {
+                continue;
+            };
+            total_pixels = match total_pixels.checked_add(pixel_count) {
+                Some(total) if total <= MAX_PGS_BITMAP_PIXELS => total,
+                _ => {
+                    self.last_render_issue = Some("FRAME_PIXEL_LIMIT_EXCEEDED".to_string());
+                    break;
+                }
+            };
+            had_valid_object = true;
+
+            if !any_opaque {
+                continue;
+            }
+
+            let clip = if comp_obj.has_cropping() {
+                Some((
+                    comp_obj.crop_x,
+                    comp_obj.crop_y,
+                    comp_obj.crop_width,
+                    comp_obj.crop_height,
+                ))
+            } else {
+                None
+            };
+            let src_origin_x = if comp_obj.has_cropping() {
+                comp_obj.crop_x
+            } else {
+                0
+            };
+            let src_origin_y = if comp_obj.has_cropping() {
+                comp_obj.crop_y
+            } else {
+                0
+            };
+
+            let cache_key = (obj.id, obj.version);
+            let cropped = if let Some(decoded) = self.indexed_cache.get(&cache_key) {
+                let clip_usize =
+                    clip.map(|(x, y, w, h)| (x as usize, y as usize, w as usize, h as usize));
+                scan_indexed_opaque_bounds(
+                    &decoded.indexed,
+                    decoded.width as usize,
+                    decoded.height as usize,
+                    clip_usize,
+                    &opaque_table,
+                )
+                .map(|(cx, cy, cw, ch)| {
+                    let rgba = apply_palette_cropped_rgba_bytes(
+                        &decoded.indexed,
+                        decoded.width as usize,
+                        &palette.rgba,
+                        cx as usize,
+                        cy as usize,
+                        cw as usize,
+                        ch as usize,
+                    );
+                    (cx, cy, cw, ch, rgba)
+                })
+            } else {
+                scan_rle_opaque_bounds(&obj.data, obj.width, obj.height, &opaque_table, clip).map(
+                    |(cx, cy, cw, ch)| {
+                        let rgba = decode_rle_cropped_to_rgba(
+                            &obj.data,
+                            obj.width,
+                            obj.height,
+                            &palette.rgba,
+                            cx,
+                            cy,
+                            cw,
+                            ch,
+                        );
+                        (cx, cy, cw, ch, rgba)
+                    },
+                )
+            };
+
+            if let Some((cx, cy, cw, ch, rgba)) = cropped {
+                compositions.push(SubtitleComposition {
+                    x: comp_obj.x.saturating_add(cx.saturating_sub(src_origin_x)),
+                    y: comp_obj.y.saturating_add(cy.saturating_sub(src_origin_y)),
+                    width: cw,
+                    height: ch,
+                    rgba,
+                });
+            }
+        }
+
+        if compositions.is_empty() && !had_valid_object && self.last_render_issue.is_none() {
             self.last_render_issue = Some("EMPTY_RENDER".to_string());
         }
 
@@ -889,5 +1050,276 @@ mod tests {
         assert_eq!(parser.finish_feed(), 2);
         assert_eq!(parser.get_timestamps(), vec![1000.0, 2000.0]);
         assert_eq!(parser.pending_len(), 0);
+    }
+
+    fn composite_to_screen(frame: &SubtitleFrame) -> Vec<u8> {
+        let sw = frame.width as usize;
+        let sh = frame.height as usize;
+        let mut screen = vec![0u8; sw * sh * 4];
+        for comp in &frame.compositions {
+            let cw = comp.width as usize;
+            let ch = comp.height as usize;
+            for py in 0..ch {
+                let sy = comp.y as usize + py;
+                if sy >= sh {
+                    continue;
+                }
+                for px in 0..cw {
+                    let sx = comp.x as usize + px;
+                    if sx >= sw {
+                        continue;
+                    }
+                    let src = (py * cw + px) * 4;
+                    if comp.rgba[src + 3] == 0 {
+                        continue;
+                    }
+                    let dst = (sy * sw + sx) * 4;
+                    screen[dst..dst + 4].copy_from_slice(&comp.rgba[src..src + 4]);
+                }
+            }
+        }
+        screen
+    }
+
+    fn encode_pgs_indexed_to_rle(indexed: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for y in 0..height {
+            let row = &indexed[y * width..(y + 1) * width];
+            let mut x = 0usize;
+            while x < width {
+                let c = row[x];
+                let mut run = 1usize;
+                while x + run < width && row[x + run] == c && run < 16383 {
+                    run += 1;
+                }
+                if c == 0 {
+                    if run < 64 {
+                        out.push(0x00);
+                        out.push(run as u8);
+                    } else {
+                        out.push(0x00);
+                        out.push(0x40 | ((run >> 8) as u8));
+                        out.push((run & 0xff) as u8);
+                    }
+                } else if run == 1 {
+                    out.push(c);
+                } else if run < 64 {
+                    out.push(0x00);
+                    out.push(0x80 | (run as u8));
+                    out.push(c);
+                } else {
+                    out.push(0x00);
+                    out.push(0xC0 | ((run >> 8) as u8));
+                    out.push((run & 0xff) as u8);
+                    out.push(c);
+                }
+                x += run;
+            }
+            out.extend_from_slice(&[0x00, 0x00]);
+        }
+        out
+    }
+
+    #[test]
+    fn pgs_render_cropped_matches_full_frame_across_edge_cases() {
+        let w = 128usize;
+        let h = 64usize;
+        let mut palette = vec![0u32; 256];
+        // Non-zero RGB on transparent entry 0 to verify RGB preservation inside crop box too
+        palette[0] = crate::utils::rgb_to_rgba(16, 16, 16, 0);
+        palette[1] = crate::utils::rgb_to_rgba(250, 240, 230, 255);
+        palette[2] = crate::utils::rgb_to_rgba(10, 200, 100, 128);
+
+        let test_patterns: Vec<(&str, Vec<u8>, Option<(u16, u16, u16, u16)>)> = vec![
+            ("fully_transparent", vec![0u8; w * h], None),
+            (
+                "single_top_left_corner",
+                {
+                    let mut p = vec![0u8; w * h];
+                    p[0] = 1;
+                    p
+                },
+                Some((0, 0, 1, 1)),
+            ),
+            (
+                "single_bottom_right_corner",
+                {
+                    let mut p = vec![0u8; w * h];
+                    p[w * h - 1] = 2;
+                    p
+                },
+                Some(((w - 1) as u16, (h - 1) as u16, 1, 1)),
+            ),
+            (
+                "padded_interior_box_with_holes",
+                {
+                    let mut p = vec![0u8; w * h];
+                    for y in 20..36 {
+                        for x in 30..90 {
+                            if (x + y) % 5 != 0 {
+                                p[y * w + x] = if (x + y) % 2 == 0 { 1 } else { 2 };
+                            }
+                        }
+                    }
+                    p
+                },
+                Some((30, 20, 60, 16)),
+            ),
+        ];
+
+        for (label, pixels, expected_box) in test_patterns {
+            let rle = encode_pgs_indexed_to_rle(&pixels, w, h);
+            let ds = DisplaySet {
+                pts: 90_000,
+                dts: 0,
+                composition: Some(PresentationCompositionSegment {
+                    width: 200,
+                    height: 120,
+                    frame_rate: 0x10,
+                    composition_number: 0,
+                    composition_state: 0x80,
+                    palette_update_flag: 0,
+                    palette_id: 0,
+                    composition_objects: vec![CompositionObject {
+                        object_id: 1,
+                        window_id: 0,
+                        cropped_flag: 0,
+                        x: 15,
+                        y: 25,
+                        crop_x: 0,
+                        crop_y: 0,
+                        crop_width: 0,
+                        crop_height: 0,
+                    }],
+                }),
+                palettes: vec![PaletteDefinitionSegment {
+                    id: 0,
+                    version: 0,
+                    rgba: palette.clone(),
+                }],
+                objects: vec![ObjectDefinitionSegment {
+                    id: 1,
+                    version: 0,
+                    sequence_flag: 0xC0,
+                    data_length: (4 + rle.len()) as u32,
+                    width: w as u16,
+                    height: h as u16,
+                    data: rle,
+                }],
+                windows: Vec::new(),
+            };
+
+            let mut parser_direct = parser_with(vec![ds.clone()]);
+            let cropped_direct = parser_direct
+                .render_cropped_at_index(0)
+                .expect("direct cropped frame");
+            assert_eq!(parser_direct.last_render_issue(), "", "{label}");
+
+            let mut parser_full = parser_with(vec![ds]);
+            let full = parser_full.render_at_index(0).expect("full frame");
+            // Calling render_cropped_at_index now hits the indexed_cache path!
+            let cropped_cached = parser_full
+                .render_cropped_at_index(0)
+                .expect("cached cropped frame");
+
+            assert_eq!(
+                composite_to_screen(&cropped_direct),
+                composite_to_screen(&full),
+                "{label}: direct RLE cropped screen mismatch"
+            );
+            assert_eq!(
+                composite_to_screen(&cropped_cached),
+                composite_to_screen(&full),
+                "{label}: indexed_cache cropped screen mismatch"
+            );
+
+            match expected_box {
+                None => {
+                    assert_eq!(cropped_direct.composition_count(), 0, "{label}");
+                    assert_eq!(cropped_cached.composition_count(), 0, "{label}");
+                }
+                Some((bx, by, bw, bh)) => {
+                    assert_eq!(cropped_direct.composition_count(), 1, "{label}");
+                    let c1 = &cropped_direct.compositions[0];
+                    let c2 = &cropped_cached.compositions[0];
+                    assert_eq!(
+                        (c1.x, c1.y, c1.width, c1.height),
+                        (15 + bx, 25 + by, bw, bh),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        (c2.x, c2.y, c2.width, c2.height),
+                        (c1.x, c1.y, c1.width, c1.height),
+                        "{label}"
+                    );
+                    assert_eq!(c1.rgba, c2.rgba, "{label}: direct vs cached RGBA mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pgs_render_cropped_respects_pcs_composition_cropping() {
+        let w = 40usize;
+        let h = 20usize;
+        let mut pixels = vec![0u8; w * h];
+        // Put opaque pixels at (2, 2) outside PCS crop and at (15..25, 6..12) inside PCS crop
+        pixels[2 * w + 2] = 1;
+        for y in 6..12 {
+            for x in 15..25 {
+                pixels[y * w + x] = 1;
+            }
+        }
+        let rle = encode_pgs_indexed_to_rle(&pixels, w, h);
+        let mut palette = vec![0u32; 256];
+        palette[1] = crate::utils::rgb_to_rgba(255, 255, 255, 255);
+
+        let ds = DisplaySet {
+            pts: 90_000,
+            dts: 0,
+            composition: Some(PresentationCompositionSegment {
+                width: 200,
+                height: 100,
+                frame_rate: 0x10,
+                composition_number: 0,
+                composition_state: 0x80,
+                palette_update_flag: 0,
+                palette_id: 0,
+                composition_objects: vec![CompositionObject {
+                    object_id: 1,
+                    window_id: 0,
+                    cropped_flag: 0x80,
+                    x: 50,
+                    y: 40,
+                    crop_x: 10,
+                    crop_y: 4,
+                    crop_width: 20,
+                    crop_height: 12,
+                }],
+            }),
+            palettes: vec![PaletteDefinitionSegment {
+                id: 0,
+                version: 0,
+                rgba: palette,
+            }],
+            objects: vec![ObjectDefinitionSegment {
+                id: 1,
+                version: 0,
+                sequence_flag: 0xC0,
+                data_length: (4 + rle.len()) as u32,
+                width: w as u16,
+                height: h as u16,
+                data: rle,
+            }],
+            windows: Vec::new(),
+        };
+
+        let mut parser = parser_with(vec![ds]);
+        let frame = parser.render_cropped_at_index(0).expect("cropped frame");
+        assert_eq!(frame.compositions.len(), 1);
+        let c = &frame.compositions[0];
+        // Opaque inside crop [10..30, 4..16] is [15..25, 6..12] => offset (15-10, 6-4) = (5, 2) from (50, 40)
+        assert_eq!((c.x, c.y, c.width, c.height), (55, 42, 10, 6));
+        assert!(c.rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
     }
 }

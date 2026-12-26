@@ -45,7 +45,8 @@ describe('WASM variant selection', () => {
 
 describe('compat build parity', () => {
   function snapshot(glue: Glue, wasmPath: string) {
-    glue.initSync({ module: readBytes(wasmPath) })
+    const exports = glue.initSync({ module: readBytes(wasmPath) })
+    expect(exports.memory).toBeInstanceOf(WebAssembly.Memory)
 
     const parser = new glue.VobSubParser()
     parser.loadFromData(readBytes('src/testfiles/vobsub.idx').toString('utf8'), readBytes('src/testfiles/vobsub.sub'))
@@ -53,8 +54,19 @@ describe('compat build parity', () => {
     const frames = []
     for (const index of [0, Math.floor(parser.count / 2), parser.count - 1]) {
       const frame = parser.renderAtIndex(index)
-      frames.push(frame ? { width: frame.width, height: frame.height, rgba: Array.from(frame.getRgba()) } : null)
-      frame?.free()
+      if (frame) {
+        const ptr = frame.getRgbaPtr()
+        const len = frame.getRgbaLen()
+        const expected = frame.width * frame.height * 4
+        expect(len).toBe(expected)
+        const zeroCopy = Array.from(new Uint8Array(exports.memory.buffer, ptr, len))
+        const copied = Array.from(frame.getRgba())
+        expect(zeroCopy).toEqual(copied)
+        frames.push({ x: frame.x, y: frame.y, width: frame.width, height: frame.height, rgba: copied })
+        frame.free()
+      } else {
+        frames.push(null)
+      }
     }
 
     const result = {

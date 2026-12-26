@@ -7,9 +7,10 @@ use super::sub_parser::scan_subtitle_packet;
 use super::{
     DebandConfig, ExtractedVobSub, IdxParseResult, MAX_VOBSUB_IMAGE_PIXELS, SubtitlePacket,
     SubtitlePacketData, VobSubColconBand, VobSubPalette, VobSubTimestamp, apply_deband,
-    decode_vobsub_rle, extract_vobsub_from_mks, parse_idx, parse_subtitle_packet,
+    apply_deband_cropped, decode_vobsub_rle, decode_vobsub_rle_cropped, extract_vobsub_from_mks,
+    parse_idx, parse_subtitle_packet,
 };
-use crate::utils::binary_search_timestamp;
+use crate::utils::{binary_search_timestamp, crop_rgba_rect, scan_rgba_opaque_bounds};
 
 /// Byte budget for parsed packets held in `packet_cache`.
 const MAX_PACKET_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -401,6 +402,144 @@ impl VobSubParser {
         Some(self.render_packet(packet, sub_data, &idx_data.palette, &idx_data.metadata))
     }
 
+    /// Render subtitle at the given index with tight transparent-margin cropping
+    /// directly from 2-bit RLE (and bit-exact cropped debanding when enabled).
+    ///
+    /// For valid packets whose pixels are all transparent, returns a `VobSubFrame`
+    /// with `width = 0`, `height = 0`, and empty `rgba`.
+    pub fn render_cropped_at_index(&mut self, index: usize) -> Option<VobSubFrame> {
+        self.last_render_issue = None;
+
+        if index >= self.timestamps_ms.len() {
+            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+            return None;
+        }
+
+        if self.ensure_packet_cached(index).is_none() {
+            self.last_render_issue = Some("NO_DATA".to_string());
+            return None;
+        }
+
+        let Some(idx_data) = self.idx_data.as_ref() else {
+            self.last_render_issue = Some("NO_DATA".to_string());
+            return None;
+        };
+        let Some(sub_data) = self.sub_data.as_ref() else {
+            self.last_render_issue = Some("NO_DATA".to_string());
+            return None;
+        };
+        let Some(packet) = self.cached_packet(index) else {
+            self.last_render_issue = Some("INVALID_PACKET".to_string());
+            return None;
+        };
+
+        Some(self.render_packet_cropped(packet, sub_data, &idx_data.palette, &idx_data.metadata))
+    }
+
+    /// Render a packet with tight transparent-margin cropping.
+    fn render_packet_cropped(
+        &self,
+        packet: &SubtitlePacket,
+        sub_data: &[u8],
+        palette: &VobSubPalette,
+        metadata: &super::VobSubMetadata,
+    ) -> VobSubFrame {
+        let full_w = packet.width as usize;
+        let full_h = packet.height as usize;
+        let full_pixels = full_w.saturating_mul(full_h);
+        let deband_active = self.deband_config.enabled && full_pixels <= MAX_DEBAND_PIXELS;
+
+        // Fast 2-pass RLE tight-crop path for standard packets without CHG_COLCON.
+        if packet.colcon_bands().is_empty() {
+            let Some(cropped) = decode_vobsub_rle_cropped(packet, sub_data, palette) else {
+                return VobSubFrame {
+                    screen_width: metadata.width,
+                    screen_height: metadata.height,
+                    x: packet.x,
+                    y: packet.y,
+                    width: 0,
+                    height: 0,
+                    rgba: Vec::new(),
+                };
+            };
+
+            if !deband_active {
+                return VobSubFrame {
+                    screen_width: metadata.width,
+                    screen_height: metadata.height,
+                    x: packet.x.saturating_add(cropped.x_offset),
+                    y: packet.y.saturating_add(cropped.y_offset),
+                    width: cropped.width,
+                    height: cropped.height,
+                    rgba: cropped.rgba,
+                };
+            }
+
+            if let Some(outside_color) = cropped.uniform_transparent_color {
+                let rgba = apply_deband_cropped(
+                    &cropped.rgba,
+                    cropped.width as usize,
+                    cropped.height as usize,
+                    full_w,
+                    full_h,
+                    cropped.x_offset as usize,
+                    cropped.y_offset as usize,
+                    outside_color,
+                    &self.deband_config,
+                );
+                return VobSubFrame {
+                    screen_width: metadata.width,
+                    screen_height: metadata.height,
+                    x: packet.x.saturating_add(cropped.x_offset),
+                    y: packet.y.saturating_add(cropped.y_offset),
+                    width: cropped.width,
+                    height: cropped.height,
+                    rgba,
+                };
+            }
+        }
+
+        // Exact fallback for CHG_COLCON or multi-RGB transparent palettes under deband:
+        // render full frame, deband if active, then tight-crop the RGBA buffer.
+        let full = self.render_packet(packet, sub_data, palette, metadata);
+        let Some((cx, cy, cw, ch)) =
+            scan_rgba_opaque_bounds(&full.rgba, full.width as usize, full.height as usize)
+        else {
+            return VobSubFrame {
+                screen_width: metadata.width,
+                screen_height: metadata.height,
+                x: packet.x,
+                y: packet.y,
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            };
+        };
+
+        let rgba = if cx == 0 && cy == 0 && cw == full.width && ch == full.height {
+            full.rgba
+        } else {
+            crop_rgba_rect(
+                &full.rgba,
+                full.width as usize,
+                cx as usize,
+                cy as usize,
+                cw as usize,
+                ch as usize,
+            )
+        };
+
+        VobSubFrame {
+            screen_width: metadata.width,
+            screen_height: metadata.height,
+            x: packet.x.saturating_add(cx),
+            y: packet.y.saturating_add(cy),
+            width: cw,
+            height: ch,
+            rgba,
+        }
+    }
+
     /// Render a packet to a frame.
     fn render_packet(
         &self,
@@ -593,17 +732,7 @@ fn decode_field_with_colcon(
             .find(|b| b.start_line <= abs_y && abs_y <= b.end_line);
 
         if byte_pos >= field_data.len() {
-            fill_colcon_span(
-                rgba,
-                width,
-                y,
-                0,
-                width,
-                0,
-                packet_x,
-                base_lut,
-                active_band,
-            );
+            fill_colcon_span(rgba, width, y, 0, width, 0, packet_x, base_lut, active_band);
             y += 2;
             continue;
         }
@@ -620,17 +749,7 @@ fn decode_field_with_colcon(
             if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
                 byte_pos += 1;
                 nibble_pos = 0;
-                fill_colcon_span(
-                    rgba,
-                    width,
-                    y,
-                    x,
-                    width,
-                    0,
-                    packet_x,
-                    base_lut,
-                    active_band,
-                );
+                fill_colcon_span(rgba, width, y, x, width, 0, packet_x, base_lut, active_band);
                 break;
             }
 
@@ -666,17 +785,7 @@ fn decode_field_with_colcon(
         }
 
         if x < width {
-            fill_colcon_span(
-                rgba,
-                width,
-                y,
-                x,
-                width,
-                0,
-                packet_x,
-                base_lut,
-                active_band,
-            );
+            fill_colcon_span(rgba, width, y, x, width, 0, packet_x, base_lut, active_band);
         }
 
         y += 2;
@@ -888,6 +997,122 @@ timestamp: 00:00:05:500, filepos: 00001000
 
         parser.attach_sub_data(vec![0u8; 32]);
         assert!(parser.has_sub_data());
+    }
+
+    #[test]
+    fn vobsub_render_cropped_is_bit_exact_on_all_294_real_cues() {
+        let idx = include_str!("../testfiles/vobsub.idx");
+        let sub = include_bytes!("../testfiles/vobsub.sub");
+
+        let composite = |frame: &VobSubFrame| -> Vec<u8> {
+            let sw = frame.screen_width as usize;
+            let sh = frame.screen_height as usize;
+            let mut screen = vec![0u8; sw * sh * 4];
+            let fw = frame.width as usize;
+            let fh = frame.height as usize;
+            for py in 0..fh {
+                let sy = frame.y as usize + py;
+                if sy >= sh {
+                    continue;
+                }
+                for px in 0..fw {
+                    let sx = frame.x as usize + px;
+                    if sx >= sw {
+                        continue;
+                    }
+                    let s = (py * fw + px) * 4;
+                    if frame.rgba[s + 3] == 0 {
+                        continue;
+                    }
+                    let d = (sy * sw + sx) * 4;
+                    screen[d..d + 4].copy_from_slice(&frame.rgba[s..s + 4]);
+                }
+            }
+            screen
+        };
+
+        for deband in [false, true] {
+            let mut parser = VobSubParser::new();
+            parser.load_from_data(idx, sub.to_vec());
+            parser.set_deband_enabled(deband);
+            let count = parser.count();
+            assert_eq!(count, 294);
+
+            let mut total_full_bytes = 0usize;
+            let mut total_cropped_bytes = 0usize;
+            for i in 0..count {
+                let full = parser.render_at_index(i).expect("full frame");
+                let cropped = parser.render_cropped_at_index(i).expect("cropped frame");
+                total_full_bytes += full.rgba.len();
+                total_cropped_bytes += cropped.rgba.len();
+                assert_eq!(
+                    composite(&cropped),
+                    composite(&full),
+                    "VobSub cue {i} (deband={deband}) cropped vs full mismatch"
+                );
+            }
+            assert!(
+                total_cropped_bytes < total_full_bytes,
+                "expected cropping to shrink total RGBA bytes (deband={deband})"
+            );
+        }
+    }
+
+    #[test]
+    fn vobsub_render_cropped_handles_transparent_and_corner_packets() {
+        let mut palette = VobSubPalette::default();
+        palette.rgba[0] = crate::utils::rgb_to_rgba(10, 20, 30, 255);
+        palette.rgba[1] = crate::utils::rgb_to_rgba(240, 230, 220, 255);
+        palette.rgba[2] = crate::utils::rgb_to_rgba(50, 60, 70, 255);
+        let metadata = super::super::VobSubMetadata {
+            width: 32,
+            height: 16,
+            ..Default::default()
+        };
+
+        let parser = VobSubParser::new();
+
+        // 1. Fully transparent packet
+        let empty_pkt = SubtitlePacket {
+            timestamp_ms: 0,
+            duration_ms: 1000,
+            x: 4,
+            y: 4,
+            width: 8,
+            height: 4,
+            color_indices: [0, 1, 2, 3],
+            alpha_values: [0, 0, 0, 0],
+            packet_data: SubtitlePacketData::Owned(vec![0x00, 0x00]),
+            even_field_range: 0..2,
+            odd_field_range: 0..2,
+        };
+        let empty_frame = parser.render_packet_cropped(&empty_pkt, &[], &palette, &metadata);
+        assert_eq!((empty_frame.width, empty_frame.height), (0, 0));
+        assert!(empty_frame.rgba.is_empty());
+
+        // 2. Single 1x1 pixel at (0,0) and multi-RGB transparent palette under deband=true
+        // Even field line 0: 1px color 1 (nibble 0x5), then EOL color 2 (0x00, 0x02) -> nibbles 5, 0, 0, 0, 2, 0 -> bytes 0x50, 0x00, 0x20
+        // Odd field: empty (fills color 0, which has different RGB from color 2 while both have alpha=0!)
+        let corner_pkt = SubtitlePacket {
+            timestamp_ms: 0,
+            duration_ms: 1000,
+            x: 2,
+            y: 3,
+            width: 8,
+            height: 4,
+            color_indices: [0, 1, 2, 3],
+            alpha_values: [0, 15, 0, 15],
+            packet_data: SubtitlePacketData::Owned(vec![0x50, 0x00, 0x20]),
+            even_field_range: 0..3,
+            odd_field_range: 0..0,
+        };
+        let full = parser.render_packet(&corner_pkt, &[], &palette, &metadata);
+        let cropped = parser.render_packet_cropped(&corner_pkt, &[], &palette, &metadata);
+        assert_eq!(
+            (cropped.x, cropped.y, cropped.width, cropped.height),
+            (2, 3, 1, 1)
+        );
+        assert_eq!(&cropped.rgba[0..4], &full.rgba[0..4]);
     }
 }
 

@@ -65,6 +65,395 @@ pub fn decode_vobsub_rle(
     rgba
 }
 
+/// Tightly cropped VobSub bitmap decoded directly from 2-bit RLE.
+pub struct CroppedVobSubBitmap {
+    /// Horizontal offset inside the packet's display rectangle.
+    pub x_offset: u16,
+    /// Vertical offset inside the packet's display rectangle.
+    pub y_offset: u16,
+    /// Tight cropped width (always > 0).
+    pub width: u16,
+    /// Tight cropped height (always > 0).
+    pub height: u16,
+    /// RGBA pixels of exact length `width * height * 4`.
+    pub rgba: Vec<u8>,
+    /// If all transparent palette entries share one RGBA value, holds that value
+    /// so cropped debanding can sample outside the tight box bit-exactly.
+    pub uniform_transparent_color: Option<[u8; 4]>,
+}
+
+/// 2-pass direct RLE tight-cropping decoder for VobSub packets without CHG_COLCON.
+///
+/// Pass 1 scans the interlaced even/odd fields without allocating any pixel buffer
+/// to find the exact tight opaque bounding box.
+/// Pass 2 allocates and decodes ONLY `(crop_w * crop_h * 4)` bytes.
+///
+/// Returns `None` if the packet is empty, oversized, or 100% transparent.
+pub fn decode_vobsub_rle_cropped(
+    packet: &SubtitlePacket,
+    sub_data: &[u8],
+    palette: &VobSubPalette,
+) -> Option<CroppedVobSubBitmap> {
+    let width = packet.width as usize;
+    let height = packet.height as usize;
+
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let pixel_count = width.checked_mul(height)?;
+    if pixel_count > MAX_VOBSUB_IMAGE_PIXELS {
+        return None;
+    }
+
+    // Build 4-color lookup table with alpha
+    let mut colors = [[0u8; 4]; 4];
+    let mut opaque = [false; 4];
+
+    for i in 0..4 {
+        let palette_color = palette.rgba[packet.color_indices[i] as usize];
+        let alpha = ((packet.alpha_values[i] as u32 * 255) / 15) as u8;
+        let bytes = palette_color.to_le_bytes();
+        let color = [bytes[0], bytes[1], bytes[2], alpha];
+        colors[i] = color;
+        if alpha != 0 {
+            opaque[i] = true;
+        }
+    }
+
+    if !opaque.iter().any(|&v| v) {
+        return None;
+    }
+
+    let even_field = packet.even_field_data(sub_data);
+    let odd_field = packet.odd_field_data(sub_data);
+
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut transparent_used_mask = 0u8;
+
+    scan_field_bounds(
+        even_field,
+        width,
+        height,
+        0,
+        &opaque,
+        &mut min_x,
+        &mut min_y,
+        &mut max_x,
+        &mut max_y,
+        &mut transparent_used_mask,
+    );
+    scan_field_bounds(
+        odd_field,
+        width,
+        height,
+        1,
+        &opaque,
+        &mut min_x,
+        &mut min_y,
+        &mut max_x,
+        &mut max_y,
+        &mut transparent_used_mask,
+    );
+
+    if min_x == usize::MAX || max_x < min_x || max_y < min_y {
+        return None;
+    }
+
+    let mut uniform_transparent: Option<[u8; 4]> = None;
+    let mut multiple_transparent_colors = false;
+    for i in 0..4 {
+        if (transparent_used_mask & (1u8 << i)) != 0 {
+            let color = colors[i];
+            match uniform_transparent {
+                None => uniform_transparent = Some(color),
+                Some(prev) if prev != color => multiple_transparent_colors = true,
+                _ => {}
+            }
+        }
+    }
+
+    let crop_w = max_x - min_x + 1;
+    let crop_h = max_y - min_y + 1;
+    let rgba_len = crop_w.checked_mul(crop_h)?.checked_mul(4)?;
+    let mut rgba = vec![0u8; rgba_len];
+
+    decode_field_cropped(
+        even_field, &mut rgba, width, height, 0, min_x, min_y, crop_w, crop_h, &colors,
+    );
+    decode_field_cropped(
+        odd_field, &mut rgba, width, height, 1, min_x, min_y, crop_w, crop_h, &colors,
+    );
+
+    let uniform_transparent_color = if multiple_transparent_colors {
+        None
+    } else {
+        Some(uniform_transparent.unwrap_or([0, 0, 0, 0]))
+    };
+
+    Some(CroppedVobSubBitmap {
+        x_offset: min_x as u16,
+        y_offset: min_y as u16,
+        width: crop_w as u16,
+        height: crop_h as u16,
+        rgba,
+        uniform_transparent_color,
+    })
+}
+
+/// Pass 1: Scan a single VobSub field to update tight opaque bounds and track
+/// which transparent color indices actually appear in the field.
+#[allow(clippy::too_many_arguments)]
+fn scan_field_bounds(
+    field_data: &[u8],
+    width: usize,
+    height: usize,
+    start_line: usize,
+    opaque: &[bool; 4],
+    min_x: &mut usize,
+    min_y: &mut usize,
+    max_x: &mut usize,
+    max_y: &mut usize,
+    transparent_used_mask: &mut u8,
+) {
+    let mut byte_pos = 0usize;
+    let mut nibble_pos = 0usize;
+    let mut y = start_line;
+
+    #[inline(always)]
+    fn record_row_span(
+        y: usize,
+        x0: usize,
+        x1_excl: usize,
+        min_x: &mut usize,
+        min_y: &mut usize,
+        max_x: &mut usize,
+        max_y: &mut usize,
+    ) {
+        if x0 < x1_excl {
+            let x1 = x1_excl - 1;
+            if x0 < *min_x {
+                *min_x = x0;
+            }
+            if x1 > *max_x {
+                *max_x = x1;
+            }
+            if y < *min_y {
+                *min_y = y;
+            }
+            if y > *max_y {
+                *max_y = y;
+            }
+        }
+    }
+
+    while y < height {
+        if nibble_pos != 0 {
+            byte_pos += 1;
+            nibble_pos = 0;
+        }
+
+        if byte_pos >= field_data.len() {
+            if opaque[0] {
+                // Remaining lines of this field are filled with color 0.
+                let last_y = y + ((height - 1 - y) / 2) * 2;
+                record_row_span(y, 0, width, min_x, min_y, max_x, max_y);
+                record_row_span(last_y, 0, width, min_x, min_y, max_x, max_y);
+            } else {
+                *transparent_used_mask |= 1u8;
+            }
+            break;
+        }
+
+        let mut x = 0usize;
+        while x < width && byte_pos < field_data.len() {
+            let prev_byte_pos = byte_pos;
+            let prev_nibble_pos = nibble_pos;
+
+            let (color_idx, run_length, new_byte_pos, new_nibble_pos) =
+                read_rle_code(field_data, byte_pos, nibble_pos);
+
+            byte_pos = new_byte_pos;
+            nibble_pos = new_nibble_pos;
+
+            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
+                byte_pos += 1;
+                nibble_pos = 0;
+                if opaque[0] {
+                    record_row_span(y, x, width, min_x, min_y, max_x, max_y);
+                } else {
+                    *transparent_used_mask |= 1u8;
+                }
+                x = width;
+                break;
+            }
+
+            if run_length == 0 {
+                if opaque[color_idx] {
+                    record_row_span(y, x, width, min_x, min_y, max_x, max_y);
+                } else if x < width {
+                    *transparent_used_mask |= 1u8 << color_idx;
+                }
+                x = width;
+                break;
+            }
+
+            let end_x = (x + run_length).min(width);
+            if opaque[color_idx] {
+                record_row_span(y, x, end_x, min_x, min_y, max_x, max_y);
+            } else if x < end_x {
+                *transparent_used_mask |= 1u8 << color_idx;
+            }
+            x = end_x;
+        }
+
+        if x < width {
+            if opaque[0] {
+                record_row_span(y, x, width, min_x, min_y, max_x, max_y);
+            } else {
+                *transparent_used_mask |= 1u8;
+            }
+        }
+
+        y += 2;
+    }
+}
+
+/// Pass 2: Decode only pixels inside `[crop_x..crop_x+crop_w, crop_y..crop_y+crop_h)`
+/// for a single interlaced VobSub field.
+#[allow(clippy::too_many_arguments)]
+fn decode_field_cropped(
+    field_data: &[u8],
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    start_line: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    colors: &[[u8; 4]; 4],
+) {
+    let crop_x_end = crop_x + crop_w;
+    let crop_y_end = crop_y + crop_h;
+
+    let mut byte_pos = 0usize;
+    let mut nibble_pos = 0usize;
+    let mut y = start_line;
+
+    #[inline(always)]
+    fn write_cropped_span(
+        rgba: &mut [u8],
+        y: usize,
+        x0: usize,
+        x1_excl: usize,
+        crop_x: usize,
+        crop_y: usize,
+        crop_w: usize,
+        crop_x_end: usize,
+        color: &[u8; 4],
+    ) {
+        let ix0 = x0.max(crop_x);
+        let ix1 = x1_excl.min(crop_x_end);
+        if ix0 >= ix1 {
+            return;
+        }
+        let dst_start = ((y - crop_y) * crop_w + (ix0 - crop_x)) * 4;
+        let dst_end = dst_start + (ix1 - ix0) * 4;
+        for px in rgba[dst_start..dst_end].chunks_exact_mut(4) {
+            px.copy_from_slice(color);
+        }
+    }
+
+    while y < height && y < crop_y_end {
+        if nibble_pos != 0 {
+            byte_pos += 1;
+            nibble_pos = 0;
+        }
+
+        let in_y_range = y >= crop_y;
+
+        if byte_pos >= field_data.len() {
+            if in_y_range {
+                write_cropped_span(
+                    rgba, y, 0, width, crop_x, crop_y, crop_w, crop_x_end, &colors[0],
+                );
+            }
+            y += 2;
+            continue;
+        }
+
+        let mut x = 0usize;
+        while x < width && byte_pos < field_data.len() {
+            let prev_byte_pos = byte_pos;
+            let prev_nibble_pos = nibble_pos;
+
+            let (color_idx, run_length, new_byte_pos, new_nibble_pos) =
+                read_rle_code(field_data, byte_pos, nibble_pos);
+
+            byte_pos = new_byte_pos;
+            nibble_pos = new_nibble_pos;
+
+            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
+                byte_pos += 1;
+                nibble_pos = 0;
+                if in_y_range {
+                    write_cropped_span(
+                        rgba, y, x, width, crop_x, crop_y, crop_w, crop_x_end, &colors[0],
+                    );
+                }
+                x = width;
+                break;
+            }
+
+            if run_length == 0 {
+                if in_y_range {
+                    write_cropped_span(
+                        rgba,
+                        y,
+                        x,
+                        width,
+                        crop_x,
+                        crop_y,
+                        crop_w,
+                        crop_x_end,
+                        &colors[color_idx],
+                    );
+                }
+                x = width;
+                break;
+            }
+
+            let end_x = (x + run_length).min(width);
+            if in_y_range {
+                write_cropped_span(
+                    rgba,
+                    y,
+                    x,
+                    end_x,
+                    crop_x,
+                    crop_y,
+                    crop_w,
+                    crop_x_end,
+                    &colors[color_idx],
+                );
+            }
+            x = end_x;
+        }
+
+        if x < width && in_y_range {
+            write_cropped_span(
+                rgba, y, x, width, crop_x, crop_y, crop_w, crop_x_end, &colors[0],
+            );
+        }
+
+        y += 2;
+    }
+}
+
 /// Decode a single field (even or odd lines).
 fn decode_field(
     field_data: &[u8],

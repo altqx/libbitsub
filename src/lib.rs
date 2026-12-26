@@ -119,7 +119,7 @@ impl PgsParser {
     #[wasm_bindgen(js_name = renderAtIndex)]
     pub fn render_at_index(&mut self, index: usize) -> Option<SubtitleFrame> {
         self.inner
-            .render_at_index(index)
+            .render_cropped_at_index(index)
             .map(|inner| SubtitleFrame { inner })
     }
 
@@ -173,6 +173,19 @@ impl SubtitleComposition {
     pub fn get_rgba(&self) -> Uint8Array {
         Uint8Array::from(self.inner.get_rgba())
     }
+
+    /// Pointer into WASM linear memory for zero-copy views.
+    /// Valid only while this `VobSubFrame` is alive and before any WASM memory growth.
+    #[wasm_bindgen(js_name = getRgbaPtr)]
+    pub fn get_rgba_ptr(&self) -> u32 {
+        self.inner.rgba.as_ptr() as usize as u32
+    }
+
+    /// Byte length of the RGBA buffer in WASM linear memory.
+    #[wasm_bindgen(js_name = getRgbaLen)]
+    pub fn get_rgba_len(&self) -> u32 {
+        self.inner.rgba.len() as u32
+    }
 }
 
 /// A complete PGS subtitle frame with all compositions.
@@ -196,6 +209,59 @@ impl SubtitleFrame {
     #[wasm_bindgen(getter, js_name = compositionCount)]
     pub fn composition_count(&self) -> usize {
         self.inner.composition_count()
+    }
+
+    #[wasm_bindgen(js_name = getCompositionCount)]
+    pub fn get_composition_count(&self) -> usize {
+        self.inner.composition_count()
+    }
+
+    #[wasm_bindgen(js_name = getCompositionX)]
+    pub fn get_composition_x(&self, index: usize) -> u16 {
+        self.inner.compositions.get(index).map_or(0, |c| c.x)
+    }
+
+    #[wasm_bindgen(js_name = getCompositionY)]
+    pub fn get_composition_y(&self, index: usize) -> u16 {
+        self.inner.compositions.get(index).map_or(0, |c| c.y)
+    }
+
+    #[wasm_bindgen(js_name = getCompositionWidth)]
+    pub fn get_composition_width(&self, index: usize) -> u16 {
+        self.inner.compositions.get(index).map_or(0, |c| c.width)
+    }
+
+    #[wasm_bindgen(js_name = getCompositionHeight)]
+    pub fn get_composition_height(&self, index: usize) -> u16 {
+        self.inner.compositions.get(index).map_or(0, |c| c.height)
+    }
+
+    /// Copy composition RGBA bytes directly to JS without cloning `SubtitleComposition`.
+    #[wasm_bindgen(js_name = getCompositionRgba)]
+    pub fn get_composition_rgba(&self, index: usize) -> Uint8Array {
+        self.inner.compositions.get(index).map_or_else(
+            || Uint8Array::new_with_length(0),
+            |c| Uint8Array::from(c.get_rgba()),
+        )
+    }
+
+    /// Pointer into WASM linear memory for zero-copy views.
+    /// Valid only while this `SubtitleFrame` is alive and before any WASM memory growth.
+    #[wasm_bindgen(js_name = getCompositionRgbaPtr)]
+    pub fn get_composition_rgba_ptr(&self, index: usize) -> u32 {
+        self.inner
+            .compositions
+            .get(index)
+            .map_or(0, |c| c.rgba.as_ptr() as usize as u32)
+    }
+
+    /// Byte length of the composition RGBA buffer in WASM linear memory.
+    #[wasm_bindgen(js_name = getCompositionRgbaLen)]
+    pub fn get_composition_rgba_len(&self, index: usize) -> u32 {
+        self.inner
+            .compositions
+            .get(index)
+            .map_or(0, |c| c.rgba.len() as u32)
     }
 
     #[wasm_bindgen(js_name = getComposition)]
@@ -325,7 +391,7 @@ impl VobSubParser {
     #[wasm_bindgen(js_name = renderAtIndex)]
     pub fn render_at_index(&mut self, index: usize) -> Option<VobSubFrame> {
         self.inner
-            .render_at_index(index)
+            .render_cropped_at_index(index)
             .map(|inner| VobSubFrame { inner })
     }
 
@@ -463,7 +529,7 @@ impl DvbParser {
     #[wasm_bindgen(js_name = renderAtIndex)]
     pub fn render_at_index(&mut self, index: usize) -> Option<SubtitleFrame> {
         self.inner
-            .render_at_index(index)
+            .render_cropped_at_index(index)
             .map(|frame| SubtitleFrame {
                 inner: core::SubtitleFrame {
                     width: frame.width,
@@ -541,6 +607,19 @@ impl VobSubFrame {
     #[wasm_bindgen(js_name = getRgba)]
     pub fn get_rgba(&self) -> Uint8Array {
         Uint8Array::from(self.inner.get_rgba())
+    }
+
+    /// Pointer into WASM linear memory for zero-copy views.
+    /// Valid only while this `VobSubFrame` is alive and before any WASM memory growth.
+    #[wasm_bindgen(js_name = getRgbaPtr)]
+    pub fn get_rgba_ptr(&self) -> u32 {
+        self.inner.rgba.as_ptr() as usize as u32
+    }
+
+    /// Byte length of the RGBA buffer in WASM linear memory.
+    #[wasm_bindgen(js_name = getRgbaLen)]
+    pub fn get_rgba_len(&self) -> u32 {
+        self.inner.rgba.len() as u32
     }
 }
 
@@ -805,7 +884,7 @@ impl SubtitleRenderer {
     pub fn render_at_index(&mut self, index: usize) -> Option<RenderResult> {
         match self.format {
             Some(SubtitleFormat::Pgs) => {
-                let frame = self.pgs_parser.as_mut()?.render_at_index(index)?;
+                let frame = self.pgs_parser.as_mut()?.render_cropped_at_index(index)?;
                 let compositions = frame
                     .compositions
                     .into_iter()
@@ -825,21 +904,30 @@ impl SubtitleRenderer {
                 })
             }
             Some(SubtitleFormat::VobSub) => {
-                let frame = self.vobsub_parser.as_mut()?.render_at_index(index)?;
-                Some(RenderResult {
-                    screen_width: frame.screen_width,
-                    screen_height: frame.screen_height,
-                    compositions: vec![RenderComposition {
+                let frame = self
+                    .vobsub_parser
+                    .as_mut()?
+                    .render_cropped_at_index(index)?;
+                let compositions = if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty()
+                {
+                    vec![RenderComposition {
                         x: frame.x,
                         y: frame.y,
                         width: frame.width,
                         height: frame.height,
                         rgba: frame.rgba,
-                    }],
+                    }]
+                } else {
+                    Vec::new()
+                };
+                Some(RenderResult {
+                    screen_width: frame.screen_width,
+                    screen_height: frame.screen_height,
+                    compositions,
                 })
             }
             Some(SubtitleFormat::Dvb) => {
-                let frame = self.dvb_parser.as_mut()?.render_at_index(index)?;
+                let frame = self.dvb_parser.as_mut()?.render_cropped_at_index(index)?;
                 let compositions = frame
                     .compositions
                     .into_iter()
@@ -957,5 +1045,19 @@ impl RenderResult {
             || Uint8Array::new_with_length(0),
             |c| Uint8Array::from(&c.rgba[..]),
         )
+    }
+
+    #[wasm_bindgen(js_name = getCompositionRgbaPtr)]
+    pub fn get_composition_rgba_ptr(&self, index: usize) -> u32 {
+        self.compositions
+            .get(index)
+            .map_or(0, |c| c.rgba.as_ptr() as usize as u32)
+    }
+
+    #[wasm_bindgen(js_name = getCompositionRgbaLen)]
+    pub fn get_composition_rgba_len(&self, index: usize) -> u32 {
+        self.compositions
+            .get(index)
+            .map_or(0, |c| c.rgba.len() as u32)
     }
 }
