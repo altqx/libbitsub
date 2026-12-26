@@ -271,9 +271,9 @@ impl VobSubParser {
     }
 
     #[wasm_bindgen(js_name = loadFromMks)]
-    pub fn load_from_mks(&mut self, mks_data: &[u8]) -> Result<(), JsValue> {
+    pub fn load_from_mks(&mut self, mks_data: Vec<u8>) -> Result<(), JsValue> {
         self.inner
-            .load_from_mks(mks_data)
+            .load_from_mks_owned(mks_data)
             .map_err(|error| JsValue::from_str(&error))
     }
 
@@ -339,6 +339,11 @@ impl VobSubParser {
     #[wasm_bindgen(js_name = getCueEndTime)]
     pub fn get_cue_end_time(&mut self, index: usize) -> f64 {
         self.inner.get_cue_end_time(index)
+    }
+
+    #[wasm_bindgen(js_name = getCueEndTimes)]
+    pub fn get_cue_end_times(&mut self) -> Float64Array {
+        timestamps_to_array(self.inner.get_cue_end_times())
     }
 
     #[wasm_bindgen(js_name = getCueDuration)]
@@ -623,11 +628,11 @@ impl SubtitleRenderer {
     }
 
     #[wasm_bindgen(js_name = loadVobSubMks)]
-    pub fn load_vobsub_mks(&mut self, mks_data: &[u8]) -> Result<(), JsValue> {
+    pub fn load_vobsub_mks(&mut self, mks_data: Vec<u8>) -> Result<(), JsValue> {
         self.dispose();
         let mut parser = core::VobSubParser::new();
         parser
-            .load_from_mks(mks_data)
+            .load_from_mks_owned(mks_data)
             .map_err(|error| JsValue::from_str(&error))?;
         self.vobsub_parser = Some(parser);
         self.format = Some(SubtitleFormat::VobSub);

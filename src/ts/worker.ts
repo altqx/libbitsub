@@ -554,20 +554,33 @@ self.onmessage = async function(event) {
             }
             case 'getPgsTimestamps': {
                 const parser = pgsParsers.get(request.sessionId);
-                postResponse({ type: 'pgsTimestamps', timestamps: parser ? parser.getTimestamps() : new Float64Array(0) }, [], _id);
+                const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
+                postResponse({ type: 'pgsTimestamps', timestamps }, [timestamps.buffer], _id);
                 break;
             }
             case 'getDvbTimestamps': {
                 const parser = dvbParsers.get(request.sessionId);
-                postResponse({ type: 'dvbTimestamps', timestamps: parser ? parser.getTimestamps() : new Float64Array(0) }, [], _id);
+                const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
+                postResponse({ type: 'dvbTimestamps', timestamps }, [timestamps.buffer], _id);
                 break;
             }
             case 'getVobSubTimestamps': {
                 const parser = vobSubParsers.get(request.sessionId);
                 const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
-                const endTimestamps = new Float64Array(timestamps.length);
-                for (let i = 0; i < timestamps.length; i++) endTimestamps[i] = parser.getCueEndTime(i);
-                postResponse({ type: 'vobSubTimestamps', timestamps, endTimestamps }, [], _id);
+                const endTimestamps = parser
+                    ? (typeof parser.getCueEndTimes === 'function'
+                        ? parser.getCueEndTimes()
+                        : (() => {
+                            const ends = new Float64Array(timestamps.length);
+                            for (let i = 0; i < timestamps.length; i++) ends[i] = parser.getCueEndTime(i);
+                            return ends;
+                        })())
+                    : new Float64Array(0);
+                postResponse(
+                    { type: 'vobSubTimestamps', timestamps, endTimestamps },
+                    [timestamps.buffer, endTimestamps.buffer],
+                    _id
+                );
                 break;
             }
             case 'clearPgsCache': {
