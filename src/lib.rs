@@ -405,8 +405,8 @@ impl DvbParser {
         }
     }
 
-    pub fn parse(&mut self, data: &[u8]) -> usize {
-        self.inner.parse(data)
+    pub fn parse(&mut self, data: Vec<u8>) -> usize {
+        self.inner.parse_owned(data)
     }
 
     pub fn reset(&mut self) {
@@ -644,10 +644,10 @@ impl SubtitleRenderer {
     }
 
     #[wasm_bindgen(js_name = loadDvb)]
-    pub fn load_dvb(&mut self, data: &[u8]) -> usize {
+    pub fn load_dvb(&mut self, data: Vec<u8>) -> usize {
         self.dispose();
         let mut parser = core::DvbParser::new();
-        let count = parser.parse(data);
+        let count = parser.parse_owned(data);
         self.dvb_parser = Some(parser);
         self.format = Some(SubtitleFormat::Dvb);
         count

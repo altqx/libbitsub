@@ -203,7 +203,7 @@ impl RegionComposition {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayDefinition {
     pub version: u8,
     pub width: u16,
