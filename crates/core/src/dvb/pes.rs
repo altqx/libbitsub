@@ -150,7 +150,15 @@ pub(crate) fn scan_timed_stream_spans(
     }
 
     if data.len() >= 2 && data[0] == DV_MAGIC[0] && data[1] == DV_MAGIC[1] {
-        return scan_dv_framed_spans(data);
+        // When streaming with noise draining enabled, reject impossible DV frame
+        // lengths (> 32 MiB) so random noise containing "DV" cannot pin `pending`
+        // until the pending limit is exceeded.
+        let bogus_dv_in_noise = discard_trailing_noise
+            && data.len() >= 10
+            && u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize > 32 * 1024 * 1024;
+        if !bogus_dv_in_noise {
+            return scan_dv_framed_spans(data);
+        }
     }
 
     // Preserve a lone leading 'D' in case the next chunk completes a "DV" header.

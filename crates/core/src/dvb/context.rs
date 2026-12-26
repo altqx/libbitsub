@@ -403,7 +403,8 @@ impl DvbContext {
         };
         let bgcolor = rcs.bgcolor();
 
-        if !self.regions.contains_key(&rcs.region_id) {
+        let is_new = !self.regions.contains_key(&rcs.region_id);
+        if is_new {
             let pixels = self.alloc_pixel_buffer(pixels_needed, bgcolor);
             self.regions.insert(
                 rcs.region_id,
@@ -420,7 +421,7 @@ impl DvbContext {
             );
         }
 
-        let needs_new_buf = {
+        let needs_new_buf = !is_new && {
             let region = self.regions.get(&rcs.region_id).unwrap();
             region.width != rcs.width
                 || region.height != rcs.height
@@ -447,7 +448,7 @@ impl DvbContext {
             region.height = rcs.height;
             Some(std::mem::replace(&mut region.pixels, new_pixels))
         } else {
-            if rcs.fill_flag {
+            if !is_new && rcs.fill_flag {
                 Arc::make_mut(&mut region.pixels).fill(bgcolor);
             }
             None
