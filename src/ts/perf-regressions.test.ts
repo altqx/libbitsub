@@ -209,71 +209,55 @@ afterAll(() => {
 })
 
 describe('WASM handle .free() cleanup and parser metadata bounds', () => {
-  test('calls .free() on WASM frame, composition, and unified result handles (including mock-safe fallback)', () => {
+  test('calls .free() on WASM frame and unified result handles (including mock-safe fallback)', () => {
     let pgsFrameFreed = 0
-    let pgsCompFreed = 0
     const pgsParser = new PgsParser()
     ;(pgsParser as any).convertFrame({
       width: 10,
       height: 10,
-      compositionCount: 2,
-      getComposition: () => ({
-        width: 1,
-        height: 1,
-        x: 0,
-        y: 0,
-        getRgba: () => new Uint8Array([255, 255, 255, 255]),
-        free: () => {
-          pgsCompFreed++
-        }
-      }),
+      getCompositionCount: () => 2,
+      getCompositionWidth: () => 1,
+      getCompositionHeight: () => 1,
+      getCompositionX: () => 0,
+      getCompositionY: () => 0,
+      getCompositionRgba: () => new Uint8Array([255, 255, 255, 255]),
       free: () => {
         pgsFrameFreed++
       }
     })
     expect(pgsFrameFreed).toBe(1)
-    expect(pgsCompFreed).toBe(2)
 
     // Mock without .free() must not throw
     expect(() =>
       (pgsParser as any).convertFrame({
         width: 10,
         height: 10,
-        compositionCount: 1,
-        getComposition: () => ({
-          width: 1,
-          height: 1,
-          x: 0,
-          y: 0,
-          getRgba: () => new Uint8Array([255, 255, 255, 255])
-        })
+        getCompositionCount: () => 1,
+        getCompositionWidth: () => 1,
+        getCompositionHeight: () => 1,
+        getCompositionX: () => 0,
+        getCompositionY: () => 0,
+        getCompositionRgba: () => new Uint8Array([255, 255, 255, 255])
       })
     ).not.toThrow()
     pgsParser.dispose()
 
     let dvbFrameFreed = 0
-    let dvbCompFreed = 0
     const dvbParser = new DvbParser()
     ;(dvbParser as any).convertFrame({
       width: 10,
       height: 10,
-      compositionCount: 1,
-      getComposition: () => ({
-        width: 1,
-        height: 1,
-        x: 0,
-        y: 0,
-        getRgba: () => new Uint8Array([255, 255, 255, 255]),
-        free: () => {
-          dvbCompFreed++
-        }
-      }),
+      getCompositionCount: () => 1,
+      getCompositionWidth: () => 1,
+      getCompositionHeight: () => 1,
+      getCompositionX: () => 0,
+      getCompositionY: () => 0,
+      getCompositionRgba: () => new Uint8Array([255, 255, 255, 255]),
       free: () => {
         dvbFrameFreed++
       }
     })
     expect(dvbFrameFreed).toBe(1)
-    expect(dvbCompFreed).toBe(1)
     dvbParser.dispose()
 
     let vobFrameFreed = 0

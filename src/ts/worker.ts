@@ -247,16 +247,19 @@ function convertFrame(frame, isVobSub) {
             return { width: frame.screenWidth, height: frame.screenHeight, compositions };
         }
 
-        for (let i = 0; i < frame.compositionCount; i++) {
-            const comp = frame.getComposition(i);
-            if (!comp) continue;
-            try {
-                const rgba = comp.getRgba();
-                if (comp.width > 0 && comp.height > 0 && rgba.length === comp.width * comp.height * 4) {
-                    compositions.push({ rgba, x: comp.x, y: comp.y, width: comp.width, height: comp.height });
-                }
-            } finally {
-                freeWasm(comp);
+        const count = frame.getCompositionCount();
+        for (let i = 0; i < count; i++) {
+            const width = frame.getCompositionWidth(i);
+            const height = frame.getCompositionHeight(i);
+            const rgba = frame.getCompositionRgba(i);
+            if (width > 0 && height > 0 && rgba.length === width * height * 4) {
+                compositions.push({
+                    rgba,
+                    x: frame.getCompositionX(i),
+                    y: frame.getCompositionY(i),
+                    width,
+                    height
+                });
             }
         }
 
@@ -600,9 +603,20 @@ self.onmessage = async function(event) {
             case 'getVobSubTimestamps': {
                 const parser = vobSubParsers.get(request.sessionId);
                 const timestamps = parser ? parser.getTimestamps() : new Float64Array(0);
-                const endTimestamps = new Float64Array(timestamps.length);
-                for (let i = 0; i < timestamps.length; i++) endTimestamps[i] = parser.getCueEndTime(i);
-                postResponse({ type: 'vobSubTimestamps', timestamps, endTimestamps }, [timestamps.buffer, endTimestamps.buffer], _id);
+                const endTimestamps = parser
+                    ? (typeof parser.getCueEndTimes === 'function'
+                        ? parser.getCueEndTimes()
+                        : (() => {
+                            const ends = new Float64Array(timestamps.length);
+                            for (let i = 0; i < timestamps.length; i++) ends[i] = parser.getCueEndTime(i);
+                            return ends;
+                        })())
+                    : new Float64Array(0);
+                postResponse(
+                    { type: 'vobSubTimestamps', timestamps, endTimestamps },
+                    [timestamps.buffer, endTimestamps.buffer],
+                    _id
+                );
                 break;
             }
             case 'clearPgsCache': {

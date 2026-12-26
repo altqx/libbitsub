@@ -146,12 +146,18 @@ export class PgsParser {
   feed(data: Uint8Array): number {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
+      const previousCount = this.timestamps.length
       const added = this.parser.feed(data)
-      if (added > 0 || this.timestamps.length !== this.parser.count) {
+      if (added > 0 || previousCount !== this.parser.count) {
         // Fetch only the new entries; refetching the full history per chunk is quadratic.
-        const base = Math.min(this.timestamps.length, this.parser.count)
+        const base = Math.min(previousCount, this.parser.count)
         this.timestamps = spliceTimestamps(this.timestamps, base, this.parser.getTimestampsFrom(base))
-        this.cueMetadataCache.clear()
+        if (this.parser.count < previousCount) {
+          this.cueMetadataCache.clear()
+        } else if (previousCount > 0) {
+          // Only the previous last cue can have its endTime updated by newly appended cues.
+          this.cueMetadataCache.delete(previousCount - 1)
+        }
       }
       return added
     } catch (error) {
@@ -162,8 +168,14 @@ export class PgsParser {
   finishFeed(): number {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
+      const previousCount = this.timestamps.length
       const count = this.parser.finishFeed()
       this.timestamps = this.parser.getTimestamps()
+      if (count < previousCount) {
+        this.cueMetadataCache.clear()
+      } else if (count > previousCount && previousCount > 0) {
+        this.cueMetadataCache.delete(previousCount - 1)
+      }
       return count
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'pgs' })
@@ -292,49 +304,45 @@ export class PgsParser {
   private convertFrame(frame: SubtitleFrame): SubtitleData {
     try {
       const compositionData: SubtitleCompositionData[] = []
+      const count = frame.getCompositionCount()
 
-      for (let i = 0; i < frame.compositionCount; i++) {
-        const comp = frame.getComposition(i)
-        if (!comp) continue
+      for (let i = 0; i < count; i++) {
+        const width = frame.getCompositionWidth(i)
+        const height = frame.getCompositionHeight(i)
+        const rgba = frame.getCompositionRgba(i)
+        const expectedLength = width * height * 4
 
-        try {
-          const rgba = comp.getRgba()
-          const expectedLength = comp.width * comp.height * 4
-
-          // Validate buffer size
-          if (rgba.length !== expectedLength || comp.width === 0 || comp.height === 0) {
-            this.emitWarning(
-              createSubtitleWarning(
-                'INVALID_FRAME_DATA',
-                'Invalid PGS composition buffer dimensions during frame conversion.',
-                {
-                  format: 'pgs',
-                  details: {
-                    expectedLength,
-                    actualLength: rgba.length,
-                    width: comp.width,
-                    height: comp.height
-                  }
+        // Validate buffer size
+        if (rgba.length !== expectedLength || width === 0 || height === 0) {
+          this.emitWarning(
+            createSubtitleWarning(
+              'INVALID_FRAME_DATA',
+              'Invalid PGS composition buffer dimensions during frame conversion.',
+              {
+                format: 'pgs',
+                details: {
+                  expectedLength,
+                  actualLength: rgba.length,
+                  width,
+                  height
                 }
-              )
+              }
             )
-            continue
-          }
-
-          const trimmed = trimTransparentImageData(rgba, comp.width, comp.height)
-
-          if (!trimmed) {
-            continue
-          }
-
-          compositionData.push({
-            pixelData: trimmed.pixelData,
-            x: comp.x + trimmed.offsetX,
-            y: comp.y + trimmed.offsetY
-          })
-        } finally {
-          freeWasmHandle(comp)
+          )
+          continue
         }
+
+        const trimmed = trimTransparentImageData(rgba, width, height)
+
+        if (!trimmed) {
+          continue
+        }
+
+        compositionData.push({
+          pixelData: trimmed.pixelData,
+          x: frame.getCompositionX(i) + trimmed.offsetX,
+          y: frame.getCompositionY(i) + trimmed.offsetY
+        })
       }
 
       return {
@@ -416,13 +424,18 @@ export class DvbParser {
   feed(data: Uint8Array): number {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
+      const previousCount = this.timestamps.length
       const added = this.parser.feed(data)
-      if (added > 0 || this.timestamps.length !== this.parser.count) {
+      if (added > 0 || previousCount !== this.parser.count) {
         // A new cue can shorten the previous cue's end time, so refresh from there.
-        const base = Math.max(0, Math.min(this.timestamps.length, this.parser.count) - 1)
+        const base = Math.max(0, Math.min(previousCount, this.parser.count) - 1)
         this.timestamps = spliceTimestamps(this.timestamps, base, this.parser.getTimestampsFrom(base))
         this.endTimestamps = spliceTimestamps(this.endTimestamps, base, this.parser.getEndTimestampsFrom(base))
-        this.cueMetadataCache.clear()
+        if (this.parser.count < previousCount) {
+          this.cueMetadataCache.clear()
+        } else if (previousCount > 0) {
+          this.cueMetadataCache.delete(previousCount - 1)
+        }
       }
       return added
     } catch (error) {
@@ -437,7 +450,11 @@ export class DvbParser {
       const count = this.parser.finishFeed()
       this.timestamps = this.parser.getTimestamps()
       this.endTimestamps = this.parser.getEndTimestamps()
-      if (count !== previousCount) this.cueMetadataCache.clear()
+      if (count < previousCount) {
+        this.cueMetadataCache.clear()
+      } else if (count > previousCount && previousCount > 0) {
+        this.cueMetadataCache.delete(previousCount - 1)
+      }
       return count
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'dvb' })
@@ -543,45 +560,41 @@ export class DvbParser {
   private convertFrame(frame: SubtitleFrame): SubtitleData {
     try {
       const compositionData: SubtitleCompositionData[] = []
+      const count = frame.getCompositionCount()
 
-      for (let i = 0; i < frame.compositionCount; i++) {
-        const comp = frame.getComposition(i)
-        if (!comp) continue
+      for (let i = 0; i < count; i++) {
+        const width = frame.getCompositionWidth(i)
+        const height = frame.getCompositionHeight(i)
+        const rgba = frame.getCompositionRgba(i)
+        const expectedLength = width * height * 4
 
-        try {
-          const rgba = comp.getRgba()
-          const expectedLength = comp.width * comp.height * 4
-
-          if (rgba.length !== expectedLength || comp.width === 0 || comp.height === 0) {
-            this.emitWarning(
-              createSubtitleWarning(
-                'INVALID_FRAME_DATA',
-                'Invalid DVB composition buffer dimensions during frame conversion.',
-                {
-                  format: 'dvb',
-                  details: {
-                    expectedLength,
-                    actualLength: rgba.length,
-                    width: comp.width,
-                    height: comp.height
-                  }
+        if (rgba.length !== expectedLength || width === 0 || height === 0) {
+          this.emitWarning(
+            createSubtitleWarning(
+              'INVALID_FRAME_DATA',
+              'Invalid DVB composition buffer dimensions during frame conversion.',
+              {
+                format: 'dvb',
+                details: {
+                  expectedLength,
+                  actualLength: rgba.length,
+                  width,
+                  height
                 }
-              )
+              }
             )
-            continue
-          }
-
-          const trimmed = trimTransparentImageData(rgba, comp.width, comp.height)
-          if (!trimmed) continue
-
-          compositionData.push({
-            pixelData: trimmed.pixelData,
-            x: comp.x + trimmed.offsetX,
-            y: comp.y + trimmed.offsetY
-          })
-        } finally {
-          freeWasmHandle(comp)
+          )
+          continue
         }
+
+        const trimmed = trimTransparentImageData(rgba, width, height)
+        if (!trimmed) continue
+
+        compositionData.push({
+          pixelData: trimmed.pixelData,
+          x: frame.getCompositionX(i) + trimmed.offsetX,
+          y: frame.getCompositionY(i) + trimmed.offsetY
+        })
       }
 
       return {
