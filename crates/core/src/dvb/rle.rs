@@ -290,7 +290,9 @@ pub fn read_8bit_string(
         }
     }
 
-    if offset < src.len() {
+    if offset + 2 <= src.len() && src[offset] == 0 && src[offset + 1] == 0 {
+        offset += 2;
+    } else if offset < src.len() {
         offset += 1;
     }
     (x_pos, offset)
@@ -446,5 +448,30 @@ mod tests {
         assert_eq!(dest[0], 3);
         assert_eq!(dest[1], 4);
         assert!(consumed >= 3);
+    }
+
+    #[test]
+    fn eight_bit_full_width_consumes_two_byte_terminator_for_subsequent_rows() {
+        let mut region = [0u8; 2 * 4];
+        // Two top-field rows (y=0 and y=2), each filling exact width=2 with 0x00 0x00 + 0xF0.
+        let top_field = [
+            0x12, 0x01, 0x02, 0x00, 0x00, 0xF0, // row 0
+            0x12, 0x03, 0x04, 0x00, 0x00, 0xF0, // row 2
+        ];
+        decode_object_field(
+            &mut region,
+            2,
+            4,
+            ObjectField {
+                depth: 8,
+                x: 0,
+                y: 0,
+                data: &top_field,
+                field_index: 0,
+                non_modifying: false,
+            },
+        );
+        assert_eq!(&region[0..2], &[1, 2]);
+        assert_eq!(&region[4..6], &[3, 4]);
     }
 }
