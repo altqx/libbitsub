@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 authors = ["altqx"]
 license = "MIT"
-description = "Pure Rust parser and renderer core for graphical subtitles (PGS, VobSub, and DVB)"
+description = "Pure Rust parser, renderer, and encoder core for graphical subtitles (PGS, VobSub, MKS, and DVB)"
 readme = "README.md"
 repository = "https://github.com/altqx/libbitsub"
 keywords = ["pgs", "vobsub", "dvb", "subtitle", "rendering"]
@@ -17,7 +17,31 @@ include = [
     "/src/testfiles/*",
 ]
 
+[features]
+default = ["encode", "text", "system-fonts"]
+encode = []
+text = [
+    "encode",
+    "dep:harfrust",
+    "dep:swash",
+    "dep:fontdb",
+    "dep:unicode-bidi",
+    "dep:unicode-linebreak",
+]
+system-fonts = [
+    "text",
+    "fontdb?/std",
+    "fontdb?/fs",
+    "fontdb?/memmap",
+    "fontdb?/fontconfig",
+]
+
 [dependencies]
 byteorder = "1.5.0"
 memchr = "2.8.0"
 miniz_oxide = "0.9.1"
+harfrust = { version = "0.16", default-features = false, features = ["std"], optional = true }
+swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"], optional = true }
+fontdb = { version = "0.24", default-features = false, optional = true }
+unicode-bidi = { version = "0.3", default-features = false, optional = true }
+unicode-linebreak = { version = "0.1", optional = true }
