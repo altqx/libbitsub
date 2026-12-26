@@ -5,9 +5,9 @@ use std::collections::HashMap;
 
 use super::sub_parser::scan_subtitle_packet;
 use super::{
-    DebandConfig, ExtractedVobSub, IdxParseResult, SubtitlePacket, SubtitlePacketData,
-    VobSubPalette, VobSubTimestamp, apply_deband, decode_vobsub_rle, extract_vobsub_from_mks,
-    parse_idx, parse_subtitle_packet,
+    DebandConfig, ExtractedVobSub, IdxParseResult, MAX_VOBSUB_IMAGE_PIXELS, SubtitlePacket,
+    SubtitlePacketData, VobSubColconBand, VobSubPalette, VobSubTimestamp, apply_deband,
+    decode_vobsub_rle, extract_vobsub_from_mks, parse_idx, parse_subtitle_packet,
 };
 use crate::utils::binary_search_timestamp;
 
@@ -345,6 +345,14 @@ impl VobSubParser {
                     packet_data: SubtitlePacketData::Owned(data),
                     ..
                 }) => data.len(),
+                Some(SubtitlePacket {
+                    packet_data: SubtitlePacketData::OwnedWithColcon { data, colcon },
+                    ..
+                }) => data.len() + colcon.len() * size_of::<VobSubColconBand>(),
+                Some(SubtitlePacket {
+                    packet_data: SubtitlePacketData::SharedRangeWithColcon { colcon, .. },
+                    ..
+                }) => colcon.len() * size_of::<VobSubColconBand>(),
                 _ => 0,
             };
         if self.packet_cache_bytes + packet_bytes > MAX_PACKET_CACHE_BYTES {
@@ -401,7 +409,11 @@ impl VobSubParser {
         palette: &VobSubPalette,
         metadata: &super::VobSubMetadata,
     ) -> VobSubFrame {
-        let mut rgba = decode_vobsub_rle(packet, sub_data, palette);
+        let mut rgba = if packet.colcon_bands().is_empty() {
+            decode_vobsub_rle(packet, sub_data, palette)
+        } else {
+            decode_vobsub_rle_with_colcon(packet, sub_data, palette)
+        };
 
         // Apply debanding if enabled
         let pixel_count = packet.width as usize * packet.height as usize;
@@ -456,6 +468,315 @@ impl Default for VobSubParser {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[inline]
+fn build_vobsub_lut4(
+    color_indices: [u8; 4],
+    alpha_values: [u8; 4],
+    palette: &VobSubPalette,
+) -> [[u8; 4]; 4] {
+    let mut colors = [[0u8; 4]; 4];
+    for i in 0..4 {
+        let palette_color = palette.rgba[(color_indices[i] & 0x0F) as usize];
+        let alpha = ((alpha_values[i] as u32 * 255) / 15) as u8;
+        let bytes = palette_color.to_le_bytes();
+        colors[i] = [bytes[0], bytes[1], bytes[2], alpha];
+    }
+    colors
+}
+
+struct PreparedColconBand {
+    start_line: u16,
+    end_line: u16,
+    segments: Vec<(u16, [[u8; 4]; 4])>,
+}
+
+/// Decode VobSub 2-bit interlaced RLE applying DVD `CHG_COLCON` (`0x07`) per-(row, col) overrides.
+fn decode_vobsub_rle_with_colcon(
+    packet: &SubtitlePacket,
+    sub_data: &[u8],
+    palette: &VobSubPalette,
+) -> Vec<u8> {
+    let width = packet.width as usize;
+    let height = packet.height as usize;
+
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+
+    let Some(pixel_count) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if pixel_count > MAX_VOBSUB_IMAGE_PIXELS {
+        return Vec::new();
+    }
+    let Some(rgba_len) = pixel_count.checked_mul(4) else {
+        return Vec::new();
+    };
+
+    let mut rgba = vec![0u8; rgba_len];
+    let base_lut = build_vobsub_lut4(packet.color_indices, packet.alpha_values, palette);
+
+    let prepared_bands: Vec<PreparedColconBand> = packet
+        .colcon_bands()
+        .iter()
+        .map(|band| PreparedColconBand {
+            start_line: band.start_line,
+            end_line: band.end_line,
+            segments: band
+                .segments
+                .iter()
+                .map(|seg| {
+                    (
+                        seg.start_col,
+                        build_vobsub_lut4(seg.color_indices, seg.alpha_values, palette),
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+
+    decode_field_with_colcon(
+        packet.even_field_data(sub_data),
+        &mut rgba,
+        width,
+        height,
+        0,
+        packet.x,
+        packet.y,
+        &base_lut,
+        &prepared_bands,
+    );
+    decode_field_with_colcon(
+        packet.odd_field_data(sub_data),
+        &mut rgba,
+        width,
+        height,
+        1,
+        packet.x,
+        packet.y,
+        &base_lut,
+        &prepared_bands,
+    );
+
+    rgba
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_field_with_colcon(
+    field_data: &[u8],
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    start_line: usize,
+    packet_x: u16,
+    packet_y: u16,
+    base_lut: &[[u8; 4]; 4],
+    bands: &[PreparedColconBand],
+) {
+    let mut byte_pos = 0usize;
+    let mut nibble_pos = 0usize;
+    let mut y = start_line;
+
+    while y < height {
+        let mut x = 0usize;
+        if nibble_pos != 0 {
+            byte_pos += 1;
+            nibble_pos = 0;
+        }
+
+        let abs_y = packet_y.saturating_add(y as u16);
+        let active_band = bands
+            .iter()
+            .rev()
+            .find(|b| b.start_line <= abs_y && abs_y <= b.end_line);
+
+        if byte_pos >= field_data.len() {
+            fill_colcon_span(
+                rgba,
+                width,
+                y,
+                0,
+                width,
+                0,
+                packet_x,
+                base_lut,
+                active_band,
+            );
+            y += 2;
+            continue;
+        }
+
+        while x < width && byte_pos < field_data.len() {
+            let prev_byte_pos = byte_pos;
+            let prev_nibble_pos = nibble_pos;
+
+            let (color_idx, run_length, new_byte_pos, new_nibble_pos) =
+                read_rle_code_colcon(field_data, byte_pos, nibble_pos);
+            byte_pos = new_byte_pos;
+            nibble_pos = new_nibble_pos;
+
+            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
+                byte_pos += 1;
+                nibble_pos = 0;
+                fill_colcon_span(
+                    rgba,
+                    width,
+                    y,
+                    x,
+                    width,
+                    0,
+                    packet_x,
+                    base_lut,
+                    active_band,
+                );
+                break;
+            }
+
+            if run_length == 0 {
+                fill_colcon_span(
+                    rgba,
+                    width,
+                    y,
+                    x,
+                    width,
+                    color_idx,
+                    packet_x,
+                    base_lut,
+                    active_band,
+                );
+                x = width;
+                break;
+            }
+
+            let end_x = (x + run_length).min(width);
+            fill_colcon_span(
+                rgba,
+                width,
+                y,
+                x,
+                end_x,
+                color_idx,
+                packet_x,
+                base_lut,
+                active_band,
+            );
+            x = end_x;
+        }
+
+        if x < width {
+            fill_colcon_span(
+                rgba,
+                width,
+                y,
+                x,
+                width,
+                0,
+                packet_x,
+                base_lut,
+                active_band,
+            );
+        }
+
+        y += 2;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fill_colcon_span(
+    rgba: &mut [u8],
+    width: usize,
+    y: usize,
+    x_start: usize,
+    x_end: usize,
+    color_idx: usize,
+    packet_x: u16,
+    base_lut: &[[u8; 4]; 4],
+    active_band: Option<&PreparedColconBand>,
+) {
+    let row_base = y * width;
+    match active_band {
+        None => {
+            let color = &base_lut[color_idx];
+            for x in x_start..x_end {
+                let off = (row_base + x) * 4;
+                if off + 4 <= rgba.len() {
+                    rgba[off..off + 4].copy_from_slice(color);
+                }
+            }
+        }
+        Some(band) if band.segments.len() == 1 && band.segments[0].0 <= packet_x => {
+            let color = &band.segments[0].1[color_idx];
+            for x in x_start..x_end {
+                let off = (row_base + x) * 4;
+                if off + 4 <= rgba.len() {
+                    rgba[off..off + 4].copy_from_slice(color);
+                }
+            }
+        }
+        Some(band) => {
+            for x in x_start..x_end {
+                let abs_x = packet_x.saturating_add(x as u16);
+                let lut = band
+                    .segments
+                    .iter()
+                    .rev()
+                    .find(|(start_col, _)| *start_col <= abs_x)
+                    .map_or(base_lut, |(_, seg_lut)| seg_lut);
+                let off = (row_base + x) * 4;
+                if off + 4 <= rgba.len() {
+                    rgba[off..off + 4].copy_from_slice(&lut[color_idx]);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn read_rle_code_colcon(
+    data: &[u8],
+    mut byte_pos: usize,
+    mut nibble_pos: usize,
+) -> (usize, usize, usize, usize) {
+    let read_nibble = |data: &[u8], bp: &mut usize, np: &mut usize| -> u8 {
+        let nibble = if *bp >= data.len() {
+            0
+        } else {
+            let byte = data[*bp];
+            if *np == 0 {
+                (byte >> 4) & 0x0F
+            } else {
+                byte & 0x0F
+            }
+        };
+        if *np == 0 {
+            *np = 1;
+        } else {
+            *np = 0;
+            *bp += 1;
+        }
+        nibble
+    };
+
+    let n0 = read_nibble(data, &mut byte_pos, &mut nibble_pos) as usize;
+    if n0 >= 0x04 {
+        return (n0 & 0x03, n0 >> 2, byte_pos, nibble_pos);
+    }
+    let n1 = read_nibble(data, &mut byte_pos, &mut nibble_pos) as usize;
+    let val8 = (n0 << 4) | n1;
+    if val8 >= 0x10 {
+        return (val8 & 0x03, val8 >> 2, byte_pos, nibble_pos);
+    }
+    let n2 = read_nibble(data, &mut byte_pos, &mut nibble_pos) as usize;
+    let val12 = (val8 << 4) | n2;
+    if val12 >= 0x040 {
+        return (val12 & 0x03, val12 >> 2, byte_pos, nibble_pos);
+    }
+    let n3 = read_nibble(data, &mut byte_pos, &mut nibble_pos) as usize;
+    let val16 = (val12 << 4) | n3;
+    (val16 & 0x03, val16 >> 2, byte_pos, nibble_pos)
 }
 
 #[cfg(test)]

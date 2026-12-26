@@ -7,10 +7,44 @@ use std::ops::Range;
 
 use super::{MAX_VOBSUB_IMAGE_PIXELS, VobSubPalette};
 
+/// One horizontal `PX_CTLI` color/contrast override inside a DVD `CHG_COLCON` (`0x07`) band.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VobSubColconSegment {
+    /// Starting display column (absolute screen X, inclusive).
+    pub start_col: u16,
+    /// Replacement 4 color indices into the 16-color `.idx` palette for pixel values `[0, 1, 2, 3]`.
+    pub color_indices: [u8; 4],
+    /// Replacement 4 alpha values (`0..=15`) for pixel values `[0, 1, 2, 3]`.
+    pub alpha_values: [u8; 4],
+}
+
+/// One vertical `LN_CTLI` band inside a DVD `CHG_COLCON` (`0x07`) command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VobSubColconBand {
+    /// Starting display line (absolute screen Y, inclusive).
+    pub start_line: u16,
+    /// Ending display line (absolute screen Y, inclusive).
+    pub end_line: u16,
+    /// Horizontal column segments sorted ascending by `start_col`.
+    pub segments: Vec<VobSubColconSegment>,
+}
+
 #[derive(Debug, Clone)]
 pub enum SubtitlePacketData {
-    SharedRange { start: usize, end: usize },
+    SharedRange {
+        start: usize,
+        end: usize,
+    },
     Owned(Vec<u8>),
+    SharedRangeWithColcon {
+        start: usize,
+        end: usize,
+        colcon: Box<Vec<VobSubColconBand>>,
+    },
+    OwnedWithColcon {
+        data: Vec<u8>,
+        colcon: Box<Vec<VobSubColconBand>>,
+    },
 }
 
 /// Parsed subtitle packet from the SUB file.
@@ -43,8 +77,12 @@ pub struct SubtitlePacket {
 impl SubtitlePacket {
     fn packet_slice<'a>(&'a self, sub_data: &'a [u8]) -> &'a [u8] {
         match &self.packet_data {
-            SubtitlePacketData::SharedRange { start, end } => &sub_data[*start..*end],
-            SubtitlePacketData::Owned(data) => data,
+            SubtitlePacketData::SharedRange { start, end }
+            | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
+                &sub_data[*start..*end]
+            }
+            SubtitlePacketData::Owned(data)
+            | SubtitlePacketData::OwnedWithColcon { data, .. } => data,
         }
     }
 
@@ -56,6 +94,15 @@ impl SubtitlePacket {
     pub fn odd_field_data<'a>(&'a self, sub_data: &'a [u8]) -> &'a [u8] {
         let packet = self.packet_slice(sub_data);
         &packet[self.odd_field_range.clone()]
+    }
+
+    /// Parsed DVD `CHG_COLCON` (`0x07`) color/contrast override bands, if any.
+    pub fn colcon_bands(&self) -> &[VobSubColconBand] {
+        match &self.packet_data {
+            SubtitlePacketData::SharedRangeWithColcon { colcon, .. }
+            | SubtitlePacketData::OwnedWithColcon { colcon, .. } => colcon.as_slice(),
+            SubtitlePacketData::SharedRange { .. } | SubtitlePacketData::Owned(_) => &[],
+        }
     }
 }
 
@@ -291,8 +338,11 @@ fn parse_subtitle_data(
     pts: u32,
 ) -> Option<SubtitlePacket> {
     let data = match &packet_data {
-        SubtitlePacketData::SharedRange { start, end } => &source_data[*start..*end],
-        SubtitlePacketData::Owned(data) => data.as_slice(),
+        SubtitlePacketData::SharedRange { start, end }
+        | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => &source_data[*start..*end],
+        SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
+            data.as_slice()
+        }
     };
 
     if data.len() < 4 {
@@ -320,6 +370,7 @@ fn parse_subtitle_data(
     let mut found_stop: bool = false;
     let mut color_indices = [0u8, 1, 2, 3];
     let mut alpha_values = [0u8, 15, 15, 15];
+    let mut colcon_bands: Vec<VobSubColconBand> = Vec::new();
     let mut top_field_offset: usize = 0;
     let mut bottom_field_offset: usize = 0;
 
@@ -409,6 +460,26 @@ fn parse_subtitle_data(
                         ((data[ctrl_offset + 2] as usize) << 8) | (data[ctrl_offset + 3] as usize);
                     ctrl_offset += 4;
                 }
+                0x07 => {
+                    // CHG_COLCON: 2-byte BE parameter area size (inclusive of the 2-byte size
+                    // field itself) followed by LN_CTLI / PX_CTLI entries terminated by 0x0FFFFFFF.
+                    if ctrl_offset + 2 > end_offset {
+                        break;
+                    }
+                    let param_size =
+                        ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
+                    let param_end = if param_size >= 2 {
+                        ctrl_offset.saturating_add(param_size).min(end_offset)
+                    } else {
+                        (ctrl_offset + 2).min(end_offset)
+                    };
+                    if param_end > ctrl_offset + 2 {
+                        colcon_bands = parse_chg_colcon(&data[ctrl_offset + 2..param_end]);
+                    } else {
+                        colcon_bands.clear();
+                    }
+                    ctrl_offset = param_end;
+                }
                 0xFF => break, // End of control sequence
                 _ => {}
             }
@@ -459,6 +530,28 @@ fn parse_subtitle_data(
         0..0
     };
 
+    let packet_data = if colcon_bands.is_empty() {
+        packet_data
+    } else {
+        match packet_data {
+            SubtitlePacketData::SharedRange { start, end }
+            | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
+                SubtitlePacketData::SharedRangeWithColcon {
+                    start,
+                    end,
+                    colcon: Box::new(colcon_bands),
+                }
+            }
+            SubtitlePacketData::Owned(data)
+            | SubtitlePacketData::OwnedWithColcon { data, .. } => {
+                SubtitlePacketData::OwnedWithColcon {
+                    data,
+                    colcon: Box::new(colcon_bands),
+                }
+            }
+        }
+    };
+
     Some(SubtitlePacket {
         timestamp_ms: pts,
         duration_ms: if duration > 0 { duration } else { 5000 },
@@ -472,6 +565,81 @@ fn parse_subtitle_data(
         even_field_range,
         odd_field_range,
     })
+}
+
+/// Parse DVD `CHG_COLCON` (`0x07`) parameter body (`LN_CTLI` + `PX_CTLI` entries up to `0x0FFFFFFF`).
+fn parse_chg_colcon(params: &[u8]) -> Vec<VobSubColconBand> {
+    const MAX_COLCON_BANDS: usize = 256;
+    let mut bands = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + 4 <= params.len() && bands.len() < MAX_COLCON_BANDS {
+        let ln_ctli = u32::from_be_bytes([
+            params[pos],
+            params[pos + 1],
+            params[pos + 2],
+            params[pos + 3],
+        ]);
+        pos += 4;
+
+        // 0x0FFFFFFF terminates the LN_CTLI list.
+        if ln_ctli == 0x0FFF_FFFF {
+            break;
+        }
+
+        // DVD LN_CTLI layout (4 bytes BE):
+        // bits 31..28: 0 (reserved)
+        // bits 27..16: csln (12-bit inclusive starting display line)
+        // bits 15..12: n (4-bit count of following PX_CTLI entries, 1..=15)
+        // bits 11..0:  ctln (12-bit inclusive ending display line)
+        let start_line = ((ln_ctli >> 16) & 0x0FFF) as u16;
+        let num_changes = ((ln_ctli >> 12) & 0x0F) as usize;
+        let end_line = (ln_ctli & 0x0FFF) as u16;
+
+        let px_bytes = num_changes.saturating_mul(6);
+        if num_changes == 0 || pos.saturating_add(px_bytes) > params.len() {
+            break;
+        }
+
+        let mut segments = Vec::with_capacity(num_changes);
+        for _ in 0..num_changes {
+            // DVD PX_CTLI layout (6 bytes):
+            // bytes 0..2: u16 BE starting column (12-bit pxcl)
+            // bytes 2..4: SET_COLOR mapping [(c3<<4)|c2, (c1<<4)|c0]
+            // bytes 4..6: SET_CONTR mapping [(a3<<4)|a2, (a1<<4)|a0]
+            let start_col = u16::from_be_bytes([params[pos], params[pos + 1]]) & 0x0FFF;
+            let color_indices = [
+                params[pos + 3] & 0x0F,
+                (params[pos + 3] >> 4) & 0x0F,
+                params[pos + 2] & 0x0F,
+                (params[pos + 2] >> 4) & 0x0F,
+            ];
+            let alpha_values = [
+                params[pos + 5] & 0x0F,
+                (params[pos + 5] >> 4) & 0x0F,
+                params[pos + 4] & 0x0F,
+                (params[pos + 4] >> 4) & 0x0F,
+            ];
+            pos += 6;
+
+            segments.push(VobSubColconSegment {
+                start_col,
+                color_indices,
+                alpha_values,
+            });
+        }
+
+        if end_line >= start_line && !segments.is_empty() {
+            segments.sort_by_key(|seg| seg.start_col);
+            bands.push(VobSubColconBand {
+                start_line,
+                end_line,
+                segments,
+            });
+        }
+    }
+
+    bands
 }
 
 #[cfg(test)]
@@ -507,5 +675,88 @@ mod tests {
 
         assert_eq!(packet.color_indices, [11, 3, 13, 15]);
         assert_eq!(packet.alpha_values, [0, 13, 15, 13]);
+    }
+
+    #[test]
+    fn test_parse_chg_colcon_and_following_commands() {
+        // Build an SPU where CHG_COLCON precedes SET_DAREA + STA_DSP, and a second DCSQ sets duration.
+        let mut spu = vec![0x00, 0x00, 0x00, 0x04]; // size placeholder, dcsq_offset = 4
+        // DCSQ #1 at offset 4:
+        let dcsq1_start = spu.len();
+        spu.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // delay=0, next placeholder
+        // SET_COLOR + SET_CONTR
+        spu.extend_from_slice(&[0x03, 0x32, 0x10]);
+        spu.extend_from_slice(&[0x04, 0xFF, 0xF0]);
+        // CHG_COLCON (0x07): 1 band (lines 100..=103), 2 PX_CTLI segments (col 50 & col 70) + terminator
+        // param_size = 2 + 4 + 2*6 + 4 = 22
+        spu.push(0x07);
+        spu.extend_from_slice(&22u16.to_be_bytes());
+        let ln_ctli: u32 = (100u32 << 16) | (2u32 << 12) | 103u32;
+        spu.extend_from_slice(&ln_ctli.to_be_bytes());
+        // seg 0: col 50, colors [0, 4, 5, 6], alphas [0, 15, 15, 15]
+        spu.extend_from_slice(&50u16.to_be_bytes());
+        spu.extend_from_slice(&[0x65, 0x40, 0xFF, 0xF0]);
+        // seg 1: col 70, colors [0, 7, 8, 9], alphas [0, 15, 12, 8]
+        spu.extend_from_slice(&70u16.to_be_bytes());
+        spu.extend_from_slice(&[0x98, 0x70, 0x8C, 0xF0]);
+        // terminator
+        spu.extend_from_slice(&0x0FFF_FFFFu32.to_be_bytes());
+        // SET_DAREA: x=50..=89 (w=40), y=100..=107 (h=8)
+        let (x1, x2, y1, y2) = (50u16, 89u16, 100u16, 107u16);
+        spu.extend_from_slice(&[
+            0x05,
+            (x1 >> 4) as u8,
+            (((x1 & 0xF) << 4) | (x2 >> 8)) as u8,
+            (x2 & 0xFF) as u8,
+            (y1 >> 4) as u8,
+            (((y1 & 0xF) << 4) | (y2 >> 8)) as u8,
+            (y2 & 0xFF) as u8,
+        ]);
+        spu.extend_from_slice(&[0x01, 0xFF]); // STA_DSP, CMD_END
+        let dcsq2_start = spu.len();
+        spu[dcsq1_start + 2..dcsq1_start + 4].copy_from_slice(&(dcsq2_start as u16).to_be_bytes());
+        // DCSQ #2: delay=88 (~1001ms), self-ref, STP_DSP, CMD_END
+        spu.extend_from_slice(&88u16.to_be_bytes());
+        spu.extend_from_slice(&(dcsq2_start as u16).to_be_bytes());
+        spu.extend_from_slice(&[0x02, 0xFF]);
+        let total = spu.len() as u16;
+        spu[0..2].copy_from_slice(&total.to_be_bytes());
+
+        let packet = parse_subtitle_data(SubtitlePacketData::Owned(spu.clone()), &spu, 1000)
+            .expect("packet should parse");
+        assert_eq!(packet.x, 50);
+        assert_eq!(packet.y, 100);
+        assert_eq!(packet.width, 40);
+        assert_eq!(packet.height, 8);
+        assert_eq!(packet.duration_ms, (88 * 1024) / 90);
+        assert_eq!(packet.colcon_bands().len(), 1);
+        let band = &packet.colcon_bands()[0];
+        assert_eq!(band.start_line, 100);
+        assert_eq!(band.end_line, 103);
+        assert_eq!(band.segments.len(), 2);
+        assert_eq!(band.segments[0].start_col, 50);
+        assert_eq!(band.segments[0].color_indices, [0, 4, 5, 6]);
+        assert_eq!(band.segments[1].start_col, 70);
+        assert_eq!(band.segments[1].color_indices, [0, 7, 8, 9]);
+        assert_eq!(band.segments[1].alpha_values, [0, 15, 12, 8]);
+    }
+
+    #[test]
+    fn test_parse_malformed_chg_colcon_skips_safely() {
+        // param_size = 6 with junk bytes (no terminator), followed by SET_COLOR + STA_DSP + CMD_END
+        let mut spu = vec![
+            0x00, 0x00, 0x00, 0x04, // size, dcsq=4
+            0x00, 0x00, 0x00, 0x04, // delay=0, self-ref
+            0x07, 0x00, 0x06, 0x12, 0x34, 0x56, 0x78, // CHG_COLCON size=6 (2 + 4 bytes)
+            0x03, 0xBA, 0x98, // SET_COLOR after CHG_COLCON must still parse!
+            0x01, 0xFF,
+        ];
+        let total = spu.len() as u16;
+        spu[0..2].copy_from_slice(&total.to_be_bytes());
+
+        let packet = parse_subtitle_data(SubtitlePacketData::Owned(spu.clone()), &spu, 0)
+            .expect("packet with malformed CHG_COLCON should still parse");
+        assert_eq!(packet.color_indices, [8, 9, 10, 11]);
+        assert!(packet.colcon_bands().is_empty());
     }
 }
