@@ -18,6 +18,7 @@ export type {
   SubtitleRenderedFrameData,
   SubtitleCueBounds,
   SubtitleCueMetadata,
+  SubtitleCueMetadataOptions,
   SubtitleData,
   SubtitleDiagnosticDetailValue,
   SubtitleDiagnosticErrorCode,

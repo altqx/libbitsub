@@ -13,6 +13,8 @@
 //!   and `\p<scale>` vector drawing spans).
 //! - Vector drawing path parser (`parse_ass_drawing`) supporting `m`, `n`, `l`, `b`, `s`, `p`, `c`.
 
+use std::borrow::Cow;
+
 use crate::encode::EncodeError;
 use crate::text::ir::{
     AnimatedTransform, AssColor, BorderStyle, ClipShape, ClipSpec, DrawingCommand, EmbeddedFont,
@@ -334,9 +336,9 @@ pub fn parse_ass_drawing(input: &str) -> Vec<DrawingCommand> {
     commands
 }
 
-fn normalize_newlines(input: &str) -> String {
+fn normalize_newlines(input: &str) -> Cow<'_, str> {
     if !input.contains('\r') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -350,7 +352,7 @@ fn normalize_newlines(input: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1012,20 +1014,24 @@ fn parse_ass_dialogue_text(text: &str, event: &mut TimedTextEvent) {
     let mut buf = String::new();
     let bytes = text.as_bytes();
     let mut pos = 0;
+    let mut no_more_close_brace = false;
 
     while pos < bytes.len() {
         match bytes[pos] {
             b'{' => {
-                if let Some(close_rel) = text[pos + 1..].find('}') {
-                    flush_ass_buffer(&mut buf, &state, &mut event.spans);
-                    let block = &text[pos + 1..pos + 1 + close_rel];
-                    parse_override_block(block, event, &mut state);
-                    pos = pos + 1 + close_rel + 1;
-                } else {
-                    // Unclosed `{`: fail-open and keep as literal text.
-                    buf.push('{');
-                    pos += 1;
+                if !no_more_close_brace {
+                    if let Some(close_rel) = text[pos + 1..].find('}') {
+                        flush_ass_buffer(&mut buf, &state, &mut event.spans);
+                        let block = &text[pos + 1..pos + 1 + close_rel];
+                        parse_override_block(block, event, &mut state);
+                        pos = pos + 1 + close_rel + 1;
+                        continue;
+                    }
+                    no_more_close_brace = true;
                 }
+                // Unclosed `{`: fail-open and keep as literal text.
+                buf.push('{');
+                pos += 1;
             }
             b'\\' if state.drawing_scale == 0 && pos + 1 < bytes.len() => {
                 match bytes[pos + 1] {
@@ -2452,5 +2458,23 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(10,20,300,400,500,2500
                 DrawingCommand::LineTo(30.5, 40.25),
             ]
         );
+    }
+
+    #[test]
+    fn handles_many_unclosed_braces_in_linear_time() {
+        let tail = "{".repeat(30_000);
+        let ass = format!(
+            "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{{\\b1}}ok{tail}\n"
+        );
+        let doc = parse_ass(&ass).unwrap();
+        assert_eq!(doc.events.len(), 1);
+        assert_eq!(doc.events[0].spans.len(), 1);
+        assert_eq!(
+            doc.events[0].spans[0].content,
+            SpanContent::Text(format!("ok{tail}"))
+        );
+        assert!(doc.events[0].spans[0]
+            .overrides
+            .contains(&OverrideOp::Bold(700)));
     }
 }

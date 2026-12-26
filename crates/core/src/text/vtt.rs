@@ -13,6 +13,7 @@
 //!   `<[HH:]MM:SS.mmm>` (populating `StyledSpan.reveal_offset_ms`), and character
 //!   references (`&amp;`, `&lt;`, `&gt;`, `&lrm;`, `&rlm;`, `&nbsp;`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::encode::EncodeError;
@@ -147,9 +148,9 @@ fn is_valid_webvtt_header(line: &str) -> bool {
     }
 }
 
-fn normalize_newlines(input: &str) -> String {
+fn normalize_newlines(input: &str) -> Cow<'_, str> {
     if !input.contains('\r') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -163,7 +164,7 @@ fn normalize_newlines(input: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -641,49 +642,64 @@ fn parse_vtt_payload(
         let mut text_buf = String::new();
         let bytes = line.as_bytes();
         let mut pos = 0;
+        let mut next_gt: Option<usize> = None;
+        let mut no_more_gt = false;
 
         while pos < bytes.len() {
             match bytes[pos] {
                 b'<' => {
-                    if let Some(close_rel) = line[pos + 1..].find('>') {
-                        let inner = &line[pos + 1..pos + 1 + close_rel];
-                        let next_pos = pos + 1 + close_rel + 1;
+                    if !no_more_gt {
+                        let close_abs = match next_gt {
+                            Some(idx) if idx > pos => Some(idx),
+                            _ => {
+                                let found = line[pos + 1..].find('>').map(|rel| pos + 1 + rel);
+                                next_gt = found;
+                                if found.is_none() {
+                                    no_more_gt = true;
+                                }
+                                found
+                            }
+                        };
+                        if let Some(close_abs) = close_abs {
+                            let inner = &line[pos + 1..close_abs];
+                            let next_pos = close_abs + 1;
 
-                        if !inner.contains('<') {
-                            // Intra-cue timestamp tag: `<HH:MM:SS.mmm>` or `<MM:SS.mmm>`.
-                            if inner
-                                .as_bytes()
-                                .first()
-                                .is_some_and(|b| b.is_ascii_digit())
-                            {
-                                if let Some(ts_ms) = parse_vtt_timestamp(inner) {
+                            if !inner.contains('<') {
+                                // Intra-cue timestamp tag: `<HH:MM:SS.mmm>` or `<MM:SS.mmm>`.
+                                if inner
+                                    .as_bytes()
+                                    .first()
+                                    .is_some_and(|b| b.is_ascii_digit())
+                                {
+                                    if let Some(ts_ms) = parse_vtt_timestamp(inner) {
+                                        flush_vtt_text(
+                                            &mut text_buf,
+                                            &stack,
+                                            reveal_offset_ms,
+                                            &mut spans,
+                                        );
+                                        reveal_offset_ms = Some(ts_ms.saturating_sub(cue_start_ms));
+                                        pos = next_pos;
+                                        continue;
+                                    }
+                                }
+
+                                if let Some(tag_action) = parse_vtt_tag(inner, class_styles) {
                                     flush_vtt_text(
                                         &mut text_buf,
                                         &stack,
                                         reveal_offset_ms,
                                         &mut spans,
                                     );
-                                    reveal_offset_ms = Some(ts_ms.saturating_sub(cue_start_ms));
+                                    match tag_action {
+                                        VttTagAction::Open(frame) => stack.push(frame),
+                                        VttTagAction::Close(tag_name) => {
+                                            pop_vtt_tag(&mut stack, &tag_name)
+                                        }
+                                    }
                                     pos = next_pos;
                                     continue;
                                 }
-                            }
-
-                            if let Some(tag_action) = parse_vtt_tag(inner, class_styles) {
-                                flush_vtt_text(
-                                    &mut text_buf,
-                                    &stack,
-                                    reveal_offset_ms,
-                                    &mut spans,
-                                );
-                                match tag_action {
-                                    VttTagAction::Open(frame) => stack.push(frame),
-                                    VttTagAction::Close(tag_name) => {
-                                        pop_vtt_tag(&mut stack, &tag_name)
-                                    }
-                                }
-                                pos = next_pos;
-                                continue;
                             }
                         }
                     }
@@ -914,10 +930,9 @@ fn resolve_vtt_classes(
 }
 
 fn decode_vtt_entity(s: &str) -> Option<(usize, char)> {
-    let semi = s.find(';')?;
-    if semi > 12 {
-        return None;
-    }
+    let bytes = s.as_bytes();
+    let max_end = bytes.len().min(13);
+    let semi = bytes[..max_end].iter().position(|&b| b == b';')?;
     let name = &s[1..semi];
     let ch = match name {
         "amp" => '&',
@@ -1243,5 +1258,33 @@ WEBVTT
         let doc = parse_vtt("WEBVTT").unwrap();
         assert_eq!(doc.format, TextFormat::Vtt);
         assert!(doc.events.is_empty());
+    }
+
+    #[test]
+    fn handles_many_unclosed_tags_and_entities_in_linear_time() {
+        let lts = "<".repeat(30_000);
+        let vtt = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<b>hi</b>{lts}\n");
+        let doc = parse_vtt(&vtt).unwrap();
+        let combined: String = doc.events[0]
+            .spans
+            .iter()
+            .filter_map(|s| match &s.content {
+                SpanContent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(combined, format!("hi{lts}"));
+
+        // Trailing `>` after many `<` also stays linear.
+        let trailing_gt = format!("{}>", "<".repeat(30_000));
+        let vtt2 = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{trailing_gt}\n");
+        let doc2 = parse_vtt(&vtt2).unwrap();
+        assert_eq!(doc2.events[0].spans[0].content, SpanContent::Text(trailing_gt));
+
+        // Many `&` without `;` stay linear too.
+        let amps = "&".repeat(30_000);
+        let vtt3 = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{amps}\n");
+        let doc3 = parse_vtt(&vtt3).unwrap();
+        assert_eq!(doc3.events[0].spans[0].content, SpanContent::Text(amps));
     }
 }

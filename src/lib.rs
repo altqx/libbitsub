@@ -16,11 +16,7 @@ pub fn init() {
 }
 
 fn timestamps_to_array(timestamps: Vec<f64>) -> Float64Array {
-    let arr = Float64Array::new_with_length(timestamps.len() as u32);
-    for (index, timestamp) in timestamps.into_iter().enumerate() {
-        arr.set_index(index as u32, timestamp);
-    }
-    arr
+    Float64Array::from(timestamps.as_slice())
 }
 
 /// PGS subtitle parser and renderer exposed to JavaScript.
@@ -709,6 +705,25 @@ impl SubtitleRenderer {
             return -1.0;
         }
         (end_time - start_time).max(0.0)
+    }
+
+    #[wasm_bindgen(js_name = getCueCompositionCount)]
+    pub fn get_cue_composition_count(&self, index: usize) -> u32 {
+        match self.format {
+            Some(SubtitleFormat::Pgs) => self
+                .pgs_parser
+                .as_ref()
+                .map_or(0, |p| p.get_cue_composition_count(index)),
+            Some(SubtitleFormat::VobSub) => self
+                .vobsub_parser
+                .as_ref()
+                .map_or(0, |p| u32::from(index < p.count())),
+            Some(SubtitleFormat::Dvb) => self
+                .dvb_parser
+                .as_ref()
+                .map_or(0, |p| p.get_cue_composition_count(index)),
+            None => 0,
+        }
     }
 
     #[wasm_bindgen(getter)]

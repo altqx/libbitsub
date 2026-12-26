@@ -49,12 +49,7 @@ export type SubtitleDiagnosticErrorCode =
 
 /** Stable diagnostic warning code. */
 export type SubtitleDiagnosticWarningCode =
-  | 'BAD_IDX'
-  | 'INVALID_FRAME_DATA'
-  | 'INVALID_SUBTITLE_DATA'
-  | 'MISSING_PALETTE'
-  | 'RANGE_FALLBACK'
-  | 'WORKER_FALLBACK'
+  'BAD_IDX' | 'INVALID_FRAME_DATA' | 'INVALID_SUBTITLE_DATA' | 'MISSING_PALETTE' | 'RANGE_FALLBACK' | 'WORKER_FALLBACK'
 
 /** Strategy used to fetch a subtitle asset. */
 export type AssetFetchStrategy = 'memory' | 'stream' | 'range-chunks' | 'basic'
@@ -142,10 +137,7 @@ export interface SubtitleRenderedFrameData {
 
 /** Canvas target accepted by toCanvas(). */
 export type SubtitleFrameCanvasTarget =
-  | HTMLCanvasElement
-  | OffscreenCanvas
-  | CanvasRenderingContext2D
-  | OffscreenCanvasRenderingContext2D
+  HTMLCanvasElement | OffscreenCanvas | CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 
 /** Options for drawing a rendered frame onto a canvas. */
 export interface SubtitleFrameCanvasOptions extends SubtitleFrameRenderOptions {
@@ -171,6 +163,16 @@ export interface SubtitleCueBounds {
   y: number
   width: number
   height: number
+}
+
+/** Options for querying cue metadata. */
+export interface SubtitleCueMetadataOptions {
+  /**
+   * When `false`, skip pixel decoding when the cue is not already cached and
+   * return header-level timing/composition metadata (`bounds: null` if uncached).
+   * Defaults to `true` for full trimmed pixel bounds.
+   */
+  includeBounds?: boolean
 }
 
 /** Indexed cue timing and placement metadata. */
@@ -222,7 +224,9 @@ export interface OpenedSubtitles {
     options?: SubtitleFrameRenderOptions
   ): SubtitleRenderedFrameData | undefined
   /** Get cue metadata for a specific cue index. */
-  getCueMetadata(index: number): SubtitleCueMetadata | null
+  getCueMetadata(index: number, options?: SubtitleCueMetadataOptions): SubtitleCueMetadata | null
+  /** Get the cue end time in milliseconds without decoding pixels. */
+  getCueEndTime?(index: number): number
   /** Get the latest non-fatal render issue. */
   getLastRenderIssue(): string | null
   /** Clear parser-side caches. */
