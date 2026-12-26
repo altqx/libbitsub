@@ -375,10 +375,11 @@ pub fn quantize_rgba(
     }
 
     // 4D Median-Cut in RGBA space for visible pixels.
-    let items: Vec<WeightedRgba> = hist
+    let mut items: Vec<WeightedRgba> = hist
         .into_iter()
         .map(|([r, g, b, a], weight)| WeightedRgba { r, g, b, a, weight })
         .collect();
+    items.sort_unstable_by_key(|c| (c.r, c.g, c.b, c.a));
     let visible_colors = median_cut_rgba(items, max_visible);
     palette.extend_from_slice(&visible_colors);
 
@@ -495,10 +496,11 @@ pub fn build_global_vobsub_palette(cues: &[EncodeCue]) -> [[u8; 3]; 16] {
     // or all 16 if `[0,0,0]` is not needed separately).
     let has_black = hist.contains_key(&[0, 0, 0]);
     let target = if has_black { 16 } else { 15 };
-    let items: Vec<WeightedRgb> = hist
+    let mut items: Vec<WeightedRgb> = hist
         .into_iter()
         .map(|([r, g, b], weight)| WeightedRgb { r, g, b, weight })
         .collect();
+    items.sort_unstable_by_key(|c| (c.r, c.g, c.b));
     let colors = median_cut_rgb(items, target);
 
     if has_black {
@@ -588,7 +590,7 @@ fn solve_3_visible_vobsub_entries(
 
     // Run 4D Median-Cut on the quantized (RGB, alpha4*17) pairs to get 3 clusters, then snap
     // each centroid to the nearest (global_palette_idx, alpha4).
-    let items: Vec<WeightedRgba> = pairs
+    let mut items: Vec<WeightedRgba> = pairs
         .iter()
         .map(|(&(gi, a4), &w)| {
             let rgb = global_palette[gi as usize];
@@ -601,6 +603,7 @@ fn solve_3_visible_vobsub_entries(
             }
         })
         .collect();
+    items.sort_unstable_by_key(|c| (c.r, c.g, c.b, c.a));
 
     let centroids = median_cut_rgba(items, 3);
     let mut chosen: Vec<(u8, u8)> = Vec::with_capacity(3);
@@ -615,7 +618,7 @@ fn solve_3_visible_vobsub_entries(
     // Fill any remaining slots with highest-weight unselected pairs.
     if chosen.len() < 3 {
         let mut by_weight: Vec<((u8, u8), u64)> = pairs.into_iter().collect();
-        by_weight.sort_by(|a, b| b.1.cmp(&a.1));
+        by_weight.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for (pair, _) in by_weight {
             if chosen.len() == 3 {
                 break;
