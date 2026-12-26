@@ -5,11 +5,12 @@
 //! cues, 2048-byte MPEG-2 Program Stream (PS) `.sub` sectors, v7 `.idx` index files,
 //! and stripped Matroska `S_VOBSUB` `CodecPrivate` + raw SPU tracks.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use super::{
-    ColconBand, DitherMode, EncodeCue, EncodeError, TimelineMode, build_global_vobsub_palette,
-    composite_regions_to_rgba, flatten_timeline, quantize_vobsub_cue,
+    ColconBand, DitherMode, EncodeCue, EncodeError, EncodeRegion, PixelBuffer, TimelineMode,
+    build_global_vobsub_palette, composite_regions_to_rgba, flatten_timeline, quantize_vobsub_cue,
 };
 
 /// Default maximum SPU payload size (`u16::MAX - 9 = 65,526` bytes) for safe
@@ -164,16 +165,29 @@ pub fn encode_vobsub_raw_track(
 
     let mut packets = Vec::with_capacity(normalized.len());
     for cue in &normalized {
-        let Some(merged) = composite_regions_to_rgba(
-            &cue.regions,
-            options.screen_width,
-            options.screen_height,
-        ) else {
+        let Some((x, y, width, height, rgba)) = (if cue.regions.len() == 1 {
+            prepare_single_region_bitmap(
+                &cue.regions[0],
+                options.screen_width,
+                options.screen_height,
+                options.even_height,
+            )?
+        } else {
+            match composite_regions_to_rgba(
+                &cue.regions,
+                options.screen_width,
+                options.screen_height,
+            ) {
+                Some(merged) => Some(prepare_cue_bitmap(
+                    merged,
+                    options.screen_height,
+                    options.even_height,
+                )?),
+                None => None,
+            }
+        }) else {
             continue;
         };
-
-        let (x, y, width, height, rgba) =
-            prepare_cue_bitmap(&merged, options.screen_height, options.even_height)?;
         let duration_ms = cue.end_ms.saturating_sub(cue.start_ms).max(1);
 
         let quantized = quantize_vobsub_cue(
@@ -257,17 +271,147 @@ fn validate_options(options: &VobSubEncodeOptions) -> Result<(), EncodeError> {
     Ok(())
 }
 
-/// Apply optional even-height padding (including `height == 1 -> 2`) while staying inside canvas.
-fn prepare_cue_bitmap(
-    region: &super::EncodeRegion,
+/// Zero-copy / single-allocation fast path for a single-region VobSub cue:
+/// finds tight non-transparent bounds directly on `region.pixels`, borrows the RGBA slice
+/// with zero allocation when already tight and even-height-compliant, or performs a single
+/// combined crop + even-height-pad + indexed-expansion copy.
+fn prepare_single_region_bitmap(
+    region: &EncodeRegion,
+    screen_width: u16,
     screen_height: u16,
     even_height: bool,
-) -> Result<(u16, u16, u16, u16, Vec<u8>), EncodeError> {
+) -> Result<Option<(u16, u16, u16, u16, Cow<'_, [u8]>)>, EncodeError> {
+    let w = region.width as usize;
+    let h = region.height as usize;
+    if w == 0 || h == 0 {
+        return Ok(None);
+    }
+
+    let eff_w = w.min((screen_width as usize).saturating_sub(region.x as usize));
+    let eff_h = h.min((screen_height as usize).saturating_sub(region.y as usize));
+    if eff_w == 0 || eff_h == 0 {
+        return Ok(None);
+    }
+
+    let mut min_x = eff_w;
+    let mut min_y = eff_h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+
+    match &region.pixels {
+        PixelBuffer::Rgba(buf) => {
+            for y in 0..eff_h {
+                let row = &buf[y * w * 4..(y * w + eff_w) * 4];
+                for x in 0..eff_w {
+                    if row[x * 4 + 3] != 0 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+        }
+        PixelBuffer::Indexed { indices, palette } => {
+            for y in 0..eff_h {
+                let row = &indices[y * w..y * w + eff_w];
+                for (x, &idx) in row.iter().enumerate() {
+                    if palette.get(idx as usize).is_some_and(|c| c[3] != 0) {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+        }
+    }
+
+    if min_x > max_x || min_y > max_y {
+        return Ok(None);
+    }
+
+    let new_w = (max_x - min_x + 1) as u16;
+    let new_h = (max_y - min_y + 1) as u16;
+    let x = (region.x + min_x as u16).min(4095);
+    let mut y = region.y + min_y as u16;
+    let mut height = new_h;
+    let mut pad_top = false;
+
+    if even_height && (height == 1 || height % 2 == 1) {
+        if (y as u32) + (height as u32) < screen_height as u32 {
+            height += 1;
+        } else if y > 0 {
+            pad_top = true;
+            y -= 1;
+            height += 1;
+        } else if screen_height < 2 {
+            return Err(EncodeError::InvalidDimensions {
+                width: new_w,
+                height: screen_height,
+                reason: "even_height requires screen_height >= 2".to_string(),
+            });
+        }
+    }
+    y = y.min(4095);
+
+    // Zero-copy fast path: already RGBA, already tightly bounded, and no padding required.
+    if let PixelBuffer::Rgba(buf) = &region.pixels {
+        if min_x == 0
+            && min_y == 0
+            && new_w == region.width
+            && new_h == region.height
+            && height == new_h
+            && !pad_top
+        {
+            return Ok(Some((x, y, new_w, height, Cow::Borrowed(buf.as_slice()))));
+        }
+    }
+
+    let out_w = new_w as usize;
+    let row_bytes = out_w * 4;
+    let dst_row_offset = usize::from(pad_top);
+    let mut out = vec![0u8; row_bytes * height as usize];
+
+    match &region.pixels {
+        PixelBuffer::Rgba(buf) => {
+            for sy in min_y..=max_y {
+                let src_start = (sy * w + min_x) * 4;
+                let dst_start = (dst_row_offset + (sy - min_y)) * row_bytes;
+                out[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&buf[src_start..src_start + row_bytes]);
+            }
+        }
+        PixelBuffer::Indexed { indices, palette } => {
+            for sy in min_y..=max_y {
+                let dst_row = (dst_row_offset + (sy - min_y)) * row_bytes;
+                let src_row = &indices[sy * w + min_x..sy * w + min_x + out_w];
+                for (dx, &idx) in src_row.iter().enumerate() {
+                    let color = palette.get(idx as usize).copied().unwrap_or([0, 0, 0, 0]);
+                    let d_off = dst_row + dx * 4;
+                    out[d_off..d_off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+
+    Ok(Some((x, y, new_w, height, Cow::Owned(out))))
+}
+
+/// Apply optional even-height padding (including `height == 1 -> 2`) while staying inside canvas.
+fn prepare_cue_bitmap(
+    region: EncodeRegion,
+    screen_height: u16,
+    even_height: bool,
+) -> Result<(u16, u16, u16, u16, Cow<'static, [u8]>), EncodeError> {
     let mut x = region.x;
     let mut y = region.y;
     let width = region.width;
     let mut height = region.height;
-    let mut rgba = region.pixels.to_rgba();
+    let mut rgba = match region.pixels {
+        PixelBuffer::Rgba(buf) => buf,
+        PixelBuffer::Indexed { .. } => region.pixels.to_rgba(),
+    };
 
     if even_height && (height == 1 || height % 2 == 1) {
         let row_bytes = width as usize * 4;
@@ -294,7 +438,7 @@ fn prepare_cue_bitmap(
     // Ensure 12-bit inclusive coordinates stay valid.
     x = x.min(4095);
     y = y.min(4095);
-    Ok((x, y, width, height, rgba))
+    Ok((x, y, width, height, Cow::Owned(rgba)))
 }
 
 /// Encode one interlaced field (even lines `start_row = 0` or odd lines `start_row = 1`)
@@ -1113,5 +1257,63 @@ mod tests {
         assert_eq!(spu[dcsq2 - 2], 0x00);
         assert_eq!(spu[dcsq2 - 1], 0xFF);
         assert!(raw.packets[0].forced);
+    }
+
+    #[test]
+    fn single_region_zero_copy_and_trimmed_paths_roundtrip_exact() {
+        // 1. Already tightly cropped even-height RGBA (borrows with zero copy!).
+        let tight_rgba = solid_rgba(24, 8, [255, 255, 255, 255]);
+        let tight_region = EncodeRegion::from_rgba(40, 300, 24, 8, tight_rgba.clone());
+        let (_, _, w, h, borrowed) =
+            prepare_single_region_bitmap(&tight_region, 720, 480, true)
+                .unwrap()
+                .unwrap();
+        assert_eq!((w, h), (24, 8));
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+
+        // 2. Region with transparent margins + odd visible height (single combined crop+pad).
+        let mut padded_rgba = vec![0u8; 20 * 10 * 4];
+        for y in 2..7usize {
+            for x in 3..15usize {
+                let off = (y * 20 + x) * 4;
+                padded_rgba[off..off + 4].copy_from_slice(&[255, 220, 0, 255]);
+            }
+        }
+        let cue_padded = EncodeCue::new(
+            1000,
+            2500,
+            vec![EncodeRegion::from_rgba(100, 200, 20, 10, padded_rgba)],
+        );
+
+        // 3. Fully transparent single region is skipped cleanly.
+        let cue_empty = EncodeCue::new(
+            3000,
+            4000,
+            vec![EncodeRegion::from_rgba(0, 0, 16, 16, vec![0u8; 16 * 16 * 4])],
+        );
+
+        let encoded = encode_vobsub(
+            &[
+                EncodeCue::new(0, 800, vec![tight_region]),
+                cue_padded,
+                cue_empty,
+            ],
+            VobSubEncodeOptions::default(),
+        )
+        .expect("vobsub single-region encode");
+
+        let mut parser = VobSubParser::new();
+        parser.load_from_data(&encoded.idx, encoded.sub);
+        parser.set_deband_enabled(false);
+        assert_eq!(parser.count(), 2);
+
+        let f0 = parser.render_at_index(0).expect("tight cue renders");
+        assert_eq!((f0.x, f0.y, f0.width, f0.height), (40, 300, 24, 8));
+        assert_eq!(f0.rgba, tight_rgba);
+
+        let f1 = parser.render_at_index(1).expect("trimmed odd-height cue renders");
+        assert_eq!((f1.x, f1.y, f1.width, f1.height), (103, 202, 12, 6)); // 5px trimmed + 1 even pad
+        assert_eq!(&f1.rgba[0..4], &[255, 220, 0, 255]);
+        assert_eq!(f1.rgba[(5 * 12) * 4 + 3], 0); // padded bottom row is transparent
     }
 }
