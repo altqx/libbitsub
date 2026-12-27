@@ -1,5 +1,3 @@
-//! DVB CLUT defaults, CDS parsing, and YCbCr→RGBA conversion.
-
 use std::sync::OnceLock;
 
 use crate::utils::{rgb_to_rgba, ycbcr_to_rgba};
@@ -100,7 +98,6 @@ impl Clut {
         }
     }
 
-    /// Return cached default CLUT entries for the requested bit depth.
     pub(crate) fn default_entries_for_depth(depth: u8) -> &'static [u32] {
         static DEFAULT_CLUT: OnceLock<Clut> = OnceLock::new();
         DEFAULT_CLUT

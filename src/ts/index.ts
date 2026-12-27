@@ -1,8 +1,3 @@
-/**
- * libbitsub TypeScript modules barrel export.
- */
-
-// Types
 export type {
   AssetFetchStrategy,
   AutoSubtitleSource,
@@ -53,7 +48,6 @@ export type {
 
 export { SubtitleDiagnosticError, createSubtitleDiagnosticError, normalizeSubtitleError } from './diagnostics'
 
-// WASM management
 export {
   initWasm,
   isWasmInitialized,
@@ -64,10 +58,8 @@ export {
   type WasmVariant
 } from './wasm'
 
-// Worker management
 export { isWorkerAvailable, isWorkerReady, getOrCreateWorker, sendToWorker, warmup, ready } from './worker'
 
-// Utilities
 export {
   binarySearchTimestamp,
   convertFrameData,
@@ -88,16 +80,12 @@ export {
   type RangeProbeResult
 } from './range-loader'
 
-// Frame export helpers
 export { renderFrameData, toBlob, toCanvas, toImageBitmap } from './frame-export'
 
-// Parsers
 export { PgsParser, DvbParser, VobSubParserLowLevel, UnifiedSubtitleParser, openSubtitles } from './parsers'
 
-// Renderers
 export { PgsRenderer, DvbRenderer, VobSubRenderer, createAutoSubtitleRenderer } from './renderers'
 
-// GPU renderers (advanced use)
 export { WebGPURenderer, isWebGPUSupported } from './webgpu-renderer'
 export { WebGL2Renderer, isWebGL2Supported } from './webgl2-renderer'
 

@@ -6,7 +6,6 @@ import { getSubtitleBounds } from './utils'
 
 const originalImageData = globalThis.ImageData
 
-/** Reference pixel-by-pixel Porter-Duff source-over oracle matching the original implementation. */
 function referenceRenderFrameData(frame: SubtitleData, crop: SubtitleFrameCropMode): Uint8ClampedArray | null {
   const bounds = getSubtitleBounds(frame)
   if (!bounds && crop === 'bounds') return null
@@ -75,7 +74,6 @@ function makePatternImageData(width: number, height: number, seed: number): Imag
     data[i] = s & 0xff
     data[i + 1] = (s >>> 8) & 0xff
     data[i + 2] = (s >>> 16) & 0xff
-    // Exercise alpha = 0 (with non-zero RGB!), alpha = 255, and semi-transparent 1..254
     data[i + 3] = mode === 0 ? 0 : mode === 1 ? 255 : 1 + ((s >>> 20) % 254)
   }
   return new ImageData(data, width, height)
@@ -175,7 +173,6 @@ describe('renderFrameData bit-exact fast paths', () => {
       ]
     }
     assertBitExact(frame, 'screen')
-    // Also test negative coords in bounds mode with overlapping region
     const negBounds: SubtitleData = {
       width: 100,
       height: 80,

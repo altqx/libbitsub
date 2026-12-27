@@ -38,7 +38,6 @@ const data = (index: number): SubtitleData =>
     ]
   }) as SubtitleData
 
-// Use real canvas/backend selection and presentation paths, with deterministic decoded cues.
 let subtitleGate: Promise<void> | null = null
 
 class StartupRenderer extends PgsRenderer {
@@ -52,8 +51,10 @@ class StartupRenderer extends PgsRenderer {
   protected findCurrentIndex(time: number): number {
     return time < 2 ? Math.floor(time) : -1
   }
-  protected renderAtIndex(index: number): SubtitleData | null {
-    return data(index)
+  protected getRenderOutcome(
+    index: number
+  ): { status: 'ready'; data: SubtitleData } | { status: 'empty' } | { status: 'pending' } {
+    return { status: 'ready', data: data(index) }
   }
   tick(): void {
     ;(this as any).renderSynchronizedFrame({ mediaTime: this.video.currentTime, presentedFrames: null })
@@ -69,7 +70,6 @@ function deferred() {
   return { promise, resolve, reject }
 }
 async function settle() {
-  // Flush backend continuations started through the fire-and-forget selection path.
   await new Promise<void>((resolve) => setTimeout(resolve, 0))
 }
 function video(paused = true): HTMLVideoElement {
@@ -120,9 +120,7 @@ afterEach(() => {
 })
 const mocks: Array<{ mockRestore(): void }> = []
 beforeEach(() => {
-  // Earlier suites can cache an unavailable WebGL2 context. This fixture
-  // supplies GPU backends explicitly, independent of that browser probe.
-  mocks.push(spyOn(webgl2, 'isWebGL2Supported').mockReturnValue(true))
+  webgl2.resetWebGL2SupportCacheForTests()
 })
 function mockRestore() {
   mocks.splice(0).forEach((m) => m.mockRestore())
@@ -164,7 +162,10 @@ function backendMocks(kind: 'webgpu' | 'webgl2', gate: ReturnType<typeof deferre
   mocks.push(clear, destroy)
   return { canvas, destroy, clear, live }
 }
-afterAll(() => Object.assign(globalThis, saved))
+afterAll(() => {
+  Object.assign(globalThis, saved)
+  webgl2.resetWebGL2SupportCacheForTests()
+})
 describe('graphics backend startup', () => {
   for (const kind of ['webgpu', 'webgl2'] as const)
     test(`${kind} constructor failure falls back and redraws the paused cue`, async () => {
@@ -295,13 +296,12 @@ describe('graphics backend startup', () => {
         return data(0)
       })
       class PendingRenderer extends StartupRenderer {
-        protected renderAtIndex(index: number): any {
-          if (decoded) return data(index)
+        protected getRenderOutcome(
+          index: number
+        ): { status: 'ready'; data: SubtitleData } | { status: 'empty' } | { status: 'pending' } {
+          if (decoded) return { status: 'ready', data: data(index) }
           this.watchPendingRender(index, pending)
-          return undefined
-        }
-        protected isPendingRender(): boolean {
-          return !decoded
+          return { status: 'pending' }
         }
       }
       const renderer = new PendingRenderer({ video: video(), backend: kind, offscreenRender: false })

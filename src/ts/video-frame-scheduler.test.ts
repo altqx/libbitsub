@@ -413,7 +413,6 @@ describe('VideoFrameScheduler watchdog', () => {
       expect(scheduler.mode).toBe('animation-frame')
       expect(timers.size).toBe(0)
       scheduler.stop()
-      // A fresh frame scheduler also cancels its production timer on stop.
       const fresh = new VideoFrameScheduler(f.video, true, () => {}, f.animationFrames.scheduler)
       globalThis.clearTimeout = ((handle: number) => {
         cancelled.push(handle)
@@ -591,23 +590,19 @@ describe('VideoFrameScheduler idle suspension and healthy watchdog disarm', () =
     expect(f.animationFrames.callbacks.size).toBe(0)
     expect(f.getRafRequests()).toBe(0)
 
-    // Resume playback
     f.video.paused = false
     f.fire('play')
     expect(f.animationFrames.callbacks.size).toBe(1)
     expect(f.getRafRequests()).toBe(1)
 
-    // Pause suspends rAF immediately
     f.video.paused = true
     f.fire('pause')
     expect(f.animationFrames.callbacks.size).toBe(0)
 
-    // Resume via 'playing'
     f.video.paused = false
     f.fire('playing')
     expect(f.animationFrames.callbacks.size).toBe(1)
 
-    // Ended suspends rAF immediately
     f.video.ended = true
     f.fire('ended')
     expect(f.animationFrames.callbacks.size).toBe(0)
@@ -622,26 +617,22 @@ describe('VideoFrameScheduler idle suspension and healthy watchdog disarm', () =
     const f = createEventedVideoFixture({ frameAware: true, paused: true })
     f.scheduler.start()
 
-    // Paused: zero RVFC or watchdog timers armed
     expect(f.frames.size).toBe(0)
     expect(f.timers.size).toBe(0)
     expect(f.getTimerRequests()).toBe(0)
 
-    // Play arms RVFC and initial watchdog
     f.video.paused = false
     f.fire('play')
     expect(f.frames.size).toBe(1)
     expect(f.timers.size).toBe(1)
     expect(f.getTimerRequests()).toBe(1)
 
-    // First healthy RVFC frame disarms the watchdog completely
     f.video.currentTime = 0.04
     f.frame(0.04)
     expect(f.ticks).toEqual([0.04])
     expect(f.frames.size).toBe(1)
     expect(f.timers.size).toBe(0)
 
-    // Subsequent healthy frames never re-arm the watchdog
     for (let i = 0; i < 10; i++) {
       f.video.currentTime += 0.04
       f.frame()
@@ -649,7 +640,6 @@ describe('VideoFrameScheduler idle suspension and healthy watchdog disarm', () =
     expect(f.timers.size).toBe(0)
     expect(f.getTimerRequests()).toBe(1)
 
-    // Seek while playing re-arms watchdog, and a stalled RVFC still falls back
     f.fire('seeked')
     expect(f.timers.size).toBe(1)
     for (let i = 0; i < 4; i++) f.sample()
@@ -657,7 +647,6 @@ describe('VideoFrameScheduler idle suspension and healthy watchdog disarm', () =
     expect(f.timers.size).toBe(0)
     expect(f.animationFrames.callbacks.size).toBe(1)
 
-    // Pausing after fallback suspends rAF cleanly
     f.video.paused = true
     f.fire('pause')
     expect(f.animationFrames.callbacks.size).toBe(0)

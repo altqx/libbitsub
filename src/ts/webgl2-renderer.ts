@@ -1,17 +1,14 @@
 import type { SubtitleCompositionData } from './types'
 
-// GLSL ES 3.00 Vertex Shader
-// Uses gl_VertexID to generate unit-quad positions without a vertex buffer
-const VERTEX_SHADER_SRC = /* glsl */ `#version 300 es
+const VERTEX_SHADER_SRC = `#version 300 es
 
 uniform vec2 u_resolution;
-uniform vec4 u_destRect; // x, y, w, h in pixels
-uniform vec2 u_uvScale;  // activeW / capW, activeH / capH
+uniform vec4 u_destRect;
+uniform vec2 u_uvScale;
 
 out vec2 v_texCoord;
 
 void main() {
-  // Generate unit-square positions for two-triangle quad (CCW)
   vec2 unitPos;
   if (gl_VertexID == 0) unitPos = vec2(0.0, 0.0);
   else if (gl_VertexID == 1) unitPos = vec2(1.0, 0.0);
@@ -22,36 +19,32 @@ void main() {
 
   v_texCoord = unitPos * u_uvScale;
 
-  // Convert pixel position to clip space
   vec2 pixelPos = u_destRect.xy + unitPos * u_destRect.zw;
   vec2 clipPos = (pixelPos / u_resolution) * 2.0 - 1.0;
-  clipPos.y = -clipPos.y; // Flip Y for canvas coordinates
+  clipPos.y = -clipPos.y;
 
   gl_Position = vec4(clipPos, 0.0, 1.0);
 }
 `
 
-// GLSL ES 3.00 Fragment Shader - sample RGBA texture clamped to active sub-rect
-const FRAGMENT_SHADER_SRC = /* glsl */ `#version 300 es
+const FRAGMENT_SHADER_SRC = `#version 300 es
 precision highp float;
 
 uniform sampler2D u_texture;
 uniform float u_opacity;
-uniform vec4 u_uvBounds; // minU, minV, maxU, maxV (half-texel inset within pooled texture)
+uniform vec4 u_uvBounds;
 
 in vec2 v_texCoord;
 out vec4 outColor;
 
 void main() {
-  // Clamp to active sub-rect texel centers so LINEAR filtering never bleeds stale texels.
   vec2 uv = clamp(v_texCoord, u_uvBounds.xy, u_uvBounds.zw);
-  // Texture is pre-multiplied alpha; output as-is for premultiplied blending
   outColor = texture(u_texture, uv) * u_opacity;
 }
 `
 
 const MAX_POOLED_SLOTS = 8
-const SHRINK_MIN_PIXELS = 1024 * 1024 // 4 MiB RGBA threshold before reclaiming oversized pooled textures
+const SHRINK_MIN_PIXELS = 1024 * 1024
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
 
 function nextPooledDim(needed: number, maxDim = Number.POSITIVE_INFINITY): number {
@@ -121,20 +114,13 @@ interface TextureInfo {
   texture: WebGLTexture
   capacityWidth: number
   capacityHeight: number
-  /** Active uploaded dimensions for the cached sourceData. */
   width: number
   height: number
-  /** Reference to the last uploaded source pixel data – used to skip redundant upload. */
   sourceData: Uint8ClampedArray | null
 }
 
-/** Cached result of the WebGL2 support check (null = not yet tested). */
 let _webgl2Supported: boolean | null = null
 
-/**
- * Check if WebGL2 is supported in the current browser.
- * Result is cached after the first call.
- */
 export function isWebGL2Supported(): boolean {
   if (_webgl2Supported !== null) return _webgl2Supported
   if (typeof document === 'undefined') return (_webgl2Supported = false)
@@ -147,17 +133,15 @@ export function isWebGL2Supported(): boolean {
   return _webgl2Supported
 }
 
-/**
- * WebGL2-based subtitle renderer.
- * Uploads RGBA bitmap data to GPU textures and renders textured quads.
- * Uses premultiplied alpha blending to match WebGPU renderer output.
- */
+export function resetWebGL2SupportCacheForTests(): void {
+  _webgl2Supported = null
+}
+
 export class WebGL2Renderer {
   private gl: WebGL2RenderingContext | null = null
   private program: WebGLProgram | null = null
   private vao: WebGLVertexArrayObject | null = null
 
-  // Cached uniform locations
   private uResolution: WebGLUniformLocation | null = null
   private uDestRect: WebGLUniformLocation | null = null
   private uUvScale: WebGLUniformLocation | null = null
@@ -165,7 +149,6 @@ export class WebGL2Renderer {
   private uTexture: WebGLUniformLocation | null = null
   private uOpacity: WebGLUniformLocation | null = null
 
-  // Texture pool for compositions (indexed by slot)
   private textures: (TextureInfo | undefined)[] = []
   private premulScratch: Uint8Array | null = null
   private _useUnpackPremultiply = false
@@ -179,13 +162,7 @@ export class WebGL2Renderer {
   private _width = 0
   private _height = 0
 
-  /**
-   * Initialize the WebGL2 renderer.
-   * Kept async for API parity with WebGPURenderer, but WebGL2 init is synchronous.
-   */
-  async init(): Promise<void> {
-    // No-op – actual init happens in setCanvas once we have a canvas element.
-  }
+  async init(): Promise<void> {}
 
   private _detachContextListeners(): void {
     if (!this._canvas || typeof this._canvas.removeEventListener !== 'function') return
@@ -200,7 +177,6 @@ export class WebGL2Renderer {
   }
 
   private _initGLState(gl: WebGL2RenderingContext, width: number, height: number): void {
-    // Compile and link shader program
     const vertShader = this._compileShader(gl.VERTEX_SHADER, VERTEX_SHADER_SRC)
     const fragShader = this._compileShader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)
 
@@ -223,7 +199,6 @@ export class WebGL2Renderer {
     this.program = program
     gl.useProgram(program)
 
-    // Cache uniform locations
     this.uResolution = gl.getUniformLocation(program, 'u_resolution')
     this.uDestRect = gl.getUniformLocation(program, 'u_destRect')
     this.uUvScale = gl.getUniformLocation(program, 'u_uvScale')
@@ -231,11 +206,9 @@ export class WebGL2Renderer {
     this.uTexture = gl.getUniformLocation(program, 'u_texture')
     this.uOpacity = gl.getUniformLocation(program, 'u_opacity')
 
-    // VAO (required in WebGL2 even without vertex attributes)
     this.vao = gl.createVertexArray()
     gl.bindVertexArray(this.vao)
 
-    // Query max texture size if supported so pooled rounding never exceeds hardware limits.
     if (typeof gl.getParameter === 'function' && typeof gl.MAX_TEXTURE_SIZE === 'number') {
       const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE)
       if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) {
@@ -243,12 +216,10 @@ export class WebGL2Renderer {
       }
     }
 
-    // Set initial state
     gl.uniform2f(this.uResolution, width, height)
     gl.uniform1i(this.uTexture, 0)
     gl.uniform1f(this.uOpacity, 1)
 
-    // Let WebGL premultiply alpha natively on upload when pixelStorei is available.
     this._useUnpackPremultiply =
       typeof gl.pixelStorei === 'function' && typeof gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL === 'number'
     if (this._useUnpackPremultiply) {
@@ -258,7 +229,6 @@ export class WebGL2Renderer {
       }
     }
 
-    // Premultiplied alpha blending: src=ONE, dst=ONE_MINUS_SRC_ALPHA
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 
@@ -273,9 +243,6 @@ export class WebGL2Renderer {
     return false
   }
 
-  /**
-   * Configure the canvas for WebGL2 rendering.
-   */
   async setCanvas(canvas: HTMLCanvasElement, width: number, height: number): Promise<void> {
     this._detachContextListeners()
     this._canvas = canvas
@@ -304,7 +271,6 @@ export class WebGL2Renderer {
       this._onContextLost = (event: Event) => {
         if (typeof event?.preventDefault === 'function') event.preventDefault()
         this._contextLost = true
-        // Discard stale GPU handles immediately; WebGL context loss invalidates all objects.
         this.textures = []
         this.premulScratch = null
         this.program = null
@@ -347,9 +313,6 @@ export class WebGL2Renderer {
     return shader
   }
 
-  /**
-   * Update canvas dimensions.
-   */
   updateSize(width: number, height: number): void {
     if (!this.gl || !this._canvas || width <= 0 || height <= 0 || this._isContextLost()) return
     if (
@@ -382,7 +345,6 @@ export class WebGL2Renderer {
       const fits = existing.capacityWidth >= width && existing.capacityHeight >= height
       const existingPixels = existing.capacityWidth * existing.capacityHeight
       const neededPixels = width * height
-      // Only reclaim if the pooled texture is huge and >4x oversized for the current cue.
       shrink = existingPixels > SHRINK_MIN_PIXELS && existingPixels > neededPixels * 4
       if (fits && !shrink) {
         return existing
@@ -390,7 +352,6 @@ export class WebGL2Renderer {
       gl.deleteTexture(existing.texture)
     }
 
-    // Grow monotonically on both axes so width/height fluctuations don't thrash reallocation.
     const targetW = nextPooledDim(width, this._maxTextureSize)
     const targetH = nextPooledDim(height, this._maxTextureSize)
     const capacityWidth = existing && !shrink ? Math.max(existing.capacityWidth, targetW) : targetW
@@ -403,7 +364,6 @@ export class WebGL2Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    // Allocate storage at pooled capacity
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, capacityWidth, capacityHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
 
     const info: TextureInfo = {
@@ -427,9 +387,6 @@ export class WebGL2Renderer {
       : this.premulScratch.subarray(0, byteLength)
   }
 
-  /**
-   * Render subtitle compositions to the canvas.
-   */
   render(
     compositions: SubtitleCompositionData[],
     screenWidth: number,
@@ -462,7 +419,6 @@ export class WebGL2Renderer {
       const info = this._ensureTexture(i, width, height)
       gl.bindTexture(gl.TEXTURE_2D, info.texture)
 
-      // Only re-upload if the source ImageData buffer or dimensions changed
       if (info.sourceData !== data || info.width !== width || info.height !== height) {
         if (this._useUnpackPremultiply) {
           if (typeof ImageData !== 'undefined' && pixelData instanceof ImageData) {
@@ -490,7 +446,6 @@ export class WebGL2Renderer {
       gl.uniform2f(this.uUvScale, width * invCapW, height * invCapH)
       gl.uniform4f(this.uUvBounds, minU, minV, maxU, maxV)
 
-      // Calculate scaled position and size (mirrors WebGPU renderer maths)
       const scaledWidth = width * scaleX
       const scaledHeight = height * scaleY
       const adjustedX = x * scaleX + shiftX
@@ -498,11 +453,9 @@ export class WebGL2Renderer {
 
       gl.uniform4f(this.uDestRect, adjustedX, adjustedY, scaledWidth, scaledHeight)
 
-      // Draw 6 vertices for the two-triangle quad
       gl.drawArrays(gl.TRIANGLES, 0, 6)
     }
 
-    // Retain up to MAX_POOLED_SLOTS textures across 2<->1 composition oscillations; free excess slots.
     const keepSlots = Math.max(compositions.length, MAX_POOLED_SLOTS)
     if (this.textures.length > keepSlots) {
       for (let i = keepSlots; i < this.textures.length; i++) {
@@ -513,19 +466,12 @@ export class WebGL2Renderer {
     }
   }
 
-  /**
-   * Clear the canvas.
-   */
   clear(): void {
     if (!this.gl || this._isContextLost()) return
     this.gl.clearColor(0, 0, 0, 0)
     this.gl.clear(this.gl.COLOR_BUFFER_BIT)
   }
 
-  /**
-   * Read back the current framebuffer as straight (non-premultiplied) RGBA.
-   * Intended for visual-regression / golden-image tests.
-   */
   readPixels(): { data: Uint8ClampedArray; width: number; height: number } {
     if (!this.gl || !this._canvas) {
       return { data: new Uint8ClampedArray(0), width: 0, height: 0 }
@@ -547,7 +493,6 @@ export class WebGL2Renderer {
       data.set(raw.subarray(srcOffset, srcOffset + rowBytes), dstOffset)
     }
 
-    // Convert premultiplied framebuffer samples back to straight alpha.
     for (let i = 0; i < data.length; i += 4) {
       const a = data[i + 3]
       if (a > 0 && a < 255) {
@@ -561,16 +506,10 @@ export class WebGL2Renderer {
     return { data, width, height }
   }
 
-  /**
-   * Check if renderer is initialized.
-   */
   get initialized(): boolean {
     return this._initialized
   }
 
-  /**
-   * Destroy all GPU resources.
-   */
   destroy(): void {
     this._detachContextListeners()
     const gl = this.gl

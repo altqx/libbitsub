@@ -37,7 +37,6 @@ describe('compatibility fixtures', () => {
         objectWidth: 4,
         objectHeight: 2
       })
-      // PCS width/height sit after PG header (2) + pts(4) + dts(4) + type(1) + size(2) = 13
       const width = (sup[13]! << 8) | sup[14]!
       const height = (sup[15]! << 8) | sup[16]!
       expect(width).toBe(size.width)

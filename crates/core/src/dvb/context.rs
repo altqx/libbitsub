@@ -1,5 +1,3 @@
-//! Stateful DVB composition buffer (regions, CLUTs, objects, page).
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,18 +12,19 @@ use super::segment::{
 use super::{DEFAULT_SCREEN_HEIGHT, DEFAULT_SCREEN_WIDTH, MAX_DVB_BITMAP_PIXELS};
 use crate::utils::{palette_alpha_nonzero_table, scan_indexed_opaque_bounds};
 
-/// Object references kept per region (duplicates are coalesced).
 const MAX_REGION_OBJECTS: usize = 256;
-/// Placements decoded per object across all regions.
 const MAX_OBJECT_PLACEMENTS: usize = 256;
-/// Maximum number of region pixel buffers retained in the scratch pool.
 const MAX_SCRATCH_BUFFERS: usize = 4;
-/// Maximum capacity (in bytes) of an individual recycled region buffer.
 const MAX_SCRATCH_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum total pixels composed in a single output frame.
 pub(crate) const MAX_FRAME_PIXELS: usize = 16_777_216;
-/// Maximum number of region compositions emitted in a single output frame.
 pub(crate) const MAX_FRAME_COMPOSITIONS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegionObjectPlacement {
+    object_id: u16,
+    x: u16,
+    y: u16,
+}
 
 #[derive(Debug, Clone)]
 struct Region {
@@ -35,10 +34,8 @@ struct Region {
     depth: u8,
     clut_id: u8,
     bgcolor: u8,
-    /// Shared with cue snapshots; copied on write when snapshot-shared,
-    /// or mutated in place with zero copy during lazy context replay.
     pixels: Arc<Vec<u8>>,
-    objects: Vec<(u16, u16, u16)>, // object_id, x, y
+    objects: Vec<RegionObjectPlacement>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,8 +71,6 @@ struct RegionSnapshot {
     palette: Vec<u32>,
 }
 
-/// Expand indexed pixel bytes into packed RGBA bytes using a 256-entry stack LUT
-/// (eliminating per-pixel bounds checks).
 #[inline]
 fn expand_indexed_to_rgba(pixels: &[u8], palette: &[u32]) -> Vec<u8> {
     let mut lut = [0u32; 256];
@@ -104,8 +99,6 @@ fn expand_indexed_to_rgba(pixels: &[u8], palette: &[u32]) -> Vec<u8> {
     rgba
 }
 
-/// Expand a cropped sub-rectangle of an indexed pixel buffer into packed RGBA bytes
-/// using a 256-entry stack LUT (eliminating per-pixel bounds checks).
 #[inline]
 fn expand_indexed_cropped_to_rgba(
     pixels: &[u8],
@@ -261,8 +254,6 @@ impl DvbContext {
         self.scratch_buffers.clear();
     }
 
-    /// Reset composition state while keeping recycled pixel buffers for the
-    /// next epoch replay (avoids repeated heap allocations across seeks).
     pub(crate) fn reset_keeping_scratch(&mut self) {
         self.recycle_regions();
         self.cluts.clear();
@@ -325,8 +316,6 @@ impl DvbContext {
         saw_eds.then(|| self.compose_cue(pts_ms))
     }
 
-    /// Apply all segments of a single ES/PES payload up to EDS or end without
-    /// building a `CueSnapshot`. Returns `true` if `END_OF_DISPLAY_SET` was seen.
     pub(crate) fn apply_payload_segments(&mut self, payload: &[u8]) -> bool {
         let data = normalize_es_payload(payload);
         let mut offset = 0usize;
@@ -388,8 +377,6 @@ impl DvbContext {
         saw_eds
     }
 
-    /// Compose the current page directly into an RGBA `DvbFrame` without
-    /// cloning region planes or palettes.
     pub(crate) fn compose_frame(&self) -> Option<DvbFrame> {
         let page = self.page.as_ref()?;
         if page.regions.is_empty() {
@@ -453,8 +440,6 @@ impl DvbContext {
         }
     }
 
-    /// Compose the current page directly into a tightly-cropped RGBA `DvbFrame`
-    /// by scanning each region's 1-byte indexed plane before RGBA expansion.
     pub(crate) fn compose_frame_cropped(&self) -> Option<DvbFrame> {
         let page = self.page.as_ref()?;
         if page.regions.is_empty() {
@@ -538,8 +523,6 @@ impl DvbContext {
         }
     }
 
-    /// Compose the current page directly into pre-indexed `EncodeRegion`s without
-    /// expanding pixels to 32-bit RGBA.
     #[cfg(feature = "encode")]
     pub(crate) fn compose_indexed(&self) -> Option<Vec<crate::encode::EncodeRegion>> {
         let page = self.page.as_ref()?;
@@ -586,7 +569,6 @@ impl DvbContext {
             let pal_len = clut_entries.len();
             let palette: Vec<[u8; 4]> = clut_entries.iter().map(|&c| c.to_le_bytes()).collect();
             let src = &region.pixels[..pixel_count];
-            // Ensure every index is in-bounds for `palette` (matching `compose_frame()` fallback).
             let indices = if pal_len >= 256 {
                 src.to_vec()
             } else {
@@ -623,7 +605,6 @@ impl DvbContext {
             return;
         }
 
-        // The pixel budget applies to all regions together, not each one.
         let other_pixels: usize = self
             .regions
             .iter()
@@ -674,10 +655,9 @@ impl DvbContext {
 
         let region = self.regions.get_mut(&rcs.region_id).unwrap();
 
-        // Drop old object placements for this region.
-        for (object_id, _, _) in &region.objects {
-            if let Some(list) = self.object_placements.get_mut(object_id) {
-                list.retain(|placement| placement.region_id != rcs.region_id);
+        for placed in &region.objects {
+            if let Some(list) = self.object_placements.get_mut(&placed.object_id) {
+                list.retain(|existing| existing.region_id != rcs.region_id);
             }
         }
 
@@ -703,17 +683,24 @@ impl DvbContext {
             if region.objects.len() >= MAX_REGION_OBJECTS {
                 break;
             }
-            let placement = (object.object_id, object.x, object.y);
+            let placement = RegionObjectPlacement {
+                object_id: object.object_id,
+                x: object.x,
+                y: object.y,
+            };
             if region.objects.contains(&placement) {
                 continue;
             }
             region.objects.push(placement);
-            let placements = self.object_placements.entry(object.object_id).or_default();
+            let placements = self
+                .object_placements
+                .entry(placement.object_id)
+                .or_default();
             if placements.len() < MAX_OBJECT_PLACEMENTS {
                 placements.push(ObjectPlacement {
                     region_id: rcs.region_id,
-                    x: object.x,
-                    y: object.y,
+                    x: placement.x,
+                    y: placement.y,
                 });
             }
         }
@@ -852,7 +839,6 @@ impl DvbContext {
                 _ => break,
             };
 
-            // A plane only the context holds is newly retained by this cue.
             if Arc::strong_count(&region.pixels) == 1 {
                 retained_bytes += region.pixels.len();
             }
@@ -970,7 +956,6 @@ mod tests {
         assert!(context.regions.contains_key(&1));
         assert!(!context.regions.contains_key(&2));
 
-        // Resizing the existing region does not count its old size twice.
         context.apply_region(region(1, 4096, 4095, Vec::new()));
         assert_eq!(context.regions[&1].pixels.len(), 4096 * 4095);
     }
@@ -998,12 +983,10 @@ mod tests {
         let first = context.compose_cue(0);
         assert!(first.retained_bytes > 1024 * 1024);
 
-        // An end-of-display-set with no changes does not copy the region.
         let repeat = context.compose_cue(1000);
         assert!(repeat.retained_bytes < 4096);
         assert_eq!(Arc::strong_count(&context.regions[&1].pixels), 3);
 
-        // Modifying the region copies it once and charges the new plane.
         let mut fill = region(1, 1024, 1024, Vec::new());
         fill.fill_flag = true;
         fill.region_level_8 = 5;
@@ -1042,7 +1025,7 @@ mod tests {
             out
         };
 
-        let w = 97usize; // intentionally non-multiple of 8 to test u64 chunk remainders
+        let w = 97usize;
         let h = 43usize;
         let cases: Vec<(&str, Vec<u8>, Option<(u16, u16, u16, u16)>)> = vec![
             ("empty", vec![0u8; w * h], None),

@@ -1,13 +1,10 @@
-//! DVB object pixel-string RLE decoding (2/4/8-bit).
+const MAX_2BIT_TOKEN_BITS: u32 = 16;
+const MAX_4BIT_TOKEN_BITS: u32 = 20;
 
 struct BitReader<'a> {
     data: &'a [u8],
-    /// Next unread byte index in `data`.
     byte_idx: usize,
-    /// Left-aligned (MSB-first) bit buffer; top `bit_count` bits are valid,
-    /// and all lower `(64 - bit_count)` bits are guaranteed zero.
     buf: u64,
-    /// Number of valid bits currently buffered in `buf` (0..=64).
     bit_count: u32,
 }
 
@@ -57,7 +54,6 @@ impl<'a> BitReader<'a> {
             .saturating_add(self.bit_count as usize)
     }
 
-    /// Consume `n` bits (1..=32) when the caller already ensured `self.bit_count >= n`.
     #[inline(always)]
     fn take_unchecked(&mut self, n: u32) -> u32 {
         let val = (self.buf >> (64 - n)) as u32;
@@ -87,8 +83,6 @@ impl<'a> BitReader<'a> {
 
     #[inline(always)]
     fn byte_pos(&self) -> usize {
-        // Consumed bits = byte_idx * 8 - bit_count.
-        // ceil((byte_idx * 8 - bit_count) / 8) == byte_idx - (bit_count / 8).
         self.byte_idx - (self.bit_count as usize >> 3)
     }
 }
@@ -167,11 +161,10 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
     }
 
     while x_pos < width {
-        if reader.bit_count < 16 {
+        if reader.bit_count < MAX_2BIT_TOKEN_BITS {
             reader.refill();
         }
-        // Hot register loop: max token length in 2-bit RLE is 16 bits.
-        while x_pos < width && reader.bit_count >= 16 {
+        while x_pos < width && reader.bit_count >= MAX_2BIT_TOKEN_BITS {
             let bits = reader.take_unchecked(2) as usize;
             if bits != 0 {
                 if !(NON_MOD && bits == 1) {
@@ -234,11 +227,10 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
             break;
         }
         reader.refill();
-        if reader.bit_count >= 16 {
+        if reader.bit_count >= MAX_2BIT_TOKEN_BITS {
             continue;
         }
 
-        // Tail / truncated fallback with exact per-field bounds checks.
         if reader.bits_left() < 2 {
             break;
         }
@@ -349,11 +341,10 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
     }
 
     while x_pos < width {
-        if reader.bit_count < 20 {
+        if reader.bit_count < MAX_4BIT_TOKEN_BITS {
             reader.refill();
         }
-        // Hot register loop: max token length in 4-bit RLE is 20 bits.
-        while x_pos < width && reader.bit_count >= 20 {
+        while x_pos < width && reader.bit_count >= MAX_4BIT_TOKEN_BITS {
             let bits = reader.take_unchecked(4) as usize;
             if bits != 0 {
                 if !(NON_MOD && bits == 1) {
@@ -420,11 +411,10 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
             break;
         }
         reader.refill();
-        if reader.bit_count >= 20 {
+        if reader.bit_count >= MAX_4BIT_TOKEN_BITS {
             continue;
         }
 
-        // Tail / truncated fallback with exact per-field bounds checks.
         if reader.bits_left() < 4 {
             break;
         }
@@ -691,7 +681,6 @@ mod tests {
     #[test]
     fn eight_bit_single_pixels_and_end() {
         let mut dest = [0u8; 8];
-        // pixels 3, 4, then end-of-string (0x00 0x00)
         let src = [0x03, 0x04, 0x00, 0x00];
         let (x, consumed) = read_8bit_string(&mut dest, &src, false, 0);
         assert_eq!(x, 2);
@@ -703,10 +692,9 @@ mod tests {
     #[test]
     fn eight_bit_full_width_consumes_two_byte_terminator_for_subsequent_rows() {
         let mut region = [0u8; 2 * 4];
-        // Two top-field rows (y=0 and y=2), each filling exact width=2 with 0x00 0x00 + 0xF0.
         let top_field = [
-            0x12, 0x01, 0x02, 0x00, 0x00, 0xF0, // row 0
-            0x12, 0x03, 0x04, 0x00, 0x00, 0xF0, // row 2
+            0x12, 0x01, 0x02, 0x00, 0x00, 0xF0,
+            0x12, 0x03, 0x04, 0x00, 0x00, 0xF0,
         ];
         decode_object_field(
             &mut region,
@@ -894,7 +882,6 @@ mod tests {
 
     #[test]
     fn buffered_bitreader_matches_reference_for_2bit_and_4bit_all_opcodes_and_truncations() {
-        // Pseudo-random bitstream exercising all literal/run opcodes and boundary refills.
         let mut data = Vec::with_capacity(96);
         let mut s = 0x5EED_CAFE_1234_5678u64;
         for _ in 0..96 {
@@ -903,7 +890,6 @@ mod tests {
             s ^= s << 17;
             data.push((s & 0xFF) as u8);
         }
-        // Append explicit end markers too.
         data.extend_from_slice(&[0x00, 0x00]);
 
         let map2 = [0x00u8, 0x05, 0x0A, 0x0F];

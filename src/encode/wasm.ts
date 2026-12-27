@@ -1,9 +1,3 @@
-/**
- * Modern-only WASM loader for `libbitsub/encode` (`pkg-encode/libbitsub_encode`).
- *
- * Supports Browser (`fetch` / streaming instantiate), Bun, and Node (`file://` disk read fallback).
- */
-
 export type EncodeWasmModule = typeof import('../../pkg-encode/libbitsub_encode')
 
 let encodeWasmModule: EncodeWasmModule | null = null
@@ -18,10 +12,6 @@ export function getCompiledEncodeWasmModule(): WebAssembly.Module | null {
   return compiledEncodeWasmModule
 }
 
-/**
- * Cache a compiled `WebAssembly.Module` (e.g. returned from an initialized encode worker)
- * so subsequent worker spawns or `AbortSignal` respawns instantiate directly from it.
- */
 export function setCompiledEncodeWasmModule(module: WebAssembly.Module): void {
   compiledEncodeWasmModule = module
 }

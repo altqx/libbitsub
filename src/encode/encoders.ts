@@ -1,8 +1,3 @@
-/**
- * High-level stateful encoders, one-shot async encoders, text/ASS rasterization engine,
- * and cross-format subtitle transcoders for `libbitsub/encode`.
- */
-
 import type { OpenedSubtitles } from '../ts/types'
 import type {
   DvbEncodeOptions,
@@ -57,10 +52,6 @@ import {
 } from './internal'
 import { getEncodeWasm, initEncodeWasm } from './wasm'
 import { getSharedEncodeWorker, isEncodeWorkerAvailable, type WorkerMksTrackPayload } from './worker'
-
-// =============================================================================
-// Internal WASM extraction & staging helpers
-// =============================================================================
 
 interface RegionTarget {
   addRgbaRegion(x: number, y: number, w: number, h: number, rgba: Uint8Array): void
@@ -190,10 +181,6 @@ function applyRenderConfig(engine: WasmTextSubtitleEngine, config: NormalizedTex
 function isOpenedSubtitles(source: TranscodeSource): source is OpenedSubtitles {
   return typeof (source as OpenedSubtitles).renderAtIndex === 'function'
 }
-
-// =============================================================================
-// 1. Stateful & Incremental Encoder Classes
-// =============================================================================
 
 /**
  * Stateful and incremental Blu-ray PGS (`.sup`) encoder.
@@ -815,10 +802,6 @@ export class TextSubtitleEngine {
   }
 }
 
-// =============================================================================
-// 2. One-Shot Async Graphical Encoders
-// =============================================================================
-
 /** Encode timed bitmap cues to Blu-ray PGS (`.sup`). */
 export async function encodePgs(
   cues: readonly EncodeCueInput[],
@@ -1192,10 +1175,6 @@ export async function encodeDvbRawPackets(
   }
 }
 
-// =============================================================================
-// 3. One-Shot Async Text-to-Format Encoders (SRT, WebVTT, ASS/SSA)
-// =============================================================================
-
 /** Parse SRT/WebVTT/ASS text, rasterize with loaded fonts, and encode to Blu-ray PGS (`.sup`). */
 export async function encodeTextToPgs(input: string, options?: TextToPgsOptions): Promise<Uint8Array> {
   throwIfAborted(options?.signal)
@@ -1362,10 +1341,6 @@ export async function encodeTextToDvb(input: string, options?: TextToDvbOptions)
   }
 }
 
-// =============================================================================
-// 4. Cross-Format Subtitle Transcoding
-// =============================================================================
-
 /**
  * Transcode a graphical subtitle stream (raw PGS/VobSub/MKS/DVB bytes or an `OpenedSubtitles`
  * handle from `libbitsub`) into any target graphical subtitle format.
@@ -1377,7 +1352,6 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
 ): Promise<TranscodeResultByTarget[T]> {
   throwIfAborted(options?.signal)
 
-  // Path A: OpenedSubtitles instance -> extract rendered cues on main thread, then encode.
   if (isOpenedSubtitles(source)) {
     const cues: EncodeCueInput[] = []
     const count = source.metadata.cueCount
@@ -1436,7 +1410,6 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
     })) as TranscodeResultByTarget[T]
   }
 
-  // Path B: Binary source -> direct Rust WASM decode + re-encode!
   const overrideWidth = (options as { screenWidth?: number } | undefined)?.screenWidth ?? 0
   const overrideHeight = (options as { screenHeight?: number } | undefined)?.screenHeight ?? 0
 

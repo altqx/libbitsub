@@ -1,8 +1,3 @@
-/**
- * Backend render + pixel-readback helpers for visual regression.
- * Supports Canvas2D, WebGL2, and WebGPU when the environment provides them.
- */
-
 import type { SubtitleCompositionData, SubtitleData } from '../types'
 import { WebGL2Renderer, isWebGL2Supported } from '../webgl2-renderer'
 import { WebGPURenderer, isWebGPUSupported } from '../webgpu-renderer'
@@ -35,7 +30,6 @@ function toCompositionData(frame: SubtitleData): SubtitleCompositionData[] {
   })
 }
 
-/** Software compositor golden path (matches frame-export / Canvas2D putImageData). */
 export function renderSoftwareGolden(frame: SubtitleData): BackendRenderResult {
   const rendered = renderFrameData(frame, { crop: 'screen' })
   if (!rendered) {

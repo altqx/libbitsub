@@ -1,8 +1,3 @@
-/**
- * Type definitions for `libbitsub/encode` — modern WASM graphical subtitle encoding,
- * SRT/WebVTT/ASS text rasterization, and cross-format subtitle transcoding.
- */
-
 import type { OpenedSubtitles, SubtitleData } from '../ts/types'
 
 /** YCbCr color matrix selection for PGS and DVB-SUB palette encoding. */
@@ -231,10 +226,6 @@ export interface DvbRawCuePacket {
   segmentsOnly: Uint8Array
 }
 
-// =============================================================================
-// Text & Full ASS Subtitle Types
-// =============================================================================
-
 /** Text subtitle input format (`'auto'` detects SRT, WebVTT, or ASS/SSA). */
 export type TextFormat = 'auto' | 'srt' | 'vtt' | 'ass' | 'plain'
 
@@ -352,10 +343,6 @@ export interface TextToDvbOptions extends EncodeExecutionOptions {
   render?: TextRenderOptions
   dvb?: DvbEncodeOptions
 }
-
-// =============================================================================
-// Cross-Format Transcoding Types
-// =============================================================================
 
 /** Source subtitle input for `transcodeSubtitles()`. */
 export type TranscodeSource =

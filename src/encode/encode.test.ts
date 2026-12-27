@@ -81,7 +81,6 @@ describe('libbitsub/encode WASM initialization', () => {
     expect(getCompiledEncodeWasmModule()).toBeInstanceOf(WebAssembly.Module)
     expect(getEncodeWasmUrl()).toEndWith('/pkg-encode/libbitsub_encode_bg.wasm')
     expect(getEncodeWasmGlueUrl()).toEndWith('/pkg-encode/libbitsub_encode.js')
-    // Calling initEncodeWasm() again is an idempotent no-op
     await initEncodeWasm()
     expect(isEncodeWasmInitialized()).toBe(true)
   })
@@ -98,7 +97,6 @@ describe('libbitsub/encode WASM initialization', () => {
 describe('PGS encoding & decode round-trip', () => {
   test('one-shot encodePgs with RGBA + indexed regions + fade round-trips through PgsParser', async () => {
     const rgba1 = solidRgba(64, 24, 255, 255, 255, 255)
-    // Indexed region: 16x16 with transparent index 0 and solid yellow index 1
     const indices = new Uint8Array(16 * 16).fill(1)
     const palette: Array<[number, number, number, number]> = [
       [0, 0, 0, 0],
@@ -129,18 +127,16 @@ describe('PGS encoding & decode round-trip', () => {
     })
 
     expect(sup.byteLength).toBeGreaterThan(100)
-    expect(sup[0]).toBe(0x50) // 'P'
-    expect(sup[1]).toBe(0x47) // 'G'
+    expect(sup[0]).toBe(0x50)
+    expect(sup[1]).toBe(0x47)
 
     const parser = new decodeWasm.PgsParser()
     try {
       const count = parser.parse(sup)
-      // Includes fade palette update display sets + clear display sets
       expect(count).toBeGreaterThanOrEqual(4)
       expect(parser.screenWidth).toBe(1920)
       expect(parser.screenHeight).toBe(1080)
 
-      // Check cue 2 at 4500ms
       const idx2 = parser.findIndexAtTimestamp(4500)
       expect(idx2).toBeGreaterThanOrEqual(0)
       const frame = parser.renderAtIndex(idx2)
@@ -152,7 +148,6 @@ describe('PGS encoding & decode round-trip', () => {
       expect(comp.width).toBe(16)
       expect(comp.height).toBe(16)
       const decodedRgba = comp.getRgba()
-      // Yellow pixel should survive YCbCr round-trip within small tolerance
       expect(decodedRgba[0]).toBeGreaterThan(240)
       expect(decodedRgba[1]).toBeGreaterThan(205)
       expect(decodedRgba[2]).toBeLessThan(20)
@@ -313,7 +308,6 @@ describe('VobSub & MKS encoding & decode round-trip', () => {
     const rgba1 = solidRgba(32, 16, 255, 255, 255, 255)
     const rgba2 = solidRgba(24, 12, 0, 220, 255, 255)
 
-    // Multi-track with cluster split (>32,767ms span)
     const mks = await encodeVobSubMksMulti(
       [
         {
@@ -339,7 +333,6 @@ describe('VobSub & MKS encoding & decode round-trip', () => {
       { muxingApp: 'libbitsub-test', writingApp: 'libbitsub-test' }
     )
 
-    // EBML header magic 0x1A 0x45 0xDF 0xA3
     expect(Array.from(mks.slice(0, 4))).toEqual([0x1a, 0x45, 0xdf, 0xa3])
 
     const parser = new decodeWasm.VobSubParser()
@@ -358,7 +351,6 @@ describe('VobSub & MKS encoding & decode round-trip', () => {
       parser.free()
     }
 
-    // Single-track helper + stateful MksEncoder
     const singleMks = await encodeVobSubMks(
       [
         {
@@ -407,7 +399,7 @@ describe('DVB-SUB encoding & decode round-trip', () => {
         if (framing === 'pes') {
           expect(Array.from(bytes.slice(0, 4))).toEqual([0x00, 0x00, 0x01, 0xbd])
         } else {
-          expect(Array.from(bytes.slice(0, 2))).toEqual([0x44, 0x56]) // "DV"
+          expect(Array.from(bytes.slice(0, 2))).toEqual([0x44, 0x56])
         }
 
         const parser = new decodeWasm.DvbParser()
@@ -451,7 +443,6 @@ describe('DVB-SUB encoding & decode round-trip', () => {
       { screenWidth: 720, screenHeight: 576, bitDepth: 4 }
     )
 
-    // Visible display set + explicit clear display set
     expect(packets.length).toBe(2)
     expect(packets[0].ptsMs).toBe(1000)
     expect(packets[1].ptsMs).toBe(2500)
@@ -543,7 +534,6 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an7\\pos(40,40)\\bord0\\sha
   test('SRT, WebVTT, styled ASS, and programmatic plain cues encode with loaded TTF font', async () => {
     const font = findSystemFont()
     if (!font) {
-      // Skip gracefully only if no system font exists on the machine
       return
     }
 
@@ -596,7 +586,6 @@ WebVTT subtitle test
         pgsParser.free()
       }
 
-      // Programmatic plain cues with custom per-cue style
       const plainMks = engine.encodePlainCuesToMks(
         [
           {
@@ -621,7 +610,6 @@ WebVTT subtitle test
       engine.dispose()
     }
 
-    // One-shot async WebVTT -> DVB
     const dvbFromVtt = await encodeTextToDvb(vtt, {
       format: 'vtt',
       fonts: [font],
@@ -651,27 +639,22 @@ describe('Cross-format transcoding (transcodeSubtitles)', () => {
     const srcMks = await encodeVobSubMks([baseCue], { screenWidth: 720, screenHeight: 480, language: 'de' })
     const srcDvb = await encodeDvb([baseCue], { screenWidth: 720, screenHeight: 480, colorMatrix: 'bt601-full' })
 
-    // PGS -> VobSub / MKS / DVB
     const pgsToVob = await transcodeSubtitles({ format: 'pgs', data: srcPgs }, 'vobsub', { language: 'en' })
     const pgsToMks = await transcodeSubtitles({ format: 'pgs', data: srcPgs }, 'mks', { trackName: 'From PGS' })
     const pgsToDvb = await transcodeSubtitles({ format: 'pgs', data: srcPgs }, 'dvb')
 
-    // VobSub -> PGS / MKS / DVB
     const vobToPgs = await transcodeSubtitles({ format: 'vobsub', idxContent: srcVob.idx, subData: srcVob.sub }, 'pgs')
     const vobToMks = await transcodeSubtitles({ format: 'vobsub', idxContent: srcVob.idx, subData: srcVob.sub }, 'mks')
     const vobToDvb = await transcodeSubtitles({ format: 'vobsub', idxContent: srcVob.idx, subData: srcVob.sub }, 'dvb')
 
-    // MKS -> PGS / VobSub / DVB
     const mksToPgs = await transcodeSubtitles({ format: 'mks', data: srcMks }, 'pgs')
     const mksToVob = await transcodeSubtitles({ format: 'mks', data: srcMks }, 'vobsub')
     const mksToDvb = await transcodeSubtitles({ format: 'mks', data: srcMks }, 'dvb')
 
-    // DVB -> PGS / VobSub / MKS
     const dvbToPgs = await transcodeSubtitles({ format: 'dvb', data: srcDvb }, 'pgs')
     const dvbToVob = await transcodeSubtitles({ format: 'dvb', data: srcDvb }, 'vobsub')
     const dvbToMks = await transcodeSubtitles({ format: 'dvb', data: srcDvb }, 'mks')
 
-    // Verify every transcoded artifact decodes cleanly!
     const verifyPgs = (bytes: Uint8Array) => {
       const p = new decodeWasm.PgsParser()
       try {
@@ -722,7 +705,6 @@ describe('Cross-format transcoding (transcodeSubtitles)', () => {
     verifyVob(dvbToVob)
     verifyMks(dvbToMks)
 
-    // Verify OpenedSubtitles + SubtitleData cue input path
     const fakeImageData = {
       width: 24,
       height: 12,
@@ -811,7 +793,6 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
     expect(caught).toBeInstanceOf(Error)
     expect((caught as Error).name).toBe('AbortError')
 
-    // Abort mid-encode during onProgress callback
     const midController = new AbortController()
     let midCaught: unknown
     try {
@@ -868,7 +849,6 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
           return
         }
         if (holdNextJob) {
-          // Simulate a long-running worker job that gets aborted before finishing
           return
         }
         queueMicrotask(() => {
@@ -924,7 +904,6 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
       expect(progress.length).toBe(1)
       expect(worker.isReady).toBe(true)
 
-      // Abort a hung job -> rejects with AbortError and terminates the worker
       holdNextJob = true
       const abortController = new AbortController()
       const hungPromise = worker.run<Uint8Array>(
@@ -956,7 +935,6 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
       expect(terminatedCount).toBe(1)
       expect(worker.isReady).toBe(false)
 
-      // Respawn after AbortSignal cancellation: must reuse cached WebAssembly.Module!
       holdNextJob = false
       const respawnedBytes = await worker.run<Uint8Array>({
         type: 'encodePgs',
@@ -976,7 +954,6 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
       expect(initMessages.length).toBe(2)
       expect(initMessages[1].wasmModule).toBeInstanceOf(WebAssembly.Module)
 
-      // Default-URL worker immediately receives the main-thread compiled WebAssembly.Module on first spawn!
       const defaultWorker = new SubtitleEncoderWorker()
       await defaultWorker.ready()
       expect(initMessages[2].wasmModule).toBe(mainCompiledModule)

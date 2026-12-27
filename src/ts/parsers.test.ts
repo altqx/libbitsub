@@ -136,7 +136,6 @@ describe('Parser bounded LRU frame cache & fast interval lookup', () => {
       expect(renderSpy).toHaveBeenCalledTimes(1)
       expect(findSpy).toHaveBeenCalledTimes(1)
 
-      // clearCache invalidates both frame cache and interval cache
       parser.clearCache()
       const afterClear = parser.renderAtTimestamp(startSec)
       expect(afterClear).toBeDefined()
@@ -202,7 +201,6 @@ describe('Parser bounded LRU frame cache & fast interval lookup', () => {
       expect(parser.renderAtIndex(0)).not.toBe(f1)
       expect(renderSpy).toHaveBeenCalledTimes(2)
 
-      // feed / finishFeed / reset invalidation
       parser.reset()
       expect(parser.count).toBe(0)
       expect(parser.renderAtIndex(0)).toBeUndefined()
@@ -265,13 +263,11 @@ describe('Parser bounded LRU frame cache & fast interval lookup', () => {
       parser.loadFromIdx(vobIdx)
       expect(parser.renderAtIndex(0)).toBeUndefined()
 
-      // attachSubData MUST invalidate the cached undefined frame!
       parser.attachSubData(vobSub)
       const f1 = parser.renderAtIndex(0)
       expect(f1).toBeDefined()
       expect(parser.renderAtIndex(0)).toBe(f1)
 
-      // Every deband setter must invalidate the frame cache
       parser.setDebandEnabled(false)
       const f2 = parser.renderAtIndex(0)
       expect(f2).toBeDefined()
@@ -297,18 +293,15 @@ describe('Parser bounded LRU frame cache & fast interval lookup', () => {
     const parser = new PgsParser()
     try {
       parser.load(pgsBytes)
-      // Index 0 has a valid composition; index 1 is the PGS clear cue (EMPTY_CUE)
       expect(parser.renderAtIndex(0)).toBeDefined()
       expect(parser.getLastRenderIssue()).toBeNull()
 
       expect(parser.renderAtIndex(1)).toBeUndefined()
       expect(parser.getLastRenderIssue()).toBe('EMPTY_CUE')
 
-      // Cache hit on index 0 restores null issue
       expect(parser.renderAtIndex(0)).toBeDefined()
       expect(parser.getLastRenderIssue()).toBeNull()
 
-      // Cache hit on index 1 restores EMPTY_CUE issue
       expect(parser.renderAtIndex(1)).toBeUndefined()
       expect(parser.getLastRenderIssue()).toBe('EMPTY_CUE')
     } finally {
@@ -334,12 +327,10 @@ describe('Header-level getCueMetadata fast path & transcodeSubtitles single-deco
       expect(fastMeta?.bounds).toBeNull()
       expect(renderSpy).toHaveBeenCalledTimes(0)
 
-      // Subsequent default getCueMetadata(0) computes exact trimmed bounds (1 decode)
       const fullMeta = parser.getCueMetadata(0)
       expect(fullMeta?.bounds).toEqual({ x: 100, y: 400, width: 32, height: 16 })
       expect(renderSpy).toHaveBeenCalledTimes(1)
 
-      // Subsequent renderAtIndex(0) hits the frame cache populated by getCueMetadata (still 1 decode!)
       const frame = parser.renderAtIndex(0)
       expect(frame).toBeDefined()
       expect(renderSpy).toHaveBeenCalledTimes(1)
@@ -356,7 +347,6 @@ describe('Header-level getCueMetadata fast path & transcodeSubtitles single-deco
 
       const out = await transcodeSubtitles(opened, 'pgs')
       expect(out.byteLength).toBeGreaterThan(0)
-      // Uses timestamps + getCueEndTime directly instead of getCueMetadata!
       expect(metaSpy).toHaveBeenCalledTimes(0)
       expect(renderSpy).toHaveBeenCalledTimes(opened.metadata.cueCount)
     } finally {

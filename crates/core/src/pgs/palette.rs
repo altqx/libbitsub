@@ -1,5 +1,3 @@
-//! Palette Definition Segment parsing.
-
 use crate::utils::{BigEndianReader, ycbcr_to_rgba};
 
 /// Palette Definition Segment contains color palette entries.
@@ -20,10 +18,8 @@ impl PaletteDefinitionSegment {
         let id = reader.read_u8()?;
         let version = reader.read_u8()?;
 
-        // Each palette entry is 5 bytes: ID, Y, Cr, Cb, A
         let entry_count = length.checked_sub(2)? / 5;
 
-        // Pre-allocate with default transparent (256 possible entries)
         let mut rgba = vec![0u32; 256];
 
         for _ in 0..entry_count {
@@ -33,9 +29,6 @@ impl PaletteDefinitionSegment {
             let cb = reader.read_u8()?;
             let a = reader.read_u8()?;
 
-            // Convert YCbCr to RGBA and store at entry index
-            // PGS palette order is: Y, Cr, Cb, A
-            // ycbcr_to_rgba expects: y, cb, cr, a
             if entry_id < 256 {
                 rgba[entry_id] = ycbcr_to_rgba(y, cb, cr, a);
             }

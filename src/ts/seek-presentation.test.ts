@@ -14,7 +14,6 @@ const originalRequestAnimationFrame = globalThis.requestAnimationFrame
 const originalCancelAnimationFrame = globalThis.cancelAnimationFrame
 const originalImageData = globalThis.ImageData
 
-// Display sets at 0 s (cue), 1 s (clear), 2 s (cue) and 3 s (clear).
 const STARTS = new Float64Array([0, 1000, 2000, 3000])
 const EMPTY = new Set([1, 3])
 
@@ -36,7 +35,6 @@ const context2d = {
 }
 
 class FakeWorker {
-  /** When set, renderPgsAtIndex responses wait for `releaseHeld()`. */
   static holdRenders = false
   static held: Array<() => void> = []
 
@@ -218,7 +216,6 @@ describe('video content bounds', () => {
     expect(canvas.style.top).toBe('0px')
     expect(canvas.style.height).toBe('1080px')
 
-    // The next episode is 2.40:1 inside the same 16:9 fullscreen element.
     video.videoWidth = 1920
     video.videoHeight = 800
     video.fire('resize')
@@ -283,7 +280,6 @@ describe('PGS seek presentation', () => {
     expect(ctxCalls.clearRect).toBeGreaterThan(0)
     expect(ctxCalls.drawImage).toBe(0)
 
-    // The new position's cue paints once it decodes.
     FakeWorker.holdRenders = false
     FakeWorker.releaseHeld()
     await settle()
@@ -321,7 +317,6 @@ describe('PGS seek presentation', () => {
     await settle()
     expect(renderer.getCurrentCueMetadata()?.index).toBe(0)
 
-    // Shift timeOffset so lookup lands before cue 0 (0.5 - 1.0 = -0.5s -> index -1).
     ctxCalls.clearRect = 0
     ctxCalls.drawImage = 0
     renderer.timeOffset = -1
@@ -330,7 +325,6 @@ describe('PGS seek presentation', () => {
     expect(renderer.getCurrentCueMetadata()).toBeNull()
     expect(renderer.getStats().currentIndex).toBe(-1)
 
-    // Restore cue 0, then seek before cue 0 while paused.
     renderer.timeOffset = 0
     await settle()
     expect(renderer.getCurrentCueMetadata()?.index).toBe(0)

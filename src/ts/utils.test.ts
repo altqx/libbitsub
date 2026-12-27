@@ -103,8 +103,8 @@ describe('detectSubtitleFormat Matroska VobSub probing', () => {
 describe('detectSubtitleFormat DVB probing', () => {
   function encodeDvFrame(pts90k: number, payload: Uint8Array): Uint8Array {
     const out = new Uint8Array(10 + payload.length)
-    out[0] = 0x44 // D
-    out[1] = 0x56 // V
+    out[0] = 0x44
+    out[1] = 0x56
     out[2] = (pts90k >>> 24) & 0xff
     out[3] = (pts90k >>> 16) & 0xff
     out[4] = (pts90k >>> 8) & 0xff
@@ -118,7 +118,6 @@ describe('detectSubtitleFormat DVB probing', () => {
   }
 
   function makeDvbPayload(): Uint8Array {
-    // PES data field + page composition + end of display set
     return Uint8Array.from([
       0x20,
       0x00,

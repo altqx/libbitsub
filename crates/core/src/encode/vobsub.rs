@@ -21,15 +21,14 @@ pub const DEFAULT_MAX_SPU_BYTES: usize = 65_526;
 /// Strict DVD-Video hardware maximum SPU payload size (`53,220` bytes).
 pub const STRICT_DVD_MAX_SPU_BYTES: usize = 53_220;
 
-/// MPEG-2 Program Stream sector size used by DVD-Video / VobSub `.sub` files.
 const SUB_SECTOR_SIZE: usize = 2048;
 
 /// 14-byte DVD MPEG-2 Pack Header (`00 00 01 BA`, SCR=0, 10.08 Mbps mux rate, 0 stuffing).
 const MPEG2_PACK_HEADER: [u8; 14] = [
-    0x00, 0x00, 0x01, 0xBA, // Pack start code
-    0x44, 0x00, 0x04, 0x00, 0x04, 0x01, // SCR = 0 (MPEG-2 marker 01)
-    0x01, 0x89, 0xC3, // Program mux rate (10.08 Mbps, marker bits 11)
-    0xF8, // Reserved 5 bits (11111) | pack_stuffing_length = 0
+    0x00, 0x00, 0x01, 0xBA,
+    0x44, 0x00, 0x04, 0x00, 0x04, 0x01,
+    0x01, 0x89, 0xC3,
+    0xF8,
 ];
 
 /// Configuration options for VobSub (`.idx` + `.sub`) and raw `S_VOBSUB` encoding.
@@ -300,10 +299,6 @@ fn validate_options(options: &VobSubEncodeOptions) -> Result<(), EncodeError> {
     Ok(())
 }
 
-/// Zero-copy / single-allocation fast path for a single-region VobSub cue:
-/// finds tight non-transparent bounds directly on `region.pixels`, borrows the RGBA slice
-/// with zero allocation when already tight and even-height-compliant, or performs a single
-/// combined crop + even-height-pad + indexed-expansion copy.
 fn prepare_single_region_bitmap(
     region: &EncodeRegion,
     screen_width: u16,
@@ -384,7 +379,6 @@ fn prepare_single_region_bitmap(
     }
     y = y.min(4095);
 
-    // Zero-copy fast path: already RGBA, already tightly bounded, and no padding required.
     if let PixelBuffer::Rgba(buf) = &region.pixels {
         if min_x == 0
             && min_y == 0
@@ -427,7 +421,6 @@ fn prepare_single_region_bitmap(
     Ok(Some((x, y, new_w, height, Cow::Owned(out))))
 }
 
-/// Apply optional even-height padding (including `height == 1 -> 2`) while staying inside canvas.
 fn prepare_cue_bitmap(
     region: EncodeRegion,
     screen_height: u16,
@@ -445,11 +438,9 @@ fn prepare_cue_bitmap(
     if even_height && (height == 1 || height % 2 == 1) {
         let row_bytes = width as usize * 4;
         if (y as u32) + (height as u32) < screen_height as u32 {
-            // Append one transparent bottom row.
             rgba.resize(rgba.len() + row_bytes, 0);
             height += 1;
         } else if y > 0 {
-            // At the bottom edge of canvas: shift up 1px and prepend transparent top row.
             let mut padded = vec![0u8; row_bytes + rgba.len()];
             padded[row_bytes..].copy_from_slice(&rgba);
             rgba = padded;
@@ -464,7 +455,6 @@ fn prepare_cue_bitmap(
         }
     }
 
-    // Ensure 12-bit inclusive coordinates stay valid.
     x = x.min(4095);
     y = y.min(4095);
     Ok((x, y, width, height, Cow::Owned(rgba)))
@@ -517,19 +507,15 @@ pub fn encode_vobsub_rle_field(
                 let chunk = remaining.min(255) as u16;
                 let code = (chunk << 2) | color;
                 if chunk <= 3 {
-                    // 1 nibble: LLCC (0x4..=0xF)
                     push_nibble(code as u8, &mut pending_hi, &mut out);
                 } else if chunk <= 15 {
-                    // 2 nibbles: 00LL LLCC (0x10..=0x3F)
                     push_nibble((code >> 4) as u8, &mut pending_hi, &mut out);
                     push_nibble(code as u8, &mut pending_hi, &mut out);
                 } else if chunk <= 63 {
-                    // 3 nibbles: 0000 LLLL LLCC (0x040..=0x0FF)
                     push_nibble((code >> 8) as u8, &mut pending_hi, &mut out);
                     push_nibble((code >> 4) as u8, &mut pending_hi, &mut out);
                     push_nibble(code as u8, &mut pending_hi, &mut out);
                 } else {
-                    // 4 nibbles: 0000 00LL LLLL LLCC (0x0100..=0x03FF)
                     push_nibble((code >> 12) as u8, &mut pending_hi, &mut out);
                     push_nibble((code >> 8) as u8, &mut pending_hi, &mut out);
                     push_nibble((code >> 4) as u8, &mut pending_hi, &mut out);
@@ -552,7 +538,6 @@ pub fn encode_vobsub_rle_field(
     out
 }
 
-/// Build a single complete DVD SubPicture Unit (SPU) packet.
 #[allow(clippy::too_many_arguments)]
 fn build_spu_packet(
     x: u16,
@@ -574,7 +559,6 @@ fn build_spu_packet(
     let bottom_field_offset = top_field_offset + even_field.len();
     let dcsq1_offset = bottom_field_offset + odd_field.len();
 
-    // Pre-build DCSQ #1 command stream.
     let mut dcsq1_cmds = Vec::with_capacity(32);
 
     // 0x03 SET_COLOR: [(c3<<4)|c2, (c1<<4)|c0]
@@ -600,7 +584,6 @@ fn build_spu_packet(
     dcsq1_cmds.push((((y1 & 0x0F) << 4) | ((y2 >> 8) & 0x0F)) as u8);
     dcsq1_cmds.push((y2 & 0xFF) as u8);
 
-    // 0x06 SET_DSPXA: top_field_offset (u16 BE), bottom_field_offset (u16 BE)
     if bottom_field_offset > u16::MAX as usize || dcsq1_offset > u16::MAX as usize {
         return Err(EncodeError::PayloadTooLarge {
             format: "VobSub SPU",
@@ -617,16 +600,14 @@ fn build_spu_packet(
     // display start, coordinates, base palette, and field offsets.
     dcsq1_cmds.push(if forced { 0x00 } else { 0x01 });
 
-    // Optional 0x07 CHG_COLCON (emitted ONLY when colcon_bands is non-empty).
     if !colcon_bands.is_empty() {
         append_chg_colcon(&mut dcsq1_cmds, x, y, colcon_bands);
     }
 
-    // 0xFF CMD_END
     dcsq1_cmds.push(0xFF);
 
     let dcsq2_offset = dcsq1_offset + 4 + dcsq1_cmds.len();
-    let total_spu_size = dcsq2_offset + 6; // DCSQ #2 is 6 bytes (STM + next + STP_DSP + CMD_END)
+    let total_spu_size = dcsq2_offset + 6;
 
     if total_spu_size > max_spu_bytes || total_spu_size > u16::MAX as usize {
         return Err(EncodeError::PayloadTooLarge {
@@ -636,9 +617,6 @@ fn build_spu_packet(
         });
     }
 
-    // STM in 1024/90000 sec ticks (rounded, clamped to 1..=65535).
-    // Note: integer `(stm * 1024) / 90` can never equal 5000 (439 -> 4994, 440 -> 5006),
-    // cleanly avoiding VobSubParser's 5000ms sentinel.
     let stm = (((duration_ms as u64).saturating_mul(90) + 512) / 1024).clamp(1, 0xFFFF) as u16;
 
     let mut spu = Vec::with_capacity(total_spu_size);
@@ -647,12 +625,10 @@ fn build_spu_packet(
     spu.extend_from_slice(&even_field);
     spu.extend_from_slice(&odd_field);
 
-    // DCSQ #1 header: STM=0, next=dcsq2_offset
     spu.extend_from_slice(&0u16.to_be_bytes());
     spu.extend_from_slice(&(dcsq2_offset as u16).to_be_bytes());
     spu.extend_from_slice(&dcsq1_cmds);
 
-    // DCSQ #2: STM=duration, self-ref next=dcsq2_offset, STP_DSP (0x02), CMD_END (0xFF)
     spu.extend_from_slice(&stm.to_be_bytes());
     spu.extend_from_slice(&(dcsq2_offset as u16).to_be_bytes());
     spu.push(0x02);
@@ -662,7 +638,6 @@ fn build_spu_packet(
     Ok(spu)
 }
 
-/// Append a DVD-spec `CHG_COLCON` (`0x07`) command using absolute display coordinates.
 fn append_chg_colcon(out: &mut Vec<u8>, spu_x: u16, spu_y: u16, bands: &[ColconBand]) {
     let mut body = Vec::new();
     let mut emitted_any = false;
@@ -688,10 +663,8 @@ fn append_chg_colcon(out: &mut Vec<u8>, spu_x: u16, spu_y: u16, bands: &[ColconB
         for seg in segs {
             let abs_start_col = spu_x.saturating_add(seg.start_col).min(0x0FFF);
             body.extend_from_slice(&abs_start_col.to_be_bytes());
-            // SET_COLOR nibble order: [(c3<<4)|c2, (c1<<4)|c0]
             body.push(((seg.color_indices[3] & 0x0F) << 4) | (seg.color_indices[2] & 0x0F));
             body.push(((seg.color_indices[1] & 0x0F) << 4) | (seg.color_indices[0] & 0x0F));
-            // SET_CONTR nibble order: [(a3<<4)|a2, (a1<<4)|a0]
             body.push(((seg.alpha_values[3] & 0x0F) << 4) | (seg.alpha_values[2] & 0x0F));
             body.push(((seg.alpha_values[1] & 0x0F) << 4) | (seg.alpha_values[0] & 0x0F));
         }
@@ -713,7 +686,6 @@ fn append_chg_colcon(out: &mut Vec<u8>, spu_x: u16, spu_y: u16, bands: &[ColconB
     out.extend_from_slice(&body);
 }
 
-/// Mux a `RawVobSubTrack` into a v7 `.idx` string and 2048-byte sector-aligned `.sub` bytes.
 fn mux_raw_track_to_vobsub(raw: &RawVobSubTrack, track_index: u8) -> EncodedVobSub {
     let mut sub = Vec::with_capacity(raw.packets.len() * SUB_SECTOR_SIZE);
     let mut idx = String::with_capacity(512 + raw.packets.len() * 48);
@@ -746,7 +718,6 @@ fn mux_raw_track_to_vobsub(raw: &RawVobSubTrack, track_index: u8) -> EncodedVobS
     }
 }
 
-/// Packetize one raw SPU into one or more exact 2048-byte DVD MPEG-2 PS sectors.
 fn append_spu_as_mpeg2_sectors(
     out: &mut Vec<u8>,
     start_ms: u32,
@@ -759,12 +730,11 @@ fn append_spu_as_mpeg2_sectors(
 
     while offset < spu.len() || is_first {
         let sector_start = out.len();
-        out.extend_from_slice(&MPEG2_PACK_HEADER); // 14 bytes
+        out.extend_from_slice(&MPEG2_PACK_HEADER);
 
         if is_first {
-            // Sector 0 fixed overhead: 14 (pack) + 6 (PES start+len) + 3 (flags+hdr_len) + 5 (PTS) + 1 (substream) = 29 bytes
             const FIRST_BASE_OVERHEAD: usize = 29;
-            let max_chunk = SUB_SECTOR_SIZE - FIRST_BASE_OVERHEAD; // 2019
+            let max_chunk = SUB_SECTOR_SIZE - FIRST_BASE_OVERHEAD;
             let chunk_len = (spu.len() - offset).min(max_chunk);
             let rem = SUB_SECTOR_SIZE - (FIRST_BASE_OVERHEAD + chunk_len);
             let stuffing = if (1..=5).contains(&rem) { rem } else { 0 };
@@ -774,8 +744,8 @@ fn append_spu_as_mpeg2_sectors(
 
             out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBD]);
             out.extend_from_slice(&(pes_length as u16).to_be_bytes());
-            out.push(0x81); // MPEG-2 marker (10) + original=1
-            out.push(0x80); // PTS present
+            out.push(0x81);
+            out.push(0x80);
             out.push(pes_header_data_len as u8);
             out.extend_from_slice(&pts_bytes);
             for _ in 0..stuffing {
@@ -790,9 +760,8 @@ fn append_spu_as_mpeg2_sectors(
             }
             is_first = false;
         } else {
-            // Continuation sector fixed overhead: 14 (pack) + 6 (PES start+len) + 3 (flags+hdr_len) + 1 (substream) = 24 bytes
             const CONT_BASE_OVERHEAD: usize = 24;
-            let max_chunk = SUB_SECTOR_SIZE - CONT_BASE_OVERHEAD; // 2024
+            let max_chunk = SUB_SECTOR_SIZE - CONT_BASE_OVERHEAD;
             let chunk_len = (spu.len() - offset).min(max_chunk);
             let rem = SUB_SECTOR_SIZE - (CONT_BASE_OVERHEAD + chunk_len);
             let stuffing = if (1..=5).contains(&rem) { rem } else { 0 };
@@ -803,7 +772,7 @@ fn append_spu_as_mpeg2_sectors(
             out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBD]);
             out.extend_from_slice(&(pes_length as u16).to_be_bytes());
             out.push(0x81);
-            out.push(0x00); // No PTS/DTS on continuation sectors
+            out.push(0x00);
             out.push(pes_header_data_len as u8);
             for _ in 0..stuffing {
                 out.push(0xFF);
@@ -821,7 +790,6 @@ fn append_spu_as_mpeg2_sectors(
     }
 }
 
-/// Append an MPEG-2 Padding Stream packet (`00 00 01 BE`) of exact total length `total_bytes >= 6`.
 #[inline]
 fn append_padding_stream(out: &mut Vec<u8>, total_bytes: usize) {
     debug_assert!(total_bytes >= 6);
@@ -831,7 +799,6 @@ fn append_padding_stream(out: &mut Vec<u8>, total_bytes: usize) {
     out.resize(out.len() + pad_len, 0xFF);
 }
 
-/// Encode a 33-bit 90 kHz PTS into the 5-byte MPEG-2 PES timestamp format.
 #[inline]
 fn encode_pts_90k(pts_90k: u64) -> [u8; 5] {
     let pts = pts_90k & 0x1_FFFF_FFFF;
@@ -873,7 +840,6 @@ pub fn format_vobsub_codec_private(
     out
 }
 
-/// Format millisecond timestamp as `HH:MM:SS:mmm`.
 fn format_idx_timestamp(timestamp_ms: u32) -> String {
     let hours = timestamp_ms / 3_600_000;
     let minutes = (timestamp_ms % 3_600_000) / 60_000;
@@ -882,13 +848,11 @@ fn format_idx_timestamp(timestamp_ms: u32) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}:{millis:03}")
 }
 
-/// Normalize language string to a 2-letter ISO 639-1 code (or `"--"` if unknown) for `.idx`.
 fn normalize_idx_language(lang: &str) -> String {
     let trimmed = lang.trim().to_ascii_lowercase();
     if trimmed == "--" {
         return "--".to_string();
     }
-    // Strip BCP-47 subtag if passed (e.g. "en-US" -> "en")
     let primary = trimmed.split(['-', '_']).next().unwrap_or("");
     if primary.len() == 2 && primary.bytes().all(|b| b.is_ascii_alphabetic()) {
         return primary.to_string();
@@ -938,7 +902,6 @@ mod tests {
 
     #[test]
     fn roundtrip_single_and_multi_cue_vobsub_exact_pixels() {
-        // Cue 1: white rectangle with black outline on transparent background (3 visible colors).
         let (w, h) = (32u16, 16u16);
         let mut rgba1 = vec![0u8; w as usize * h as usize * 4];
         for y in 2..14usize {
@@ -953,7 +916,6 @@ mod tests {
                 rgba1[off..off + 4].copy_from_slice(&px);
             }
         }
-        // Cue 2: semi-transparent yellow block (alpha = 136 = 8*17).
         let rgba2 = solid_rgba(24, 12, [255, 220, 0, 136]);
 
         let cues = vec![
@@ -985,7 +947,6 @@ mod tests {
         assert_eq!(parser.get_cue_start_time(1), 5000.0);
         assert!((parser.get_cue_end_time(1) - 7200.0).abs() <= 15.0);
 
-        // Exact pixel verification on trimmed Cue 1 (28x12 at 102, 382).
         let f0 = parser.render_at_index(0).expect("render cue 0");
         assert_eq!((f0.x, f0.y, f0.width, f0.height), (102, 382, 28, 12));
         for y in 0..12usize {
@@ -1002,14 +963,12 @@ mod tests {
             }
         }
 
-        // Exact pixel verification on Cue 2.
         let f1 = parser.render_at_index(1).expect("render cue 1");
         assert_eq!((f1.x, f1.y, f1.width, f1.height), (200, 400, 24, 12));
         for px in f1.rgba.chunks_exact(4) {
             assert_eq!(px, [255, 220, 0, 136]);
         }
 
-        // Verify load_from_sub_only also indexes all cues accurately.
         let mut sub_only = VobSubParser::new();
         sub_only.load_from_sub_only(encoded.sub);
         assert_eq!(sub_only.count(), 2);
@@ -1019,7 +978,6 @@ mod tests {
 
     #[test]
     fn roundtrip_chg_colcon_multi_band_decodes_more_than_4_colors() {
-        // Vertical 2-band cue with 6 distinct opaque colors (3 in top rows, 3 in bottom rows).
         let (w, h) = (24u16, 16u16);
         let top_palette = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
         let bot_palette = [[255, 255, 0, 255], [0, 255, 255, 255], [255, 0, 255, 255]];
@@ -1063,9 +1021,6 @@ mod tests {
 
     #[test]
     fn roundtrip_chg_colcon_horizontal_split_decodes_more_than_4_colors() {
-        // Horizontal left/right split with 6 distinct colors on the same rows.
-        // Unique B-channel range (0..=255 > R/G ranges) makes row median-cut deterministic
-        // so all rows merge into one vertical band and trigger horizontal CHG_COLCON splitting.
         let (w, h) = (32u16, 4u16);
         let c_l1 = [200, 20, 0, 255];
         let c_l2 = [20, 200, 40, 255];
@@ -1114,7 +1069,6 @@ mod tests {
 
     #[test]
     fn roundtrip_multi_sector_spu_over_2019_bytes() {
-        // Create a noisy 200x60 3-color checkerboard-like pattern that exceeds 2019 bytes of RLE.
         let (w, h) = (200u16, 60u16);
         let colors = [
             [0, 0, 0, 0],
@@ -1128,7 +1082,7 @@ mod tests {
             for x in 0..w as usize {
                 lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let idx = if y == 0 || y == h as usize - 1 || x == 0 || x == w as usize - 1 {
-                    1 // ensure tight bounds don't trim
+                    1
                 } else {
                     ((lcg >> 24) as usize) & 3
                 };
@@ -1175,7 +1129,7 @@ mod tests {
 
         let frame = parser.render_at_index(0).expect("render");
         assert_eq!(frame.height, 2);
-        assert_eq!(frame.y, 478); // shifted up 1px at bottom edge
+        assert_eq!(frame.y, 478);
     }
 
     #[test]
@@ -1192,7 +1146,6 @@ mod tests {
 
     #[test]
     fn pes_stuffing_boundary_remainders_1_to_6_all_align_to_2048() {
-        // Test SPU sizes around 2019 - 6 ..= 2019 to exercise rem = 0, 1, 2, 3, 4, 5, 6!
         for spu_len in 2012..=2025 {
             let mut sub = Vec::new();
             let mut spu = vec![0xAA; spu_len];
@@ -1220,7 +1173,6 @@ mod tests {
 
     #[test]
     fn wide_runs_over_255_and_eol_optimization_roundtrip_exact() {
-        // Width 600: 300px white, 20px red, 280px blue (tests >255 mid-line split + >=64 EOL code).
         let (w, h) = (600u16, 4u16);
         let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
         for _ in 0..h as usize {
@@ -1248,7 +1200,6 @@ mod tests {
 
     #[test]
     fn forced_flag_emits_fsta_dsp_and_allow_chg_colcon_false_suppresses_0x07() {
-        // 6-color cue with forced=true and allow_chg_colcon=false.
         let (w, h) = (12u16, 4u16);
         let colors = [
             [255, 0, 0, 255],
@@ -1280,9 +1231,7 @@ mod tests {
         let spu = &raw.packets[0].spu;
         let dcsq1 = u16::from_be_bytes([spu[2], spu[3]]) as usize;
         let dcsq2 = u16::from_be_bytes([spu[dcsq1 + 2], spu[dcsq1 + 3]]) as usize;
-        // Standard 22-byte DCSQ #1 without CHG_COLCON: header(4)+SET_COLOR(3)+SET_CONTR(3)+SET_DAREA(7)+SET_DSPXA(5)+FSTA_DSP(1)+CMD_END(1) = 24
         assert_eq!(dcsq2 - dcsq1, 24);
-        // Command before 0xFF must be FSTA_DSP (0x00), not STA_DSP (0x01).
         assert_eq!(spu[dcsq2 - 2], 0x00);
         assert_eq!(spu[dcsq2 - 1], 0xFF);
         assert!(raw.packets[0].forced);
@@ -1290,7 +1239,6 @@ mod tests {
 
     #[test]
     fn single_region_zero_copy_and_trimmed_paths_roundtrip_exact() {
-        // 1. Already tightly cropped even-height RGBA (borrows with zero copy!).
         let tight_rgba = solid_rgba(24, 8, [255, 255, 255, 255]);
         let tight_region = EncodeRegion::from_rgba(40, 300, 24, 8, tight_rgba.clone());
         let (_, _, w, h, borrowed) =
@@ -1300,7 +1248,6 @@ mod tests {
         assert_eq!((w, h), (24, 8));
         assert!(matches!(borrowed, Cow::Borrowed(_)));
 
-        // 2. Region with transparent margins + odd visible height (single combined crop+pad).
         let mut padded_rgba = vec![0u8; 20 * 10 * 4];
         for y in 2..7usize {
             for x in 3..15usize {
@@ -1314,7 +1261,6 @@ mod tests {
             vec![EncodeRegion::from_rgba(100, 200, 20, 10, padded_rgba)],
         );
 
-        // 3. Fully transparent single region is skipped cleanly.
         let cue_empty = EncodeCue::new(
             3000,
             4000,
@@ -1341,8 +1287,8 @@ mod tests {
         assert_eq!(f0.rgba, tight_rgba);
 
         let f1 = parser.render_at_index(1).expect("trimmed odd-height cue renders");
-        assert_eq!((f1.x, f1.y, f1.width, f1.height), (103, 202, 12, 6)); // 5px trimmed + 1 even pad
+        assert_eq!((f1.x, f1.y, f1.width, f1.height), (103, 202, 12, 6));
         assert_eq!(&f1.rgba[0..4], &[255, 220, 0, 255]);
-        assert_eq!(f1.rgba[(5 * 12) * 4 + 3], 0); // padded bottom row is transparent
+        assert_eq!(f1.rgba[(5 * 12) * 4 + 3], 0);
     }
 }

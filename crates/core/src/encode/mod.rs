@@ -274,7 +274,6 @@ impl PixelBuffer {
         }
     }
 
-    /// Borrow RGBA bytes directly when already `Rgba`, or expand `Indexed` pixels to an owned `Vec`.
     pub(crate) fn as_rgba_cow(&self) -> Cow<'_, [u8]> {
         match self {
             Self::Rgba(buf) => Cow::Borrowed(buf.as_slice()),
@@ -513,7 +512,7 @@ pub fn blend_rgba_pixel(dst: &mut [u8; 4], src: [u8; 4]) {
     }
     let da = dst[3] as u32;
     let inv_sa = 255 - sa;
-    let out_a = sa * 255 + da * inv_sa; // scaled by 255
+    let out_a = sa * 255 + da * inv_sa;
     if out_a == 0 {
         *dst = [0, 0, 0, 0];
         return;
@@ -539,8 +538,6 @@ pub fn composite_regions_to_rgba(
     composite_region_refs_to_rgba(&refs, screen_width, screen_height)
 }
 
-/// Composite referenced `EncodeRegion`s in exact slice z-order into a single tight bounding RGBA `EncodeRegion`.
-/// Avoids cloning `EncodeRegion` pixel buffers when inputs are already `PixelBuffer::Rgba`.
 pub(crate) fn composite_region_refs_to_rgba(
     regions: &[&EncodeRegion],
     screen_width: u16,
@@ -550,7 +547,6 @@ pub(crate) fn composite_region_refs_to_rgba(
         return None;
     }
 
-    // Fast path for a single region: avoid allocating an intermediate canvas and blending over zeros.
     if regions.len() == 1 {
         let r = &regions[0];
         if r.width == 0 || r.height == 0 {
@@ -782,15 +778,6 @@ fn bbox_groups_overlap(a: &RegionBBoxGroup, b: &RegionBBoxGroup) -> bool {
     a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2
 }
 
-/// Partition `regions` (in ascending z-order) into minimal pairwise bounding-box-disjoint
-/// connected components.
-///
-/// - Any single-region component that never collides with another component's bounding box is
-///   preserved untouched without RGBA compositing.
-/// - Any colliding component (including transitive / bounding-box-expansion collisions) is
-///   composited in its exact original ascending z-order.
-/// - Because all emitted components have strictly disjoint bounding boxes, the full-frame
-///   composited image is guaranteed pixel-for-pixel identical to compositing all regions in z-order.
 pub(crate) fn merge_overlapping_region_refs(
     regions: &[&EncodeRegion],
     screen_width: u16,
@@ -823,7 +810,6 @@ pub(crate) fn merge_overlapping_region_refs(
         })
         .collect();
 
-    // Iteratively merge any two groups whose bounding boxes overlap until a fixed point is reached.
     let mut changed = true;
     while changed {
         changed = false;
@@ -870,8 +856,6 @@ pub(crate) fn merge_overlapping_region_refs(
     out
 }
 
-/// Normalize a list of cues into strictly non-overlapping, time-ordered intervals,
-/// borrowing non-overlapping cues without cloning their pixel buffers.
 pub(crate) fn flatten_timeline_cow<'a>(
     cues: &'a [EncodeCue],
     screen_width: u16,
@@ -936,7 +920,6 @@ pub(crate) fn flatten_timeline_cow<'a>(
     )
 }
 
-/// Owned variant of [`flatten_timeline`] that moves non-overlapping cues without cloning bitmaps.
 pub(crate) fn flatten_timeline_owned(
     mut cues: Vec<EncodeCue>,
     screen_width: u16,
@@ -1006,7 +989,6 @@ fn flatten_overlapping_cues(
     screen_width: u16,
     screen_height: u16,
 ) -> Vec<EncodeCue> {
-    // O(N log N) sweep-line interval partitioning across all unique boundary timestamps.
     let mut points = Vec::with_capacity(cues.len() * 2);
     for cue in cues {
         points.push(cue.start_ms);
@@ -1034,7 +1016,6 @@ fn flatten_overlapping_cues(
             continue;
         }
 
-        // Expire cues whose end_ms <= seg_start.
         while let Some(&Reverse((end_ms, rank))) = end_heap.peek() {
             if end_ms <= seg_start {
                 end_heap.pop();
@@ -1044,7 +1025,6 @@ fn flatten_overlapping_cues(
             }
         }
 
-        // Activate cues starting at or before seg_start (sorted by start_ms).
         while next_cue < non_empty.len() && non_empty[next_cue].start_ms <= seg_start {
             let end_ms = non_empty[next_cue].end_ms;
             if end_ms > seg_start {
@@ -1076,9 +1056,6 @@ fn flatten_overlapping_cues(
             continue;
         }
 
-        // Multiple active cues: partition regions into disjoint connected components so
-        // colliding layers are composited in z-order while non-colliding layers (e.g. a top
-        // sign + overlapping bottom dialogue) stay separate without creating a full-screen canvas.
         region_refs.clear();
         let mut forced = false;
         for &rank in &active_ranks {
@@ -1276,7 +1253,6 @@ mod tests {
     fn flatten_timeline_owned_and_cow_match_flatten_timeline() {
         let r1 = EncodeRegion::from_rgba(10, 10, 2, 2, [255, 0, 0, 255].repeat(4));
         let r2 = EncodeRegion::from_rgba(50, 50, 2, 2, [0, 255, 0, 255].repeat(4));
-        // Unsorted non-overlapping
         let cues = vec![
             EncodeCue::new(5000, 7000, vec![r2.clone()]),
             EncodeCue::new(1000, 3000, vec![r1.clone()]),
@@ -1314,7 +1290,6 @@ mod tests {
             vec![EncodeRegion::from_rgba(100, 200, w, h, rgba.clone())],
         );
 
-        // PGS -> cues_from_pgs (must yield Indexed) -> DVB -> cues_from_dvb (must yield Indexed) -> PGS
         let sup = encode_pgs(std::slice::from_ref(&cue), PgsEncodeOptions::new(720, 480)).unwrap();
         let mut pgs_parser = crate::PgsParser::new();
         pgs_parser.parse(&sup);
@@ -1352,7 +1327,6 @@ mod tests {
         assert_eq!(frame.compositions[0].width, w);
         assert_eq!(frame.compositions[0].height, h);
 
-        // VobSub (non-debanded) -> cues_from_vobsub (must yield Indexed); debanded -> RGBA fallback.
         let vob = encode_vobsub(&[cue], VobSubEncodeOptions::default()).unwrap();
         let mut vob_parser = crate::VobSubParser::new();
         vob_parser.load_from_data(&vob.idx, vob.sub);
@@ -1408,18 +1382,15 @@ mod tests {
         ];
 
         let flat = flatten_timeline(&cues, 1920, 1080, TimelineMode::FlattenOverlaps).unwrap();
-        // Intervals: [0..1000], [1000..2000], [2000..3000], [3000..4000], [4000..5000]
         assert_eq!(flat.len(), 5);
         let overlap_slice = &flat[2];
         assert_eq!((overlap_slice.start_ms, overlap_slice.end_ms), (2000, 3000));
-        // Top sign stays untouched as region 0; bot1 + bot2 merge into compact bottom region 1!
         assert_eq!(overlap_slice.regions.len(), 2);
         assert_eq!(overlap_slice.regions[0], top);
         assert_eq!(overlap_slice.regions[1].y, 940);
         assert_eq!(overlap_slice.regions[1].height, 60);
         assert!(!overlap_slice.regions[0].overlaps(&overlap_slice.regions[1]));
 
-        // Full-frame pixel parity against naive compositing of all 3 in z-order.
         let expected = render_regions_to_canvas(&[top, bot1, bot2], 400, 1020);
         let actual = render_regions_to_canvas(&overlap_slice.regions, 400, 1020);
         assert_eq!(actual, expected);
@@ -1427,7 +1398,6 @@ mod tests {
 
     #[test]
     fn flatten_z_order_occlusion_and_bbox_expansion_parity() {
-        // Case 1: Transitive z-order chain A(z=0) <-> B(z=1) <-> C(z=2) with semi-transparent overlap.
         let a = EncodeRegion::from_rgba(10, 10, 30, 30, vec![255, 0, 0, 200].repeat(900));
         let b = EncodeRegion::from_rgba(25, 25, 30, 30, vec![0, 255, 0, 150].repeat(900));
         let c = EncodeRegion::from_rgba(40, 40, 30, 30, vec![0, 0, 255, 180].repeat(900));
@@ -1444,7 +1414,6 @@ mod tests {
             render_regions_to_canvas(&[a, b, c], 128, 128)
         );
 
-        // Case 2: B(z=1) is disjoint from A(z=0) and C(z=2), yet sits inside union(A, C) bbox!
         let r0 = EncodeRegion::from_rgba(0, 0, 30, 30, vec![255, 0, 0, 255].repeat(900));
         let r1 = EncodeRegion::from_rgba(35, 0, 20, 15, vec![0, 255, 0, 255].repeat(300));
         let r2 = EncodeRegion::from_rgba(20, 20, 40, 40, vec![0, 0, 255, 180].repeat(1600));
@@ -1457,7 +1426,6 @@ mod tests {
         ];
         let flat2 = flatten_timeline(&cues2, 128, 128, TimelineMode::FlattenOverlaps).unwrap();
         assert_eq!(flat2.len(), 1);
-        // r0+r1+r2 form one disjoint bbox group; r3 stays completely separate!
         assert_eq!(flat2[0].regions.len(), 2);
         assert!(!flat2[0].regions[0].overlaps(&flat2[0].regions[1]));
         assert_eq!(
@@ -1468,7 +1436,6 @@ mod tests {
 
     #[test]
     fn flatten_sweepline_matches_naive_reference_on_dense_overlaps() {
-        // 80 cues with staggered, nested, and identical boundaries + forced flags.
         let mut cues = Vec::new();
         for i in 0..80u32 {
             let start = (i / 3) * 100;
@@ -1493,7 +1460,6 @@ mod tests {
 
         let flat = flatten_timeline(&cues, 128, 128, TimelineMode::FlattenOverlaps).unwrap();
 
-        // Build independent naive O(N^2) reference over sorted boundary points.
         let mut sorted_idx: Vec<usize> = (0..cues.len()).collect();
         sorted_idx.sort_by_key(|&i| (cues[i].start_ms, cues[i].end_ms, i));
         let mut pts = BTreeSet::new();
@@ -1529,7 +1495,6 @@ mod tests {
             assert_eq!((actual.start_ms, actual.end_ms), (*es, *ee));
             assert_eq!(actual.forced, *eforced);
             assert_eq!(actual.fade, *efade);
-            // All emitted regions in every slice must be strictly pairwise disjoint!
             for (i, a) in actual.regions.iter().enumerate() {
                 for b in &actual.regions[i + 1..] {
                     assert!(!a.overlaps(b), "emitted regions must be pairwise disjoint");

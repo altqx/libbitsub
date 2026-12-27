@@ -1,5 +1,3 @@
-//! Object Definition Segment parsing.
-
 use super::MAX_PGS_OBJECT_DATA_LEN;
 use crate::utils::BigEndianReader;
 
@@ -36,7 +34,6 @@ impl ObjectDefinitionSegment {
                 return None;
             }
 
-            // First segment includes dimensions
             let data_length = reader.read_u24()?;
             if data_length == 0 || (data_length as usize) > MAX_PGS_OBJECT_DATA_LEN {
                 return None;
@@ -50,7 +47,6 @@ impl ObjectDefinitionSegment {
                 return None;
             }
 
-            // Continuation segment - only raw data
             let data = reader.read_bytes(length - 4)?;
             (0, 0, 0, data)
         };
@@ -79,12 +75,9 @@ impl ObjectDefinitionSegment {
     }
 }
 
-/// Storage for an indexed ODS RLE payload.
 #[derive(Debug, Clone)]
 pub(crate) enum OdsData {
-    /// Byte range `[start..end)` inside `PgsParser::owned_buffer` (zero-copy).
     Range(usize, usize),
-    /// Owned RLE bytes (used by incremental streaming `feed()`).
     Owned(Vec<u8>),
 }
 
@@ -106,8 +99,6 @@ impl OdsData {
     }
 }
 
-/// Internal Object Definition Segment that avoids copying RLE payloads when
-/// backed by an owned PGS buffer.
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedObjectSegment {
     pub id: u16,
@@ -120,8 +111,6 @@ pub(crate) struct IndexedObjectSegment {
 }
 
 impl IndexedObjectSegment {
-    /// Parse an ODS segment payload starting at `payload_start` within `buf`.
-    /// When `zero_copy` is true, stores a byte range into `buf` instead of copying.
     #[inline]
     pub fn parse_from_buffer(
         buf: &[u8],
@@ -242,7 +231,6 @@ impl AssembledObject {
         // but those were already parsed above — `data` only contains the RLE payload.
         let payload_size = declared_size.saturating_sub(4);
 
-        // Combine all data segments
         let total_size = segments
             .iter()
             .try_fold(0usize, |acc, segment| acc.checked_add(segment.data.len()))?;
@@ -302,8 +290,8 @@ mod tests {
         let segment = ObjectDefinitionSegment {
             id: 1,
             version: 0,
-            sequence_flag: 0xC0, // first + last
-            data_length: 7,      // 4 (width + height) + 3 bytes RLE
+            sequence_flag: 0xC0,
+            data_length: 7,
             width: 32,
             height: 32,
             data: vec![1, 2, 3],

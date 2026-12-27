@@ -214,7 +214,6 @@
         const out = document.getElementById('out')
         out.textContent = lines.join('\n') || JSON.stringify(payload)
         out.className = payload.ok ? 'ok' : 'fail'
-        // Beacon-style post so the runner unblocks even if the tab is torn down next.
         try {
           await fetch('/results', {
             method: 'POST',
@@ -233,7 +232,6 @@
         const canvas2d = canvas2dRender(frame)
         const canvasDelta = maxDelta(canvas2d, software)
 
-        // Required backends first; GPU is best-effort with a hard timeout so CI never hangs.
         const [webgl2, webgpu] = await Promise.all([
           withTimeout(maybeWebGL2(frame, software), GPU_TIMEOUT_MS, 'WebGL2'),
           withTimeout(maybeWebGPU(frame, software), GPU_TIMEOUT_MS, 'WebGPU')

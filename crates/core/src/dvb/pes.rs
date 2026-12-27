@@ -1,11 +1,17 @@
-//! PES / ES framing and `"DV"` PTS-framed dump parsing.
-
 use memchr::memchr;
 
 use super::segment::{STUFFING, SYNC_BYTE, Segment};
 
 /// libbitsub DVB dump magic: `"DV"`.
 pub const DV_MAGIC: [u8; 2] = [b'D', b'V'];
+
+pub(crate) const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrailingNoiseMode {
+    Keep,
+    Discard,
+}
 
 #[derive(Debug, Clone)]
 pub struct TimedPayload {
@@ -15,7 +21,6 @@ pub struct TimedPayload {
     pub payload: Vec<u8>,
 }
 
-/// Zero-copy slice reference to a timed payload within a stream buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimedPayloadSpan {
     pub pts_ms: u32,
@@ -56,7 +61,6 @@ pub fn looks_like_dvb(data: &[u8]) -> bool {
 fn looks_like_dvb_payload(data: &[u8]) -> bool {
     let mut offset = 0usize;
 
-    // Optional PES data field prefix.
     if data.len() >= 3 && data[0] == 0x20 && data[1] == 0x00 && data[2] == SYNC_BYTE {
         offset = 2;
     }
@@ -124,7 +128,7 @@ fn looks_like_mpeg_pes_dvb(data: &[u8]) -> bool {
 /// Parse as many complete timed units as possible from `data`.
 /// Returns `(units, bytes_consumed)`.
 pub fn parse_timed_stream(data: &[u8]) -> (Vec<TimedPayload>, usize) {
-    let (spans, consumed) = scan_timed_stream_spans(data, false);
+    let (spans, consumed) = scan_timed_stream_spans(data, TrailingNoiseMode::Keep);
     let units = spans
         .into_iter()
         .map(|span| TimedPayload {
@@ -135,47 +139,37 @@ pub fn parse_timed_stream(data: &[u8]) -> (Vec<TimedPayload>, usize) {
     (units, consumed)
 }
 
-/// Zero-copy scan for complete timed units in `data`.
-///
-/// When `discard_trailing_noise` is true (used by streaming `DvbParser::feed()`),
-/// non-PES/non-DV junk bytes are consumed up to `data.len().saturating_sub(3)`,
-/// preserving only the trailing 3 bytes that could split a 4-byte `00 00 01 BD`
-/// PES start code across incoming chunk boundaries.
 pub(crate) fn scan_timed_stream_spans(
     data: &[u8],
-    discard_trailing_noise: bool,
+    trailing_noise: TrailingNoiseMode,
 ) -> (Vec<TimedPayloadSpan>, usize) {
     if data.is_empty() {
         return (Vec::new(), 0);
     }
 
     if data.len() >= 2 && data[0] == DV_MAGIC[0] && data[1] == DV_MAGIC[1] {
-        // When streaming with noise draining enabled, reject impossible DV frame
-        // lengths (> 32 MiB) so random noise containing "DV" cannot pin `pending`
-        // until the pending limit is exceeded.
-        let bogus_dv_in_noise = discard_trailing_noise
+        let bogus_dv_in_noise = trailing_noise == TrailingNoiseMode::Discard
             && data.len() >= 10
-            && u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize > 32 * 1024 * 1024;
+            && u32::from_be_bytes([data[6], data[7], data[8], data[9]]) as usize
+                > MAX_PENDING_BYTES;
         if !bogus_dv_in_noise {
             return scan_dv_framed_spans(data);
         }
     }
 
-    // Preserve a lone leading 'D' in case the next chunk completes a "DV" header.
     if data.len() == 1 && data[0] == DV_MAGIC[0] {
         return (Vec::new(), 0);
     }
 
     if let Some(pes_start) = find_pes_start(data) {
-        let (spans, consumed) = scan_mpeg_pes_spans(data, pes_start, discard_trailing_noise);
+        let (spans, consumed) = scan_mpeg_pes_spans(data, pes_start, trailing_noise);
         return (spans, consumed);
     }
 
-    if discard_trailing_noise {
+    if trailing_noise == TrailingNoiseMode::Discard {
         return (Vec::new(), data.len().saturating_sub(3));
     }
 
-    // Raw ES without timestamps cannot form cues.
     (Vec::new(), 0)
 }
 
@@ -225,7 +219,7 @@ fn scan_dv_framed_spans(data: &[u8]) -> (Vec<TimedPayloadSpan>, usize) {
 fn scan_mpeg_pes_spans(
     data: &[u8],
     pes_start: usize,
-    discard_trailing_noise: bool,
+    trailing_noise: TrailingNoiseMode,
 ) -> (Vec<TimedPayloadSpan>, usize) {
     let mut spans = Vec::new();
     let mut offset = pes_start;
@@ -236,12 +230,11 @@ fn scan_mpeg_pes_spans(
             && data[offset + 2] == 0x01
             && data[offset + 3] == 0xBD)
         {
-            // Resync via SIMD-accelerated memchr search.
             if let Some(rel) = find_pes_start(&data[offset..]) {
                 offset += rel;
                 continue;
             }
-            if discard_trailing_noise {
+            if trailing_noise == TrailingNoiseMode::Discard {
                 offset = data.len().saturating_sub(3);
             }
             break;
@@ -267,9 +260,7 @@ fn scan_mpeg_pes_spans(
         offset += total;
     }
 
-    // Drain any 4..=8 trailing non-PES bytes after the last parsed packet so
-    // streaming feed() never accumulates trailing noise.
-    if discard_trailing_noise
+    if trailing_noise == TrailingNoiseMode::Discard
         && offset + 4 <= data.len()
         && !(data[offset] == 0x00
             && data[offset + 1] == 0x00
@@ -306,7 +297,6 @@ fn extract_pes_payload(packet: &[u8]) -> Option<&[u8]> {
     parse_pes_packet(packet).map(|(_, payload)| payload)
 }
 
-/// Parse one PES packet starting with `00 00 01 BD`, returning `(pts_90k, payload_start, payload_end)`.
 fn parse_pes_packet_range(packet: &[u8]) -> Option<(u64, usize, usize)> {
     if packet.len() < 9 {
         return None;
@@ -321,7 +311,6 @@ fn parse_pes_packet_range(packet: &[u8]) -> Option<(u64, usize, usize)> {
         return None;
     }
 
-    // Optional PES header
     let flags = packet[7];
     let header_data_length = packet[8] as usize;
     let header_end = 9 + header_data_length;
@@ -339,7 +328,6 @@ fn parse_pes_packet_range(packet: &[u8]) -> Option<(u64, usize, usize)> {
     Some((pts_90k, header_end, packet_end))
 }
 
-/// Parse one PES packet starting with `00 00 01 BD`.
 fn parse_pes_packet(packet: &[u8]) -> Option<(u64, &[u8])> {
     let (pts_90k, start, end) = parse_pes_packet_range(packet)?;
     Some((pts_90k, &packet[start..end]))
@@ -447,7 +435,7 @@ mod tests {
             0x00,
             0xFF,
         ];
-        let framed = encode_dv_frame(90_000, &payload); // 1 second
+        let framed = encode_dv_frame(90_000, &payload);
         assert!(looks_like_dvb(&framed));
 
         let (units, consumed) = parse_timed_stream(&framed);
@@ -557,13 +545,12 @@ mod tests {
         noise[1021] = 0x00;
         noise[1022] = 0x00;
         noise[1023] = 0x01;
-        let (spans, consumed) = scan_timed_stream_spans(&noise, true);
+        let (spans, consumed) = scan_timed_stream_spans(&noise, TrailingNoiseMode::Discard);
         assert!(spans.is_empty());
         assert_eq!(consumed, 1021);
         assert_eq!(&noise[consumed..], &[0x00, 0x00, 0x01]);
 
-        // Lone 'D' must be preserved in case 'V' arrives in the next chunk.
-        let (spans_d, consumed_d) = scan_timed_stream_spans(b"D", true);
+        let (spans_d, consumed_d) = scan_timed_stream_spans(b"D", TrailingNoiseMode::Discard);
         assert!(spans_d.is_empty());
         assert_eq!(consumed_d, 0);
     }

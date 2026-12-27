@@ -38,13 +38,10 @@ describe('pixel-level golden images (software / Canvas2D path)', () => {
     expect(pixels.width).toBe(32)
     expect(pixels.height).toBe(16)
 
-    // Outside the composition must stay transparent.
     expect(samplePixel(pixels, 0, 0)).toEqual([0, 0, 0, 0])
-    // Inside the composition must be opaque red.
     expect(samplePixel(pixels, 4, 2)).toEqual([255, 0, 0, 255])
     expect(samplePixel(pixels, 11, 5)).toEqual([255, 0, 0, 255])
 
-    // Durable golden fingerprint for this synthetic fixture.
     expect(fingerprintRgba(pixels.data)).toBe('35408985')
   })
 

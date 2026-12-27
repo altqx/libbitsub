@@ -6,7 +6,6 @@ use js_sys::Uint8Array;
 use libbitsub_core as core;
 use wasm_bindgen::prelude::*;
 
-// Use dlmalloc as the global allocator (matches root libbitsub WASM crate).
 #[global_allocator]
 static ALLOC: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
@@ -16,10 +15,6 @@ pub fn init() {
     #[cfg(feature = "console_error_panic_hook")]
     console_error_panic_hook::set_once();
 }
-
-// =============================================================================
-// Internal conversion helpers
-// =============================================================================
 
 fn err_js(msg: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&msg.to_string())
@@ -307,10 +302,6 @@ impl PendingCue {
         }
     }
 }
-
-// =============================================================================
-// 1. Stateful & Incremental Graphical Subtitle Encoders
-// =============================================================================
 
 /// Stateful and incremental Blu-ray PGS (`.sup`) encoder.
 #[wasm_bindgen]
@@ -1029,10 +1020,6 @@ impl WasmDvbEncoder {
     }
 }
 
-// =============================================================================
-// 2. Text & Full ASS Rasterization Engine
-// =============================================================================
-
 /// Rasterized RGBA cues returned by `WasmTextSubtitleEngine::renderTextToCues`.
 #[wasm_bindgen]
 pub struct WasmRenderedCues {
@@ -1281,8 +1268,6 @@ impl WasmTextSubtitleEngine {
         st.angle_z = angle_z;
     }
 
-    // --- Programmatic plain text cue builder ---
-
     #[wasm_bindgen(js_name = clearPlainCues)]
     pub fn clear_plain_cues(&mut self) {
         self.plain_cues.clear();
@@ -1394,8 +1379,6 @@ impl WasmTextSubtitleEngine {
             forced,
         });
     }
-
-    // --- Direct text -> graphical format encoders ---
 
     #[wasm_bindgen(js_name = encodeTextToPgs)]
     #[allow(clippy::too_many_arguments)]
@@ -1579,8 +1562,6 @@ impl WasmTextSubtitleEngine {
         Ok(Uint8Array::from(bytes.as_slice()))
     }
 
-    // --- Staged plain text cues -> graphical formats ---
-
     #[wasm_bindgen(js_name = encodePlainCuesToPgs)]
     #[allow(clippy::too_many_arguments)]
     pub fn encode_plain_cues_to_pgs(
@@ -1755,8 +1736,6 @@ impl WasmTextSubtitleEngine {
         Ok(Uint8Array::from(bytes.as_slice()))
     }
 
-    // --- Rasterize to positioned RGBA cues ---
-
     #[wasm_bindgen(js_name = renderTextToCues)]
     pub fn render_text_to_cues(
         &mut self,
@@ -1804,10 +1783,6 @@ fn parse_text_for_wasm(
     res.map_err(err_js)
 }
 
-// =============================================================================
-// 3. Cross-Format Transcoding Helpers
-// =============================================================================
-
 fn resolve_dim(override_val: u16, parsed_val: u16, fallback: u16) -> u16 {
     if override_val > 0 {
         override_val
@@ -1824,29 +1799,32 @@ fn parse_pgs_cues(pgs_data: &[u8]) -> (u16, u16, Vec<core::EncodeCue>) {
     core::cues_from_pgs(&mut parser)
 }
 
+fn parse_vobsub_without_deband<E>(
+    load: impl FnOnce(&mut core::VobSubParser) -> Result<(), E>,
+) -> Result<(u16, u16, String, Vec<core::EncodeCue>), E> {
+    let mut parser = core::VobSubParser::new();
+    load(&mut parser)?;
+    parser.set_deband_enabled(false);
+    let lang = parser.language();
+    let (w, h, cues) = core::cues_from_vobsub(&mut parser);
+    Ok((w, h, lang, cues))
+}
+
 fn parse_vobsub_cues(
     idx_content: &str,
     sub_data: &[u8],
 ) -> (u16, u16, String, Vec<core::EncodeCue>) {
-    let mut parser = core::VobSubParser::new();
-    parser.load_from_data(idx_content, sub_data.to_vec());
-    // Disable debanding AFTER load_from_data (which resets parser state via dispose()).
-    parser.set_deband_enabled(false);
-    let lang = parser.language();
-    let (w, h, cues) = core::cues_from_vobsub(&mut parser);
-    (w, h, lang, cues)
+    let Ok(parsed) = parse_vobsub_without_deband::<std::convert::Infallible>(|parser| {
+        parser.load_from_data(idx_content, sub_data.to_vec());
+        Ok(())
+    });
+    parsed
 }
 
 fn parse_vobsub_mks_cues(
     mks_data: &[u8],
 ) -> Result<(u16, u16, String, Vec<core::EncodeCue>), JsValue> {
-    let mut parser = core::VobSubParser::new();
-    parser.load_from_mks(mks_data).map_err(err_js)?;
-    // Disable debanding AFTER load_from_mks (which resets parser state via dispose()).
-    parser.set_deband_enabled(false);
-    let lang = parser.language();
-    let (w, h, cues) = core::cues_from_vobsub(&mut parser);
-    Ok((w, h, lang, cues))
+    parse_vobsub_without_deband(|parser| parser.load_from_mks(mks_data).map_err(err_js))
 }
 
 fn parse_dvb_cues(dvb_data: &[u8]) -> (u16, u16, Vec<core::EncodeCue>) {

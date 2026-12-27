@@ -1,45 +1,44 @@
-import { describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 
 import * as modernGlue from '../../pkg/libbitsub'
 import * as compatGlue from '../../pkg-compat/libbitsub'
+import * as wasmApi from './wasm'
 
-type WasmApi = typeof import('./wasm')
 type Glue = typeof modernGlue
-
-/** Import a fresh copy of ./wasm so its cached variant detection runs again. */
-function importFreshWasmApi(): Promise<WasmApi> {
-  return import(`./wasm.ts?fresh=${crypto.randomUUID()}`)
-}
 
 const pkgRoot = new URL('../../', import.meta.url)
 const readBytes = (path: string) => readFileSync(new URL(path, pkgRoot))
 
 describe('WASM variant selection', () => {
-  test('uses the modern build when reference types, multi-value, and SIMD128 validate', async () => {
-    const api = await importFreshWasmApi()
-
-    expect(api.getWasmVariant()).toBe('modern')
-    expect(api.getWasmUrl()).toEndWith('/pkg/libbitsub_bg.wasm')
-    expect(api.getWasmGlueUrl()).toEndWith('/pkg/libbitsub.js')
+  beforeEach(() => {
+    wasmApi.resetWasmForTests()
   })
 
-  test('falls back to the compat build when SIMD128 validation fails despite reference types and multi-value', async () => {
+  afterEach(() => {
+    wasmApi.resetWasmForTests()
+  })
+
+  test('uses the modern build when reference types, multi-value, and SIMD128 validate', () => {
+    expect(wasmApi.getWasmVariant()).toBe('modern')
+    expect(wasmApi.getWasmUrl()).toEndWith('/pkg/libbitsub_bg.wasm')
+    expect(wasmApi.getWasmGlueUrl()).toEndWith('/pkg/libbitsub.js')
+  })
+
+  test('falls back to the compat build when SIMD128 validation fails despite reference types and multi-value', () => {
     let callCount = 0
     const validate = spyOn(WebAssembly, 'validate').mockImplementation(() => {
       callCount += 1
-      // First two probes (multi-value + reference types) pass; 3rd probe (SIMD128) fails
       return callCount <= 2
     })
-    const api = await importFreshWasmApi()
     try {
-      expect(api.getWasmVariant()).toBe('compat')
+      expect(wasmApi.getWasmVariant()).toBe('compat')
       expect(callCount).toBe(3)
     } finally {
       validate.mockRestore()
     }
-    expect(api.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
-    expect(api.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
+    expect(wasmApi.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
+    expect(wasmApi.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
   })
 
   test('falls back to the compat build cleanly if WebAssembly.validate throws on SIMD128 probe', async () => {
@@ -49,35 +48,33 @@ describe('WASM variant selection', () => {
       if (callCount <= 2) return true
       throw new TypeError('unsupported SIMD opcode')
     })
-    const api = await importFreshWasmApi()
     try {
-      expect(api.getWasmVariant()).toBe('compat')
+      expect(wasmApi.getWasmVariant()).toBe('compat')
       expect(callCount).toBe(3)
     } finally {
       validate.mockRestore()
     }
-    expect(api.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
-    expect(api.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
+    expect(wasmApi.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
+    expect(wasmApi.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
 
-    await api.initWasm()
-    const parser = new (api.getWasm().PgsParser)()
+    await wasmApi.initWasm()
+    const parser = new (wasmApi.getWasm().PgsParser)()
     expect(parser.count).toBe(0)
     parser.free()
   })
 
   test('falls back to the compat build when the engine rejects those features', async () => {
     const validate = spyOn(WebAssembly, 'validate').mockReturnValue(false)
-    const api = await importFreshWasmApi()
     try {
-      expect(api.getWasmVariant()).toBe('compat')
+      expect(wasmApi.getWasmVariant()).toBe('compat')
     } finally {
       validate.mockRestore()
     }
-    expect(api.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
-    expect(api.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
+    expect(wasmApi.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
+    expect(wasmApi.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
 
-    await api.initWasm()
-    const parser = new (api.getWasm().VobSubParser)()
+    await wasmApi.initWasm()
+    const parser = new (wasmApi.getWasm().VobSubParser)()
     parser.loadFromData(readBytes('src/testfiles/vobsub.idx').toString('utf8'), readBytes('src/testfiles/vobsub.sub'))
     expect(parser.count).toBeGreaterThan(0)
     parser.free()
@@ -131,18 +128,13 @@ describe('compat build parity', () => {
   })
 
   test('compat and modern builds decode PGS identically via zero-clone SubtitleFrame accessors', () => {
-    // Minimal 1-cue PGS stream (4x2 solid rectangle, palette index 1)
     const pgsBytes = new Uint8Array([
-      // PCS
       0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x13, 0x07, 0x80, 0x04, 0x38, 0x10, 0x00,
       0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x20,
-      // PDS (2 entries)
       0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x10, 0x80, 0x80,
       0x00, 0x01, 0xeb, 0x80, 0x80, 0xff,
-      // ODS (4x2, 8 literal pixels of index 1)
       0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x13, 0x00, 0x01, 0x00, 0xc0, 0x00, 0x00,
       0x0c, 0x00, 0x04, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-      // END
       0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00
     ])
 

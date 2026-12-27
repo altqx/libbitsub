@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
+import { DEFAULT_COALESCE_CHUNK_BYTES } from './range-loader'
 import * as worker from './worker'
 import type { WorkerRequest, WorkerResponse } from './types'
 
@@ -26,7 +27,7 @@ const context2d = {
   globalAlpha: 1
 }
 
-function pgsSegment(pts90k: number, type: number, payload: number[]): Uint8Array {
+function pgsSegment(pts90k: number, type: number, payload: ArrayLike<number>): Uint8Array {
   const out = new Uint8Array(13 + payload.length)
   out[0] = 0x50
   out[1] = 0x47
@@ -73,6 +74,20 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array {
     offset += part.byteLength
   }
   return out
+}
+
+const PGS_SKIPPED_SEGMENT_TYPE = 0x00
+const PGS_FILLER_PAYLOAD_BYTES = 60_000
+
+function padPgsChunkPastCoalesceThreshold(
+  pts90k: number,
+  data: Uint8Array,
+  minBytes = DEFAULT_COALESCE_CHUNK_BYTES
+): Uint8Array {
+  if (data.byteLength >= minBytes) return data
+  const fillerSegment = pgsSegment(pts90k, PGS_SKIPPED_SEGMENT_TYPE, new Uint8Array(PGS_FILLER_PAYLOAD_BYTES))
+  const fillerCount = Math.ceil((minBytes - data.byteLength) / fillerSegment.byteLength)
+  return concatBytes(...Array.from({ length: fillerCount }, () => fillerSegment), data)
 }
 
 function createVideo(): HTMLVideoElement {
@@ -491,7 +506,6 @@ describe('live PGS/DVB renderers', () => {
     })
 
     try {
-      // First cue MUST paint BEFORE second chunk is released and BEFORE EOF!
       await firstCueDrawnPromise
       expect(drawImageCalls).toBe(1)
       expect(onLoadedCalled).toBe(false)
@@ -500,7 +514,6 @@ describe('live PGS/DVB renderers', () => {
       await loadedPromise
       expect(onLoadedCalled).toBe(true)
       expect(renderer.getMetadata()?.cueCount).toBe(3)
-      // No duplicate consecutive loadedBytes at the same byte count
       expect(progressLoaded.length).toBeLessThanOrEqual(2)
       expect(progressLoaded.at(-1)).toBe(firstChunk.byteLength + secondChunk.byteLength)
     } finally {
@@ -512,26 +525,16 @@ describe('live PGS/DVB renderers', () => {
 
   test('does not flash earlier PGS cues while streaming when playback is past the indexed range', async () => {
     const originalFetch = globalThis.fetch
-    // Pad middle chunks past ChunkCoalescer's 256 KiB batch threshold using O(1)-skipped PGS segments.
-    const filler = new Uint8Array(60_000)
-    const padChunk = (pts90k: number, data: Uint8Array): Uint8Array => {
-      const seg = new Uint8Array(13 + filler.length)
-      seg[0] = 0x50
-      seg[1] = 0x47
-      seg[2] = (pts90k >>> 24) & 0xff
-      seg[3] = (pts90k >>> 16) & 0xff
-      seg[4] = (pts90k >>> 8) & 0xff
-      seg[5] = pts90k & 0xff
-      seg[10] = 0x00
-      seg[11] = (filler.length >>> 8) & 0xff
-      seg[12] = filler.length & 0xff
-      return concatBytes(seg, seg, seg, seg, seg, data)
-    }
 
-    // Back-to-back visible cues without clearing display sets in between.
     const chunk1 = concatBytes(makeVisiblePgsCue(1 * 90_000), makeVisiblePgsCue(3 * 90_000))
-    const chunk2 = padChunk(10 * 90_000, concatBytes(makeVisiblePgsCue(10 * 90_000), makeVisiblePgsCue(20 * 90_000)))
-    const chunk3 = padChunk(60 * 90_000, concatBytes(makeVisiblePgsCue(60 * 90_000), makeVisiblePgsCue(65 * 90_000)))
+    const chunk2 = padPgsChunkPastCoalesceThreshold(
+      10 * 90_000,
+      concatBytes(makeVisiblePgsCue(10 * 90_000), makeVisiblePgsCue(20 * 90_000))
+    )
+    const chunk3 = padPgsChunkPastCoalesceThreshold(
+      60 * 90_000,
+      concatBytes(makeVisiblePgsCue(60 * 90_000), makeVisiblePgsCue(65 * 90_000))
+    )
     const chunk4 = makeVisiblePgsCue(120 * 90_000)
 
     const gates = [0, 1, 2].map(() => {
@@ -637,14 +640,12 @@ describe('live PGS/DVB renderers', () => {
       expect(drawImageCalls).toBe(0)
       expect(renderer.getCurrentCueMetadata()).toBeNull()
 
-      // Chunk 3 brackets currentTime (60.5s is in [60s, 65s)): renders cue 4 progressively before EOF.
       gates[1].release()
       await waitForCueCount(6)
       expect(drawImageCalls).toBe(1)
       expect(renderer.getCurrentCueMetadata()?.startTime).toBe(60_000)
       expect(drawnCueStarts).toEqual([60_000])
 
-      // Final chunk finishes without redrawing cue 4.
       gates[2].release()
       await loadedPromise
       expect(drawImageCalls).toBe(1)
@@ -751,11 +752,10 @@ describe('live PGS/DVB renderers', () => {
     })
 
     try {
-      await renderer.append(makeVisiblePgsCue(90_000)) // t=1.0s (active at t=1.5s)
+      await renderer.append(makeVisiblePgsCue(90_000))
       expect(drawImageCalls).toBe(1)
       expect(loadedEvents).toBe(1)
 
-      // Append 50 future cues that do not change active cue 0
       for (let i = 1; i <= 50; i += 1) {
         await renderer.append(pgsEndDisplaySet((i + 2) * 90_000))
       }
@@ -764,7 +764,6 @@ describe('live PGS/DVB renderers', () => {
       expect(loadedEvents).toBe(1)
       expect(renderer.getMetadata()?.cueCount).toBe(51)
 
-      // Seek past cue 50 where no new cue exists yet, then append a cue at t=100s
       video.currentTime = 100.5
       ;(renderer as any).lastRenderedIndex = -1
       await renderer.append(makeVisiblePgsCue(100 * 90_000))
@@ -850,7 +849,6 @@ describe('live PGS/DVB renderers', () => {
   test('RANGE_FALLBACK falls back to non-range GET (preferRange:false) when explicit rangeRequests fails', async () => {
     const originalFetch = globalThis.fetch
     const cue = makeVisiblePgsCue(90_000)
-    // Pad cue so it exceeds 2 MiB threshold? Use a 2.1 MiB valid PGS buffer or fail range request directly!
     const padded = new Uint8Array(2 * 1024 * 1024 + cue.byteLength)
     padded.set(cue, 0)
 
@@ -871,7 +869,6 @@ describe('live PGS/DVB renderers', () => {
         })
       }
       if (range) {
-        // Non-retryable 403 on range chunk forces RANGE_FALLBACK
         return new Response('forbidden range', { status: 403 })
       }
       return new Response(padded, {
@@ -898,7 +895,6 @@ describe('live PGS/DVB renderers', () => {
     try {
       await loadedPromise
       expect(warnings).toContain('RANGE_FALLBACK')
-      // Final fallback request MUST have NO Range header (preferRange: false)
       expect(seenRanges.at(-1)).toBeNull()
     } finally {
       renderer.dispose()
@@ -948,7 +944,6 @@ describe('live PGS/DVB renderers', () => {
       expect(startedUrls).toContain('https://example.test/movie.sub')
       expect(subAborted).toBe(false)
 
-      // Returning non-retryable 404 for .idx must immediately abort the in-flight .sub fetch
       resolveIdx(new Response('not found', { status: 404 }))
       await errorPromise
       expect(subAborted).toBe(true)
@@ -964,39 +959,39 @@ describe('live PGS/DVB renderers', () => {
     await initWasm()
 
     const pgs = new PgsParser()
-    pgs.feed(pgsEndDisplaySet(90_000)) // cue 0: start=1000ms
+    pgs.feed(pgsEndDisplaySet(90_000))
     const cue0Initial = pgs.getCueMetadata(0)
     expect(cue0Initial?.startTime).toBe(1000)
 
-    pgs.feed(pgsEndDisplaySet(180_000)) // cue 1: start=2000ms -> updates cue 0 endTime to 2000ms
+    pgs.feed(pgsEndDisplaySet(180_000))
     const cue0AfterCue1 = pgs.getCueMetadata(0)
     expect(cue0AfterCue1?.endTime).toBe(2000)
     expect(cue0AfterCue1).not.toBe(cue0Initial)
 
-    pgs.feed(pgsEndDisplaySet(270_000)) // cue 2: start=3000ms -> cue 0 cache entry MUST stay intact!
+    pgs.feed(pgsEndDisplaySet(270_000))
     expect(pgs.getCueMetadata(0)).toBe(cue0AfterCue1)
     pgs.dispose()
 
     const dvb = new DvbParser()
-    dvb.feed(dvbClearCue(90_000)) // cue 0: start=1000ms, end=6000ms
+    dvb.feed(dvbClearCue(90_000))
     const dvb0Initial = dvb.getCueMetadata(0)
     expect(dvb0Initial?.endTime).toBe(6000)
 
-    dvb.feed(dvbClearCue(180_000)) // cue 1: start=2000ms -> shortens cue 0 endTime to 2000ms
+    dvb.feed(dvbClearCue(180_000))
     const dvb0AfterCue1 = dvb.getCueMetadata(0)
     expect(dvb0AfterCue1?.endTime).toBe(2000)
 
-    dvb.feed(dvbClearCue(270_000)) // cue 2: start=3000ms -> cue 0 cache entry MUST stay intact!
+    dvb.feed(dvbClearCue(270_000))
     expect(dvb.getCueMetadata(0)).toBe(dvb0AfterCue1)
     dvb.dispose()
   })
 
   test('PgsRenderer cleanly resets parser on mid-stream ETag change without double-feeding cues', async () => {
     const originalFetch = globalThis.fetch
-    const v1Cue1 = makeVisiblePgsCue(90_000) // t=1s
-    const v1Cue2 = pgsEndDisplaySet(180_000) // t=2s
-    const v2Cue1 = makeVisiblePgsCue(450_000) // t=5s
-    const v2Cue2 = pgsEndDisplaySet(540_000) // t=6s
+    const v1Cue1 = makeVisiblePgsCue(90_000)
+    const v1Cue2 = pgsEndDisplaySet(180_000)
+    const v2Cue1 = makeVisiblePgsCue(450_000)
+    const v2Cue2 = pgsEndDisplaySet(540_000)
     const v2Full = new Uint8Array(v2Cue1.byteLength + v2Cue2.byteLength)
     v2Full.set(v2Cue1, 0)
     v2Full.set(v2Cue2, v2Cue1.byteLength)
@@ -1062,7 +1057,6 @@ describe('live PGS/DVB renderers', () => {
 
     try {
       await loadedPromise
-      // Must contain ONLY v2's 2 cues (5000ms, 6000ms), NOT v1's 1000ms cue!
       expect(renderer.getMetadata()?.cueCount).toBe(2)
       expect(renderer.getCueMetadata(0)?.startTime).toBe(5000)
       expect(renderer.getCueMetadata(1)?.startTime).toBe(6000)
@@ -1144,11 +1138,15 @@ describe('live PGS/DVB renderers', () => {
     const firstCue = makeVisiblePgsCue(90_000)
     let resolveAttach!: () => void
     let attachStarted!: () => void
+    let detachRequested!: () => void
     const attachStartedPromise = new Promise<void>((resolve) => {
       attachStarted = resolve
     })
     const attachGate = new Promise<void>((resolve) => {
       resolveAttach = resolve
+    })
+    const detachRequestedPromise = new Promise<void>((resolve) => {
+      detachRequested = resolve
     })
     const workerRequests: string[] = []
 
@@ -1182,6 +1180,7 @@ describe('live PGS/DVB renderers', () => {
         return { type: 'offscreenAttached' } as WorkerResponse
       }
       if (request.type === 'detachOffscreenCanvas') {
+        detachRequested()
         return { type: 'offscreenDetached' } as WorkerResponse
       }
       return { type: 'disposed' } as WorkerResponse
@@ -1221,11 +1220,10 @@ describe('live PGS/DVB renderers', () => {
 
     try {
       await attachStartedPromise
-      // Dispose while attachOffscreenCanvas is still in flight
       renderer.dispose()
       resolveAttach()
       await (renderer as any).initPromise
-      await new Promise((r) => setTimeout(r, 10))
+      await detachRequestedPromise
 
       expect(workerRequests).toContain('detachOffscreenCanvas')
       expect((renderer as any).useWorkerOffscreen).toBe(false)
@@ -1249,6 +1247,10 @@ describe('live PGS/DVB renderers', () => {
     full.set(cue2, cue1.byteLength)
 
     let appendCount = 0
+    let attachRequested!: () => void
+    const attachRequestedPromise = new Promise<void>((resolve) => {
+      attachRequested = resolve
+    })
     const workerRequests: string[] = []
     const warnings: string[] = []
     drawImageCalls = 0
@@ -1279,10 +1281,12 @@ describe('live PGS/DVB renderers', () => {
             timestampBase: 0
           } as WorkerResponse
         }
-        // Fail worker on chunk 2 after offscreen canvas was attached!
         return { type: 'error', message: 'worker OOM on chunk 2' } as WorkerResponse
       }
-      if (request.type === 'attachOffscreenCanvas') return { type: 'offscreenAttached' } as WorkerResponse
+      if (request.type === 'attachOffscreenCanvas') {
+        attachRequested()
+        return { type: 'offscreenAttached' } as WorkerResponse
+      }
       if (request.type === 'resizeOffscreenCanvas') return { type: 'offscreenResized' } as WorkerResponse
       if (request.type === 'presentOffscreen') {
         return {
@@ -1320,8 +1324,7 @@ describe('live PGS/DVB renderers', () => {
             }
             if (step === 1) {
               step = 2
-              // Give progressive offscreen attach a tick to complete before chunk 2 fails worker
-              await new Promise((r) => setTimeout(r, 10))
+              await attachRequestedPromise
               controller.enqueue(cue2)
               return
             }
@@ -1432,7 +1435,6 @@ describe('live PGS/DVB renderers', () => {
     ;(renderer as any).state.useWorker = true
 
     try {
-      // Must transition pendingWorkerOffscreen -> canvas2d and paint cue 0 BEFORE EOF!
       await firstPaintedPromise
       expect(onLoadedCalled).toBe(false)
       expect((renderer as any).currentRendererBackend).toBe('canvas2d')

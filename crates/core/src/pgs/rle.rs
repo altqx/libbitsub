@@ -25,14 +25,12 @@ pub fn decode_rle_to_indexed(data: &[u8], target: &mut [u8]) -> usize {
         let byte1 = data[pos];
         pos += 1;
 
-        // Most common case: literal palette index
         if byte1 != 0 {
             target[idx] = byte1;
             idx += 1;
             continue;
         }
 
-        // Zero byte - start of control sequence
         if pos >= len {
             break;
         }
@@ -40,14 +38,11 @@ pub fn decode_rle_to_indexed(data: &[u8], target: &mut [u8]) -> usize {
         let byte2 = data[pos];
         pos += 1;
 
-        // End of line marker
         if byte2 == 0 {
             continue;
         }
 
-        // Parse run-length encoding
         let (count, value) = if byte2 & 0xC0 == 0xC0 {
-            // Extended length with color: 0x00 0xCN 0xNN 0xCC
             let high = (byte2 & 0x3F) as usize;
             let low = data.get(pos).copied().unwrap_or(0) as usize;
             pos += 1;
@@ -55,28 +50,23 @@ pub fn decode_rle_to_indexed(data: &[u8], target: &mut [u8]) -> usize {
             pos += 1;
             ((high << 8) | low, color)
         } else if byte2 & 0x80 != 0 {
-            // Short length with color: 0x00 0x8N 0xCC
             let count = (byte2 & 0x3F) as usize;
             let color = data.get(pos).copied().unwrap_or(0);
             pos += 1;
             (count, color)
         } else if byte2 & 0x40 != 0 {
-            // Extended length, transparent: 0x00 0x4N 0xNN
             let high = (byte2 & 0x3F) as usize;
             let low = data.get(pos).copied().unwrap_or(0) as usize;
             pos += 1;
             ((high << 8) | low, 0)
         } else {
-            // Short length, transparent: 0x00 0xNN
             ((byte2 & 0x3F) as usize, 0)
         };
 
-        // Fill with the value
         let end = (idx + count).min(target_len);
         if count > 8 {
             target[idx..end].fill(value);
         } else {
-            // Unrolled loop for small runs
             while idx < end {
                 target[idx] = value;
                 idx += 1;
@@ -100,14 +90,12 @@ pub fn decode_rle_to_rgba(data: &[u8], palette: &[u32], target: &mut [u32]) -> u
     let target_len = target.len();
     let palette_len = palette.len();
 
-    // Cache transparent color
     let transparent = if palette_len > 0 { palette[0] } else { 0 };
 
     while pos < len && idx < target_len {
         let byte1 = data[pos];
         pos += 1;
 
-        // Most common case: literal palette index
         if byte1 != 0 {
             let color = if (byte1 as usize) < palette_len {
                 palette[byte1 as usize]
@@ -119,7 +107,6 @@ pub fn decode_rle_to_rgba(data: &[u8], palette: &[u32], target: &mut [u32]) -> u
             continue;
         }
 
-        // Zero byte - start of control sequence
         if pos >= len {
             break;
         }
@@ -127,14 +114,11 @@ pub fn decode_rle_to_rgba(data: &[u8], palette: &[u32], target: &mut [u32]) -> u
         let byte2 = data[pos];
         pos += 1;
 
-        // End of line marker
         if byte2 == 0 {
             continue;
         }
 
-        // Parse run-length encoding
         let (count, color) = if byte2 & 0xC0 == 0xC0 {
-            // Extended length with color: 0x00 0xCN 0xNN 0xCC
             let high = (byte2 & 0x3F) as usize;
             let low = data.get(pos).copied().unwrap_or(0) as usize;
             pos += 1;
@@ -147,7 +131,6 @@ pub fn decode_rle_to_rgba(data: &[u8], palette: &[u32], target: &mut [u32]) -> u
             };
             ((high << 8) | low, color)
         } else if byte2 & 0x80 != 0 {
-            // Short length with color: 0x00 0x8N 0xCC
             let count = (byte2 & 0x3F) as usize;
             let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
             pos += 1;
@@ -158,17 +141,14 @@ pub fn decode_rle_to_rgba(data: &[u8], palette: &[u32], target: &mut [u32]) -> u
             };
             (count, color)
         } else if byte2 & 0x40 != 0 {
-            // Extended length, transparent: 0x00 0x4N 0xNN
             let high = (byte2 & 0x3F) as usize;
             let low = data.get(pos).copied().unwrap_or(0) as usize;
             pos += 1;
             ((high << 8) | low, transparent)
         } else {
-            // Short length, transparent: 0x00 0xNN
             ((byte2 & 0x3F) as usize, transparent)
         };
 
-        // Fill with the color
         let end = (idx + count).min(target_len);
         if count > 8 {
             target[idx..end].fill(color);
@@ -190,16 +170,12 @@ pub fn decode_rle_to_rgba(data: &[u8], palette: &[u32], target: &mut [u32]) -> u
 pub fn apply_palette(indexed: &[u8], palette: &[u32], target: &mut [u32]) {
     let len = indexed.len().min(target.len());
 
-    // PGS palettes are always 256 entries
     if palette.len() >= 256 {
-        // Fast path: no bounds checking needed for palette lookup
-        // Process in chunks of 8 for better cache utilization and SIMD potential
         let chunks = len / 8;
         let remainder = len % 8;
 
         for chunk in 0..chunks {
             let base = chunk * 8;
-            // Unroll 8 iterations
             target[base] = palette[indexed[base] as usize];
             target[base + 1] = palette[indexed[base + 1] as usize];
             target[base + 2] = palette[indexed[base + 2] as usize];
@@ -210,13 +186,11 @@ pub fn apply_palette(indexed: &[u8], palette: &[u32], target: &mut [u32]) {
             target[base + 7] = palette[indexed[base + 7] as usize];
         }
 
-        // Handle remainder
         let base = chunks * 8;
         for i in 0..remainder {
             target[base + i] = palette[indexed[base + i] as usize];
         }
     } else {
-        // Fallback with bounds checking
         let palette_len = palette.len();
         for i in 0..len {
             let idx = indexed[i] as usize;
@@ -225,8 +199,6 @@ pub fn apply_palette(indexed: &[u8], palette: &[u32], target: &mut [u32]) {
     }
 }
 
-/// Fill an RGBA byte slice (length must be a multiple of 4) with a packed RGBA u32 color.
-/// Uses 16-byte splats so LLVM emits WASM SIMD128 `v128.store` (or fast unrolled stores in MVP).
 #[inline]
 fn fill_rgba_bytes(slice: &mut [u8], color: u32) {
     if slice.is_empty() {
@@ -245,17 +217,18 @@ fn fill_rgba_bytes(slice: &mut [u8], color: u32) {
     }
 }
 
-/// Decode RLE-encoded data directly to RGBA bytes using a palette lookup.
-///
-/// When `target_is_zeroed` is `true`, the caller guarantees `target` is already
-/// filled with `0` bytes; runs of packed color `0` can therefore skip memory writes,
-/// and any undecoded trailing pixels are filled with `palette[0]` when non-zero.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TargetBufferState {
+    PreZeroed,
+    Dirty,
+}
+
 #[inline]
 pub(crate) fn decode_rle_to_rgba_bytes_inner(
     data: &[u8],
     palette: &[u32],
     target: &mut [u8],
-    target_is_zeroed: bool,
+    target_state: TargetBufferState,
 ) -> usize {
     let target_pixels = target.len() / 4;
     let target = &mut target[..target_pixels * 4];
@@ -273,7 +246,7 @@ pub(crate) fn decode_rle_to_rgba_bytes_inner(
 
             if byte1 != 0 {
                 let color = pal[byte1 as usize];
-                if !target_is_zeroed || color != 0 {
+                if target_state == TargetBufferState::Dirty || color != 0 {
                     let bytes = color.to_le_bytes();
                     let dst = &mut target[idx * 4..idx * 4 + 4];
                     dst[0] = bytes[0];
@@ -318,7 +291,7 @@ pub(crate) fn decode_rle_to_rgba_bytes_inner(
             };
 
             let end = idx.saturating_add(count).min(target_pixels);
-            if end > idx && (!target_is_zeroed || color != 0) {
+            if end > idx && (target_state == TargetBufferState::Dirty || color != 0) {
                 fill_rgba_bytes(&mut target[idx * 4..end * 4], color);
             }
             idx = end;
@@ -330,7 +303,7 @@ pub(crate) fn decode_rle_to_rgba_bytes_inner(
 
             if byte1 != 0 {
                 let color = palette.get(byte1 as usize).copied().unwrap_or(0);
-                if !target_is_zeroed || color != 0 {
+                if target_state == TargetBufferState::Dirty || color != 0 {
                     let bytes = color.to_le_bytes();
                     let dst = &mut target[idx * 4..idx * 4 + 4];
                     dst[0] = bytes[0];
@@ -378,14 +351,14 @@ pub(crate) fn decode_rle_to_rgba_bytes_inner(
             };
 
             let end = idx.saturating_add(count).min(target_pixels);
-            if end > idx && (!target_is_zeroed || color != 0) {
+            if end > idx && (target_state == TargetBufferState::Dirty || color != 0) {
                 fill_rgba_bytes(&mut target[idx * 4..end * 4], color);
             }
             idx = end;
         }
     }
 
-    if target_is_zeroed && idx < target_pixels && transparent != 0 {
+    if target_state == TargetBufferState::PreZeroed && idx < target_pixels && transparent != 0 {
         fill_rgba_bytes(&mut target[idx * 4..], transparent);
     }
 
@@ -396,7 +369,7 @@ pub(crate) fn decode_rle_to_rgba_bytes_inner(
 /// Returns the number of decoded pixels.
 #[inline]
 pub fn decode_rle_to_rgba_bytes(data: &[u8], palette: &[u32], target: &mut [u8]) -> usize {
-    decode_rle_to_rgba_bytes_inner(data, palette, target, false)
+    decode_rle_to_rgba_bytes_inner(data, palette, target, TargetBufferState::Dirty)
 }
 
 /// Apply a palette to indexed pixel data, producing RGBA bytes.
@@ -483,9 +456,6 @@ pub fn apply_palette_cropped_rgba_bytes(
     rgba
 }
 
-/// Update tight opaque bounding box `(min_x, min_y, max_x, max_y)` for a linear pixel
-/// span `[run_start, run_end)` inside a `width`-wide image, intersected with the clip rect
-/// `[clip_x0..clip_x1_excl, clip_y0..clip_y1_excl)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn record_opaque_span(
@@ -531,7 +501,6 @@ fn record_opaque_span(
         return;
     }
 
-    // First partial row y0
     if y0 >= clip_y0 && y0 < clip_y1_excl {
         let x0 = (run_start - y0 * width).max(clip_x0);
         let x1 = clip_x1_excl - 1;
@@ -551,7 +520,6 @@ fn record_opaque_span(
         }
     }
 
-    // Full middle rows (y0 + 1 ..= y1 - 1)
     if y1 > y0 + 1 {
         let mid_start = (y0 + 1).max(clip_y0);
         let mid_end = (y1 - 1).min(clip_y1_excl - 1);
@@ -571,7 +539,6 @@ fn record_opaque_span(
         }
     }
 
-    // Last partial row y1
     if y1 >= clip_y0 && y1 < clip_y1_excl {
         let x0 = clip_x0;
         let x1 = (last - y1 * width).min(clip_x1_excl - 1);
@@ -729,7 +696,6 @@ pub fn scan_rle_opaque_bounds(
         idx = end;
     }
 
-    // Unwritten trailing pixels default to index 0 (matching zero-initialized indexed buffer).
     if idx < total_pixels && palette_alpha_nonzero[0] {
         record_opaque_span(
             idx,
@@ -797,7 +763,6 @@ pub fn decode_rle_cropped_to_rgba(
     let palette_len = palette.len();
     let transparent_rgba = if palette_len > 0 { palette[0] } else { 0u32 };
 
-    // Initialize buffer to palette[0] so any unwritten trailing pixels match full decode.
     let mut rgba = vec![0u8; rgba_len];
     if transparent_rgba != 0 {
         let init_px = transparent_rgba.to_le_bytes();
@@ -927,7 +892,6 @@ mod tests {
 
     #[test]
     fn test_decode_literal() {
-        // Simple literal values
         let data = [1, 2, 3, 4, 5];
         let mut target = vec![0u8; 10];
         let count = decode_rle_to_indexed(&data, &mut target);
@@ -937,7 +901,6 @@ mod tests {
 
     #[test]
     fn test_decode_short_run_transparent() {
-        // 0x00 0x05 = 5 transparent pixels
         let data = [0x00, 0x05];
         let mut target = vec![0xFFu8; 10];
         let count = decode_rle_to_indexed(&data, &mut target);
@@ -947,7 +910,6 @@ mod tests {
 
     #[test]
     fn test_decode_short_run_color() {
-        // 0x00 0x85 0x07 = 5 pixels of color 7
         let data = [0x00, 0x85, 0x07];
         let mut target = vec![0u8; 10];
         let count = decode_rle_to_indexed(&data, &mut target);
@@ -957,7 +919,6 @@ mod tests {
 
     #[test]
     fn test_decode_end_of_line() {
-        // 1, EOL, 2
         let data = [0x01, 0x00, 0x00, 0x02];
         let mut target = vec![0u8; 10];
         let count = decode_rle_to_indexed(&data, &mut target);

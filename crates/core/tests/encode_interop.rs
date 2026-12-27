@@ -1,7 +1,3 @@
-//! End-to-end integration and external-tool interoperability tests for
-//! `libbitsub-core`'s text rasterizer and graphical subtitle encoders
-//! (PGS `.sup`, VobSub `.idx`/`.sub`, Matroska `.mks` `S_VOBSUB`, and DVB-SUB).
-
 #![cfg(all(feature = "encode", feature = "text"))]
 
 use std::path::{Path, PathBuf};
@@ -23,15 +19,9 @@ use libbitsub_core::text::{
 };
 use libbitsub_core::vobsub::VobSubParser;
 
-// ---------------------------------------------------------------------------
-// Helpers: Font Discovery, Temp File Cleanup, & Decoder Assertions
-// ---------------------------------------------------------------------------
-
 static DISCOVERED_FONT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// RAII temp-file guard so generated artifacts in `std::env::temp_dir()` are
-/// always removed even when a test assertion panics.
 struct TempFileGuard {
     paths: Vec<PathBuf>,
 }
@@ -86,7 +76,6 @@ fn find_system_latin_font_bytes() -> Option<&'static [u8]> {
                     }
                 }
             }
-            // Fallback walk under /usr/share/fonts for any regular TTF/OTF.
             fn walk_for_ttf(dir: &Path, depth: usize) -> Option<Vec<u8>> {
                 if depth > 4 {
                     return None;
@@ -287,8 +276,6 @@ fn decode_dvb_visible_cues(dvb: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     (sw, sh, cues)
 }
 
-/// Count PCS segments in a PGS `.sup` byte stream and how many use
-/// `palette_update_flag == 0x80` vs total ODS segments.
 fn inspect_pgs_segments(sup: &[u8]) -> (usize, usize, usize) {
     let mut pcs_count = 0usize;
     let mut palette_only_pcs = 0usize;
@@ -325,8 +312,6 @@ fn tool_installed(cmd: &str, version_arg: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Minimal MPEG-2 TS muxer (PAT + PMT with DVB subtitling descriptor 0x59 + PES PID 0x0101)
-/// so MPEG-2 PES DVB-SUB streams can be probed and decoded by `ffprobe`/`ffmpeg`.
 fn wrap_dvb_pes_in_mpegts(pes_stream: &[u8], page_id: u16, is_hd: bool) -> Vec<u8> {
     fn crc32_mpeg2(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
@@ -410,10 +395,6 @@ fn wrap_dvb_pes_in_mpegts(pes_stream: &[u8], page_id: u16, is_hd: bool) -> Vec<u
     ts
 }
 
-// ---------------------------------------------------------------------------
-// 1. SRT -> PGS / VobSub / MKS / DVB-SUB End-to-End
-// ---------------------------------------------------------------------------
-
 #[test]
 fn srt_end_to_end_all_formats() {
     let mut engine = make_text_engine();
@@ -434,7 +415,6 @@ Final cue with <u>underline</u>.
 
     let expected_times = [(1000.0, 3000.0), (4500.0, 6500.0), (7000.0, 9250.0)];
 
-    // PGS (.sup) 1920x1080
     let pgs_bytes = encode_text_to_pgs(
         &mut engine,
         srt,
@@ -459,7 +439,6 @@ Final cue with <u>underline</u>.
     );
     assert!(pgs_cues[1].has_yellow, "PGS yellow <font> color not preserved");
 
-    // VobSub (.idx + .sub) 720x480
     let mut sd_render = TextRenderOptions::default();
     sd_render.default_style.font_size = 28.0;
     let vob = encode_text_to_vobsub(
@@ -481,7 +460,6 @@ Final cue with <u>underline</u>.
     assert!(vob_cues[1].min_y < vob_cues[0].min_y);
     assert!(vob_cues[1].has_yellow, "VobSub yellow <font> color not preserved");
 
-    // MKS (.mks S_VOBSUB) 720x480
     let mks_bytes = encode_text_to_mks(
         &mut engine,
         srt,
@@ -499,7 +477,6 @@ Final cue with <u>underline</u>.
         assert!(mks_cues[i].visible_pixels > 100, "MKS SRT cue {i} empty");
     }
 
-    // DVB-SUB (MPEG-2 PES & DV framing) 1920x1080
     for framing in [DvbFraming::Pes, DvbFraming::Dv] {
         let dvb_bytes = encode_text_to_dvb(
             &mut engine,
@@ -552,10 +529,6 @@ fn system_fonts_loader_renders_srt_to_pgs() {
     assert!(cues[0].visible_pixels > 100);
 }
 
-// ---------------------------------------------------------------------------
-// 2. WebVTT -> PGS / VobSub / MKS / DVB-SUB End-to-End
-// ---------------------------------------------------------------------------
-
 #[test]
 fn webvtt_cue_settings_color_class_and_progressive_reveal_all_formats() {
     let mut engine = make_text_engine();
@@ -576,7 +549,6 @@ STYLE
 One <00:00:05.000>Two <00:00:06.000><c.accent>Three</c>
 ";
 
-    // PGS: cue 0 (1000..3000) + 3 progressive reveal slices (4000..5000, 5000..6000, 6000..7000) = 4 cues
     let pgs = encode_text_to_pgs(
         &mut engine,
         vtt,
@@ -608,7 +580,6 @@ One <00:00:05.000>Two <00:00:06.000><c.accent>Three</c>
         pgs_cues[3].visible_pixels
     );
 
-    // VobSub
     let mut sd_render = TextRenderOptions::default();
     sd_render.default_style.font_size = 28.0;
     let vob = encode_text_to_vobsub(
@@ -624,7 +595,6 @@ One <00:00:05.000>Two <00:00:06.000><c.accent>Three</c>
     assert!(vob_cues[0].visible_pixels > 100);
     assert!(vob_cues[3].visible_pixels > vob_cues[1].visible_pixels);
 
-    // MKS
     let mks = encode_text_to_mks(
         &mut engine,
         vtt,
@@ -637,7 +607,6 @@ One <00:00:05.000>Two <00:00:06.000><c.accent>Three</c>
     assert_eq!(mks_cues.len(), 4, "VTT MKS cue count mismatch");
     assert!(mks_cues[3].visible_pixels > mks_cues[1].visible_pixels);
 
-    // DVB-SUB
     let dvb = encode_text_to_dvb(
         &mut engine,
         vtt,
@@ -658,13 +627,8 @@ One <00:00:05.000>Two <00:00:06.000><c.accent>Three</c>
     assert!(dvb_cues[3].visible_pixels > dvb_cues[1].visible_pixels);
 }
 
-// ---------------------------------------------------------------------------
-// 3. Full ASS -> PGS / VobSub / MKS / DVB-SUB End-to-End
-// ---------------------------------------------------------------------------
-
 #[test]
 fn ass_vector_drawing_p1_works_without_any_font_across_all_formats() {
-    // Explicitly ZERO fonts loaded: \p1 vector drawings must still render cleanly.
     let mut engine = TextSubtitleEngine::new();
     assert_eq!(engine.font_count(), 0);
 
@@ -765,13 +729,11 @@ Dialogue: 0,0:00:06.00,0:00:07.50,Default,,0,0,0,,Bottom line one (collision)
 Dialogue: 0,0:00:06.00,0:00:07.50,Default,,0,0,0,,Bottom line two (stacked above)
 ";
 
-    // Low sample fps to keep test fast while still verifying multi-frame animation sampling.
     let render_opts = TextRenderOptions {
         animation_fps: Some(4.0),
         ..Default::default()
     };
 
-    // PGS 1280x720
     let pgs = encode_text_to_pgs(
         &mut engine,
         ass,
@@ -782,20 +744,17 @@ Dialogue: 0,0:00:06.00,0:00:07.50,Default,,0,0,0,,Bottom line two (stacked above
     .expect("Full ASS -> PGS failed");
     let (sw, sh, pgs_cues) = decode_pgs_visible_cues(&pgs);
     assert_eq!((sw, sh), (1280, 720));
-    // Must have >6 cues because \move, \t, and \kf sample multiple frames!
     assert!(
         pgs_cues.len() >= 10,
         "expected >=10 sampled/discrete PGS cues for animated ASS, got {}",
         pgs_cues.len()
     );
-    // Verify overlapping collision interval [6000..7500] decoded with substantial pixels
     let collision_cue = pgs_cues
         .iter()
         .find(|c| (c.start_ms - 6000.0).abs() <= 5.0)
         .expect("missing collision-avoidance cue at 6000 ms");
     assert!(collision_cue.visible_pixels > 500);
 
-    // VobSub 720x480
     let vob = encode_text_to_vobsub(
         &mut engine,
         ass,
@@ -808,7 +767,6 @@ Dialogue: 0,0:00:06.00,0:00:07.50,Default,,0,0,0,,Bottom line two (stacked above
     assert!(vob_cues.len() >= 10, "expected >=10 VobSub cues for animated ASS");
     assert!(vob_cues.iter().all(|c| c.visible_pixels > 0));
 
-    // MKS 720x480
     let mks = encode_text_to_mks(
         &mut engine,
         ass,
@@ -821,7 +779,6 @@ Dialogue: 0,0:00:06.00,0:00:07.50,Default,,0,0,0,,Bottom line two (stacked above
     assert_eq!(mks_cues.len(), vob_cues.len());
     assert!(mks_cues.iter().all(|c| c.visible_pixels > 0));
 
-    // DVB-SUB 1280x720
     let dvb = encode_text_to_dvb(
         &mut engine,
         ass,
@@ -857,7 +814,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fad(400,400)}Smooth Fade Subtitle
 ";
 
-    // 1. Verify TextSubtitleEngine preserves FadeSpec fast-path when optimize_simple_fade=true
     let doc = parse_ass(ass).expect("parse_ass");
     let opt_pgs = TextRenderOptions {
         screen_width: 1280,
@@ -875,7 +831,6 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fad(400,400)}Smooth Fade Su
         })
     );
 
-    // 2. PGS uses palette_update_flag=0x80 with only 1 ODS bitmap!
     let mut pgs_opts = PgsEncodeOptions::new(1280, 720);
     pgs_opts.palette_fade_fps = Some(10.0);
     let sup = encode_text_to_pgs(
@@ -898,7 +853,6 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fad(400,400)}Smooth Fade Su
     let (_, _, pgs_cues) = decode_pgs_visible_cues(&sup);
     assert!(!pgs_cues.is_empty());
 
-    // 3. VobSub / MKS / DVB sample discrete alpha-scaled frames instead of palette-only updates
     let fade_render = TextRenderOptions {
         animation_fps: Some(10.0),
         ..Default::default()
@@ -939,10 +893,6 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fad(400,400)}Smooth Fade Su
     );
 }
 
-// ---------------------------------------------------------------------------
-// 4. Cross-Format Transcoding
-// ---------------------------------------------------------------------------
-
 #[test]
 fn transcode_real_testfile_vobsub_idx_sub_and_mks_to_pgs() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -954,14 +904,12 @@ fn transcode_real_testfile_vobsub_idx_sub_and_mks_to_pgs() {
     let mks_bytes = std::fs::read(testfiles.join("vobsub.mks"))
         .expect("read testfiles/vobsub.mks");
 
-    // 4a. Real vobsub.{idx,sub} -> cues_from_vobsub -> encode_pgs -> PgsParser
     let mut vob_parser = VobSubParser::new();
     vob_parser.load_from_data(&idx_str, sub_bytes);
     vob_parser.set_deband_enabled(false);
     let (vsw, vsh, all_vob_cues) = cues_from_vobsub(&mut vob_parser);
     assert!(vsw > 0 && vsh > 0 && !all_vob_cues.is_empty());
 
-    // Transcode a representative prefix (up to 15 cues) for thorough & fast round-trip verification.
     let sample_cues: Vec<EncodeCue> = all_vob_cues.into_iter().take(15).collect();
     let pgs_from_vob = encode_pgs(&sample_cues, PgsEncodeOptions::new(vsw, vsh))
         .expect("transcode vobsub.{idx,sub} -> PGS failed");
@@ -981,7 +929,6 @@ fn transcode_real_testfile_vobsub_idx_sub_and_mks_to_pgs() {
     );
     assert!(pgs_cues.iter().all(|c| c.visible_pixels > 0));
 
-    // 4b. Real vobsub.mks -> cues_from_vobsub -> encode_pgs -> PgsParser
     let mut mks_parser = VobSubParser::new();
     mks_parser
         .load_from_mks(&mks_bytes)
@@ -1050,7 +997,6 @@ Into Matroska MKS
     assert_close_ms(mks_cues[1].start_ms, 3500.0, 2.0, "pgs->mks cue1 start");
     assert!(mks_cues.iter().all(|c| c.visible_pixels > 100));
 
-    // Also verify PGS -> DVB-SUB round-trip
     let dvb = encode_dvb(
         &cues,
         DvbEncodeOptions {
@@ -1106,7 +1052,6 @@ Broadcast DVB Subtitle Two
     assert_eq!((sw, sh), (720, 576));
     assert_eq!(cues.len(), 2);
 
-    // DVB -> PGS
     let pgs = encode_pgs(&cues, PgsEncodeOptions::new(sw, sh)).expect("DVB -> PGS");
     let (psw, psh, pgs_cues) = decode_pgs_visible_cues(&pgs);
     assert_eq!((psw, psh), (720, 576));
@@ -1115,7 +1060,6 @@ Broadcast DVB Subtitle Two
     assert_close_ms(pgs_cues[1].start_ms, 4000.0, 2.0, "dvb->pgs cue1 start");
     assert!(pgs_cues.iter().all(|c| c.visible_pixels > 100));
 
-    // DVB -> VobSub
     let vob = encode_vobsub(
         &cues,
         VobSubEncodeOptions {
@@ -1132,10 +1076,6 @@ Broadcast DVB Subtitle Two
     assert_close_ms(vob_cues[1].start_ms, 4000.0, 2.0, "dvb->vobsub cue1 start");
     assert!(vob_cues.iter().all(|c| c.visible_pixels > 100));
 }
-
-// ---------------------------------------------------------------------------
-// 5. External Tool Interoperability (`ffmpeg`, `ffprobe`, `mkvinfo`)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn external_tools_verify_text_rendered_pgs_vobsub_multitrack_mks_and_dvb() {
@@ -1167,7 +1107,6 @@ Verificacion de herramientas externas.
 Segundo subtitulo a los 4 segundos.
 ";
 
-    // --- 5a. Text-rendered PGS (.sup) ---
     let sup = encode_text_to_pgs(
         &mut engine,
         srt_en,
@@ -1237,7 +1176,6 @@ Segundo subtitulo a los 4 segundos.
         );
     }
 
-    // --- 5b. Text-rendered VobSub (.idx + .sub) ---
     let mut sd_render = TextRenderOptions {
         screen_width: 720,
         screen_height: 480,
@@ -1300,7 +1238,6 @@ Segundo subtitulo a los 4 segundos.
         );
     }
 
-    // --- 5c. Multi-track text-rendered .mks (S_VOBSUB, zlib) ---
     let doc_en = libbitsub_core::text::parse_srt(srt_en).expect("parse en");
     let doc_es = libbitsub_core::text::parse_srt(srt_es).expect("parse es");
     let cues_en = engine.render_document(&doc_en, &sd_render).expect("render en");
@@ -1400,7 +1337,6 @@ Segundo subtitulo a los 4 segundos.
         );
     }
 
-    // --- 5d. Text-rendered MPEG-2 PES DVB-SUB (.dvb + MPEG-TS wrapper for ffprobe/ffmpeg) ---
     let dvb_pes = encode_text_to_dvb(
         &mut engine,
         srt_en,
@@ -1417,7 +1353,6 @@ Segundo subtitulo a los 4 segundos.
     )
     .expect("generate .dvb PES");
 
-    // Verify raw .dvb PES file starts with Private Stream 1 start code and decodes in DvbParser.
     assert!(dvb_pes.starts_with(&[0x00, 0x00, 0x01, 0xBD]));
     let dvb_path = guard.path("text.dvb");
     std::fs::write(&dvb_path, &dvb_pes).expect("write .dvb");

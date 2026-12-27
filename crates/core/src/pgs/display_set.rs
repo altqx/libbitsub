@@ -1,5 +1,3 @@
-//! Display Set parsing and representation.
-
 use super::{
     IndexedObjectSegment, ObjectDefinitionSegment, PaletteDefinitionSegment,
     PresentationCompositionSegment, SegmentType, WindowDefinition, WindowDefinitionSegment,
@@ -153,9 +151,7 @@ impl DisplaySet {
             Ok(SegmentType::End) => {
                 return SegmentFeedAttempt::End(total);
             }
-            Err(_) => {
-                // Unknown segment type - skip
-            }
+            Err(_) => {}
         }
 
         SegmentFeedAttempt::Segment(total)
@@ -210,8 +206,6 @@ impl Default for DisplaySet {
     }
 }
 
-/// Internal display set used by `PgsParser`, storing zero-copy ODS byte ranges
-/// when parsed from an owned buffer.
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedDisplaySet {
     pub pts: u32,
@@ -306,9 +300,7 @@ impl IndexedDisplaySet {
             Ok(SegmentType::End) => {
                 return SegmentFeedAttempt::End(total);
             }
-            Err(_) => {
-                // Unknown segment type - skip
-            }
+            Err(_) => {}
         }
 
         SegmentFeedAttempt::Segment(total)

@@ -1,7 +1,3 @@
-//! VobSub IDX file parser.
-//!
-//! The IDX file contains timing information, palette data, and metadata.
-
 use crate::utils::rgb_to_rgba;
 
 /// VobSub palette (16 RGBA colors).
@@ -13,15 +9,11 @@ pub struct VobSubPalette {
 
 impl Default for VobSubPalette {
     fn default() -> Self {
-        // Default grayscale palette
         Self {
             rgba: [
-                0x00000000, // Transparent
-                0xFFFFFFFF, // White
-                0xFF000000, // Black (with alpha)
-                0xFF808080, // Gray
+                0x00000000, 0xFFFFFFFF, 0xFF000000, 0xFF808080, 0xFF000000, 0xFF000000, 0xFF000000,
                 0xFF000000, 0xFF000000, 0xFF000000, 0xFF000000, 0xFF000000, 0xFF000000, 0xFF000000,
-                0xFF000000, 0xFF000000, 0xFF000000, 0xFF000000, 0xFF000000,
+                0xFF000000, 0xFF000000,
             ],
         }
     }
@@ -82,7 +74,6 @@ pub fn parse_idx(idx_content: &str) -> IdxParseResult {
             continue;
         }
 
-        // Parse size
         if let Some(rest) = trimmed.strip_prefix("size:") {
             if let Some((w_str, h_str)) = rest.trim().split_once('x')
                 && let (Ok(w), Ok(h)) = (w_str.trim().parse::<u16>(), h_str.trim().parse::<u16>())
@@ -93,7 +84,6 @@ pub fn parse_idx(idx_content: &str) -> IdxParseResult {
             continue;
         }
 
-        // Parse palette
         if let Some(rest) = trimmed.strip_prefix("palette:") {
             let colors: Vec<&str> = rest.split(',').map(|s| s.trim()).collect();
             for (i, color_hex) in colors.iter().enumerate().take(16) {
@@ -110,7 +100,6 @@ pub fn parse_idx(idx_content: &str) -> IdxParseResult {
             continue;
         }
 
-        // Parse language ID
         if let Some(rest) = trimmed.strip_prefix("id:") {
             let parts: Vec<&str> = rest.split(',').collect();
             if !parts.is_empty() {
@@ -124,8 +113,6 @@ pub fn parse_idx(idx_content: &str) -> IdxParseResult {
             continue;
         }
 
-        // Parse timestamp entries
-        // Format: timestamp: HH:MM:SS:mmm, filepos: XXXXXXXX
         if let Some(rest) = trimmed.strip_prefix("timestamp:")
             && let Some((time_part, filepos_part)) = rest.split_once(',')
         {
@@ -136,7 +123,6 @@ pub fn parse_idx(idx_content: &str) -> IdxParseResult {
                 .map(|s| s.trim());
 
             if let Some(filepos_hex) = filepos_str {
-                // Parse timestamp HH:MM:SS:mmm
                 let parts: Vec<&str> = time_str.split(':').collect();
                 if parts.len() == 4
                     && let (Ok(h), Ok(m), Ok(s), Ok(ms)) = (
@@ -148,7 +134,6 @@ pub fn parse_idx(idx_content: &str) -> IdxParseResult {
                 {
                     let timestamp_ms = h * 3600000 + m * 60000 + s * 1000 + ms;
 
-                    // Parse file position (hex)
                     if let Ok(file_position) = u64::from_str_radix(filepos_hex, 16) {
                         result.timestamps.push(VobSubTimestamp {
                             timestamp_ms,
@@ -200,7 +185,6 @@ timestamp: 00:00:05:500, filepos: 00001000
         println!("\n=== VobSub Duration Analysis ===");
         println!("Total timestamps: {}", idx.timestamps.len());
 
-        // Parse first 10 packets and check their durations
         for (i, ts) in idx.timestamps.iter().take(10).enumerate() {
             let next_ts = idx.timestamps.get(i + 1);
             let gap_to_next = next_ts.map(|n| n.timestamp_ms - ts.timestamp_ms);
@@ -208,7 +192,6 @@ timestamp: 00:00:05:500, filepos: 00001000
             if let Some((packet, _)) =
                 parse_subtitle_packet(sub_data, ts.file_position as usize, &idx.palette)
             {
-                // Now we should get real durations from control sequences
                 println!(
                     "Sub {}: start={}ms, ctrl_dur={}ms, gap={}ms",
                     i,
@@ -217,8 +200,6 @@ timestamp: 00:00:05:500, filepos: 00001000
                     gap_to_next.unwrap_or(0)
                 );
 
-                // Duration from control sequence should be less than gap to next subtitle
-                // (subtitle ends before next one starts)
                 if let Some(gap) = gap_to_next {
                     assert!(
                         packet.duration_ms <= gap || packet.duration_ms == 5000,

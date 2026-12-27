@@ -22,9 +22,6 @@ const fixtureIdx = readFileSync(join(fixtureDir, 'vobsub.idx'), 'utf8')
 const fixtureSub = new Uint8Array(readFileSync(join(fixtureDir, 'vobsub.sub')))
 const fixtureIdxBytes = new TextEncoder().encode(fixtureIdx)
 
-// Note: crates/core/src/testfiles/vobsub.sub is 1,116,160 bytes (> 1 MiB threshold),
-// so it naturally activates on-demand range mode on range-capable servers.
-
 let renderers: RendererModule
 let workerModule: WorkerModule
 let parsersModule: ParsersModule
@@ -45,7 +42,6 @@ const mockCtx = {
   }
 }
 
-/** In-process worker shim backed by the real WASM VobSubParser to exercise full worker protocol. */
 class RealWasmFakeWorker {
   static requests: WorkerRequest[] = []
   private parsers = new Map<string, InstanceType<ReturnType<typeof getWasm>['VobSubParser']>>()
@@ -491,7 +487,6 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
     expect(Array.from(lastDrawnPixels!)).toEqual(Array.from(refCue0Pixels))
     expect(renderer.getCueMetadata(0)?.endTime).toBe(refCue0EndTime)
 
-    // Random seek to final cue (EOF boundary)
     lastDrawnPixels = null
     const lastSec = refTimestamps[refLastIdx] / 1000 + 0.05
     video.currentTime = lastSec
@@ -532,7 +527,6 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
       () => renderer.getLastRenderInfo()?.status === 'rendered' && renderer.getLastRenderInfo()?.index === 0
     )
 
-    // Prefetch cues 0..5 simultaneously — all live inside the already-fetched 256 KiB window!
     await renderer.prefetchRange(0, 5)
 
     expect(behavior.fullGetCount).toBe(0)
@@ -551,7 +545,6 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
     workerModule.resetWorkerForTests()
     resetBehavior({ delayRangeMs: 25 })
 
-    // Start at t=0 (before cue 0 at 48.5s) so no upfront fetch fires before our concurrent test
     const video = createVideo(0)
     const renderer = new renderers.VobSubRenderer({
       video,
@@ -563,7 +556,6 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
     })
     await (renderer as unknown as { initPromise: Promise<void> }).initPromise
 
-    // Trigger 4 cues inside the same first 256 KiB window concurrently
     const r = renderer as unknown as {
       renderAtIndex(i: number): unknown
       state: { pendingRenders: Map<number, Promise<unknown>> }
@@ -672,7 +664,7 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
 
     expect(loadError).toBeNull()
     expect(behavior.fullGetCount).toBe(0)
-    expect(behavior.rangeRequests.length).toBe(2) // 1 failed 503 + 1 successful retry
+    expect(behavior.rangeRequests.length).toBe(2)
     expect(Array.from(lastDrawnPixels!)).toEqual(Array.from(refCue0Pixels))
     renderer.dispose()
   })

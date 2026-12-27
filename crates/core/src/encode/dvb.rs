@@ -19,28 +19,12 @@ use super::{
 /// and 12-bit RCS object coordinates `0..=4095`).
 const MAX_DVB_DIMENSION: u16 = 4096;
 
-/// Maximum aggregate region pixels per page (matches `libbitsub` decoder budget `16_777_216`).
 const MAX_DVB_TOTAL_PIXELS: usize = 16_777_216;
-
-/// Maximum PES data-field length inside a single MPEG-2 PES packet:
-/// `u16::MAX (65535) - 3 (optional header) - 5 (PTS) = 65527`.
 const MAX_PES_PAYLOAD_LEN: usize = 65_527;
-
-/// Maximum concatenated segment bytes inside a single MPEG-2 PES packet:
-/// `MAX_PES_PAYLOAD_LEN (65527) - 2 (0x20 0x00) - 1 (0xFF) = 65524`.
 const MAX_PES_SEGMENTS_LEN: usize = MAX_PES_PAYLOAD_LEN - 3;
-
-/// Maximum even ODS `segment_length` that fits cleanly inside a single MPEG-2 PES packet:
-/// `MAX_PES_SEGMENTS_LEN (65524) - 6 (segment header) = 65518`.
 const MAX_ODS_PAYLOAD_LEN_PES: usize = MAX_PES_SEGMENTS_LEN - 6;
-
-/// Maximum even ODS `segment_length` allowed by the 16-bit ETSI segment header (`<= 65535`).
 const MAX_ODS_PAYLOAD_LEN_RAW: usize = 65_534;
-
-/// Maximum number of regions addressable by 8-bit `region_id` (`0..=255`).
 const MAX_DVB_REGIONS: usize = 256;
-
-/// Maximum number of objects per region in `libbitsub`'s decoder (`MAX_REGION_OBJECTS`).
 const MAX_OBJECTS_PER_REGION: usize = 256;
 
 /// Pixel bit depth for DVB-SUB regions, CLUTs, and object data segments.
@@ -204,7 +188,6 @@ impl DvbRawCuePacket {
     }
 }
 
-/// Prepared region ready for DVB RCS/CDS/ODS emission.
 struct PreparedRegion {
     x: u16,
     y: u16,
@@ -369,7 +352,6 @@ impl DvbEncoder {
     }
 
     fn prepare_cue_regions(&self, cue: &EncodeCue) -> Result<Vec<PreparedRegion>, EncodeError> {
-        // Filter out empty or fully transparent regions without cloning pixel buffers.
         let mut active: Vec<&EncodeRegion> = cue
             .regions
             .iter()
@@ -471,7 +453,6 @@ impl DvbEncoder {
             prepared.push(prep);
         }
 
-        // Re-sort in case top-padding shifted a region's `y` by -1.
         prepared.sort_by_key(|r| (r.y, r.x));
         Ok(prepared)
     }
@@ -532,8 +513,6 @@ impl DvbEncoder {
         })
     }
 
-    /// Build canonical ETSI EN 300 743 Display Set segments for a visible cue:
-    /// `DDS (if enabled) -> PCS -> RCS(s) -> CDS(s) -> ODS(s) -> EDS`.
     fn build_visible_display_set(
         &mut self,
         regions: &[PreparedRegion],
@@ -546,7 +525,6 @@ impl DvbEncoder {
 
         let mut segments = Vec::new();
 
-        // 1. DDS (0x14) if enabled.
         if self.options.should_emit_dds() {
             segments.push(encode_dds_segment(
                 page_id,
@@ -555,7 +533,6 @@ impl DvbEncoder {
             ));
         }
 
-        // Deduplicate CLUTs across regions in this Display Set.
         let mut unique_cluts: Vec<Vec<[u8; 4]>> = Vec::new();
         let mut region_clut_ids: Vec<u8> = Vec::with_capacity(regions.len());
         for region in regions {
@@ -568,8 +545,6 @@ impl DvbEncoder {
             }
         }
 
-        // Encode ODS segments for each region (splitting vertically into non-overlapping
-        // horizontal strip objects inside the region if a single ODS exceeds max_ods_payload).
         let mut next_object_id: u16 = 0;
         let mut rcs_segments = Vec::with_capacity(regions.len());
         let mut ods_segments = Vec::with_capacity(regions.len());
@@ -630,7 +605,6 @@ impl DvbEncoder {
             )?);
         }
 
-        // 2. PCS (0x10)
         let page_time_out = duration_ms.div_ceil(1000).clamp(1, 255) as u8;
         segments.push(encode_pcs_segment(
             page_id,
@@ -639,10 +613,8 @@ impl DvbEncoder {
             &pcs_refs,
         )?);
 
-        // 3. RCS (0x11) — MUST precede ODS for ETSI and `libbitsub`!
         segments.extend(rcs_segments);
 
-        // 4. CDS (0x12)
         for (clut_id, palette) in unique_cluts.iter().enumerate() {
             segments.push(encode_cds_segment(
                 page_id,
@@ -654,16 +626,13 @@ impl DvbEncoder {
             )?);
         }
 
-        // 5. ODS (0x13)
         segments.extend(ods_segments);
 
-        // 6. EDS (0x80, length 0) — ALWAYS last!
         segments.push(encode_eds_segment(page_id));
 
         Ok(segments)
     }
 
-    /// Build explicit clear Display Set: `DDS (if enabled) -> PCS (0 regions, state=2, timeout=1) -> EDS`.
     fn build_clear_display_set(&mut self) -> Vec<Vec<u8>> {
         let version = self.next_version();
         let page_id = self.options.page_id;
@@ -677,7 +646,6 @@ impl DvbEncoder {
             ));
         }
 
-        // Empty PCS: 0 regions, page_state = 2 (Mode Change), page_time_out = 1.
         segments.push(
             encode_pcs_segment(page_id, 1, version, &[])
                 .expect("empty PCS always fits inside u16 segment length"),
@@ -750,10 +718,6 @@ pub fn encode_dvb_raw_packets(
     encoder.finish_raw_packets_flattened(flat.iter().map(|c| c.as_ref()))
 }
 
-// ---------------------------------------------------------------------------
-// Geometry & Indexed Buffer Helpers
-// ---------------------------------------------------------------------------
-
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn rect_overlaps(ax: u16, ay: u16, aw: u16, ah: u16, bx: u16, by: u16, bw: u16, bh: u16) -> bool {
@@ -774,8 +738,6 @@ struct NormalizedIndexed {
     bg_index: u8,
 }
 
-/// Normalize a caller-provided `PixelBuffer::Indexed` to fit `max_colors` and guarantee a
-/// transparent background slot when `needs_transparent_bg` is true.
 fn prepare_indexed_buffer(
     indices: &[u8],
     palette: &[[u8; 4]],
@@ -802,7 +764,6 @@ fn prepare_indexed_buffer(
             });
         }
 
-        // If any existing entry is transparent, swap it with index 0 so index 0 is transparent.
         if let Some(t_idx) = palette.iter().position(|c| c[3] == 0) {
             let mut new_pal = palette.to_vec();
             new_pal.swap(0, t_idx);
@@ -826,7 +787,6 @@ fn prepare_indexed_buffer(
             });
         }
 
-        // No transparent entry exists; if there's spare room, prepend `[0,0,0,0]` at slot 0.
         if palette.len() < max_colors {
             let mut new_pal = Vec::with_capacity(palette.len() + 1);
             new_pal.push([0, 0, 0, 0]);
@@ -839,7 +799,6 @@ fn prepare_indexed_buffer(
             });
         }
 
-        // All `max_colors` slots are opaque. If we don't need a transparent padding row, keep as-is!
         if !needs_transparent_bg {
             return Ok(NormalizedIndexed {
                 indices: indices.to_vec(),
@@ -849,7 +808,6 @@ fn prepare_indexed_buffer(
         }
     }
 
-    // Fall back to RGBA expansion + quantization to `max_colors` (with index 0 transparent).
     let mut rgba = Vec::with_capacity(indices.len() * 4);
     for &idx in indices {
         rgba.extend_from_slice(&palette[idx as usize]);
@@ -861,10 +819,6 @@ fn prepare_indexed_buffer(
         bg_index: 0,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Segment Encoding (ETSI EN 300 743 Clause 7.2)
-// ---------------------------------------------------------------------------
 
 fn wrap_segment(segment_type: u8, page_id: u16, body: &[u8]) -> Result<Vec<u8>, EncodeError> {
     let body_len = u16::try_from(body.len()).map_err(|_| EncodeError::PayloadTooLarge {
@@ -881,18 +835,16 @@ fn wrap_segment(segment_type: u8, page_id: u16, body: &[u8]) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-/// Display Definition Segment (`0x14`), ETSI EN 300 743 Table 8.
 fn encode_dds_segment(page_id: u16, width: u16, height: u16) -> Vec<u8> {
     let w_minus_1 = width - 1;
     let h_minus_1 = height - 1;
     let mut body = [0u8; 5];
-    body[0] = 0x00; // dds_version = 0, display_window_flag = 0, reserved = 000
+    body[0] = 0x00;
     body[1..3].copy_from_slice(&w_minus_1.to_be_bytes());
     body[3..5].copy_from_slice(&h_minus_1.to_be_bytes());
     wrap_segment(DISPLAY_DEFINITION, page_id, &body).expect("DDS body is 5 bytes")
 }
 
-/// Page Composition Segment (`0x10`), ETSI EN 300 743 Table 9.
 fn encode_pcs_segment(
     page_id: u16,
     page_time_out: u8,
@@ -904,14 +856,13 @@ fn encode_pcs_segment(
     body.push(((page_version & 0x0F) << 4) | ((PAGE_STATE_MODE_CHANGE & 0x03) << 2) | 0x03);
     for &(region_id, x, y) in regions {
         body.push(region_id);
-        body.push(0xFF); // reserved
+        body.push(0xFF);
         body.extend_from_slice(&x.to_be_bytes());
         body.extend_from_slice(&y.to_be_bytes());
     }
     wrap_segment(PAGE_COMPOSITION, page_id, &body)
 }
 
-/// Region Composition Segment (`0x11`), ETSI EN 300 743 Table 11.
 #[allow(clippy::too_many_arguments)]
 fn encode_rcs_segment(
     page_id: u16,
@@ -927,22 +878,18 @@ fn encode_rcs_segment(
     let depth_code = bit_depth.depth_code();
     let mut body = Vec::with_capacity(10 + objects.len() * 6);
     body.push(region_id);
-    // region_version (4) | region_fill_flag = 1 (1) | reserved = 111 (3)
     body.push(((region_version & 0x0F) << 4) | 0x08 | 0x07);
     body.extend_from_slice(&width.to_be_bytes());
     body.extend_from_slice(&height.to_be_bytes());
-    // region_level_of_compatibility (3) | region_depth (3) | reserved = 11 (2)
     body.push((depth_code << 5) | (depth_code << 2) | 0x03);
     body.push(clut_id);
-    body.push(bg_index); // region_8-bit_pixel_code
+    body.push(bg_index);
     body.push(((bg_index & 0x0F) << 4) | ((bg_index & 0x03) << 2) | 0x03);
 
     for &(object_id, obj_x, obj_y) in objects {
         body.extend_from_slice(&object_id.to_be_bytes());
-        // object_type = 0 (2) | object_provider_flag = 0 (2) | obj_x[11:8] (4)
         body.push(((obj_x >> 8) & 0x0F) as u8);
         body.push((obj_x & 0xFF) as u8);
-        // reserved = 0000 (4) | obj_y[11:8] (4)
         body.push(((obj_y >> 8) & 0x0F) as u8);
         body.push((obj_y & 0xFF) as u8);
     }
@@ -950,7 +897,6 @@ fn encode_rcs_segment(
     wrap_segment(REGION_COMPOSITION, page_id, &body)
 }
 
-/// CLUT Definition Segment (`0x12`), ETSI EN 300 743 Table 16.
 fn encode_cds_segment(
     page_id: u16,
     clut_id: u8,
@@ -959,7 +905,7 @@ fn encode_cds_segment(
     palette: &[[u8; 4]],
     color_matrix: ColorMatrix,
 ) -> Result<Vec<u8>, EncodeError> {
-    let flags = bit_depth.clut_depth_flag() | 0x01; // exactly one depth flag + full_range_flag=1
+    let flags = bit_depth.clut_depth_flag() | 0x01;
     let count = palette.len().min(bit_depth.max_colors());
     let mut body = Vec::with_capacity(2 + count * 6);
     body.push(clut_id);
@@ -978,7 +924,6 @@ fn encode_cds_segment(
     wrap_segment(CLUT_DEFINITION, page_id, &body)
 }
 
-/// Object Data Segment (`0x13`), ETSI EN 300 743 Table 19.
 fn encode_ods_segment(
     page_id: u16,
     object_id: u16,
@@ -1012,7 +957,6 @@ fn encode_ods_segment(
 
     let mut body = Vec::with_capacity(body_len);
     body.extend_from_slice(&object_id.to_be_bytes());
-    // object_version (4) | object_coding_method = 00 (2) | non_modifying_colour_flag = 0 (1) | reserved = 0 (1)
     body.push((object_version & 0x0F) << 4);
     body.extend_from_slice(&top_len.to_be_bytes());
     body.extend_from_slice(&bot_len.to_be_bytes());
@@ -1026,14 +970,9 @@ fn encode_ods_segment(
     wrap_segment(OBJECT_DATA, page_id, &body)
 }
 
-/// End of Display Set Segment (`0x80`, length 0), ETSI EN 300 743 Table 27.
 fn encode_eds_segment(page_id: u16) -> Vec<u8> {
     wrap_segment(END_OF_DISPLAY_SET, page_id, &[]).expect("EDS body is 0 bytes")
 }
-
-// ---------------------------------------------------------------------------
-// Interlaced ODS Strip Splitting & Bit-Level RLE (2-bit, 4-bit, 8-bit)
-// ---------------------------------------------------------------------------
 
 struct OdsStrip {
     y_offset: u16,
@@ -1041,8 +980,6 @@ struct OdsStrip {
     bottom_field: Vec<u8>,
 }
 
-/// Encode a region's indexed pixels into one or more non-overlapping horizontal ODS strips
-/// such that each ODS segment payload fits within `max_ods_payload`.
 fn encode_region_ods_strips(
     indices: &[u8],
     width: u16,
@@ -1053,7 +990,6 @@ fn encode_region_ods_strips(
     let w = width as usize;
     let h = height as usize;
 
-    // Pre-encode every scanline once so strip partitioning is O(h) with zero redundant RLE work.
     let mut encoded_rows: Vec<Vec<u8>> = Vec::with_capacity(h);
     for y in 0..h {
         let row = &indices[y * w..(y + 1) * w];
@@ -1068,8 +1004,6 @@ fn encode_region_ods_strips(
         let mut bot_bytes = 0usize;
         let mut strip_end = strip_start;
 
-        // Pack rows in pairs (even+odd) when possible so every strip starts on an even y_offset
-        // and maintains matched interlaced fields.
         while strip_end < h {
             let pair_end = (strip_end + 2).min(h);
             let add_top = encoded_rows[strip_end].len();
@@ -1086,7 +1020,6 @@ fn encode_region_ods_strips(
 
             if next_ods_len > max_ods_payload {
                 if strip_end == strip_start {
-                    // Even a single 2-row pair did not fit; try 1 row if possible, else error.
                     let single_sum = add_top;
                     let single_ods_len = 7 + single_sum + usize::from((single_sum & 1) == 0);
                     if single_ods_len > max_ods_payload {
@@ -1128,8 +1061,6 @@ fn encode_region_ods_strips(
     Ok(strips)
 }
 
-/// Encode one scanline as a DVB pixel-data sub-block (`0x10`/`0x11`/`0x12`, RLE string +
-/// end-of-string terminator + byte-boundary zero-padding) followed by `0xF0` (end of object line).
 fn encode_scanline(row: &[u8], bit_depth: DvbBitDepth) -> Vec<u8> {
     let mut out = Vec::with_capacity(row.len() / 2 + 6);
     out.push(bit_depth.rle_data_type());
@@ -1138,11 +1069,10 @@ fn encode_scanline(row: &[u8], bit_depth: DvbBitDepth) -> Vec<u8> {
         DvbBitDepth::Bits4 => encode_4bit_string(row, &mut out),
         DvbBitDepth::Bits8 => encode_8bit_string(row, &mut out),
     }
-    out.push(0xF0); // End of object line code
+    out.push(0xF0);
     out
 }
 
-/// MSB-first bit writer using a 64-bit accumulator for 2-bit and 4-bit DVB pixel code strings.
 struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
     acc: u64,
@@ -1202,8 +1132,6 @@ impl<'a> BitWriter<'a> {
     }
 }
 
-/// ETSI EN 300 743 Tables 22 & 23: 2-bit/pixel code string (`0x10`), terminated with `000000`
-/// and zero-padded to a byte boundary.
 fn encode_2bit_string(row: &[u8], out: &mut Vec<u8>) {
     let mut bw = BitWriter::new(out);
     let mut i = 0;
@@ -1220,7 +1148,6 @@ fn encode_2bit_string(row: &[u8], out: &mut Vec<u8>) {
         while rem > 0 {
             let chunk = rem.min(284);
             if chunk >= 29 {
-                // 00 0 0 11 LLLLLLLL CC (16 bits): L + 29 pixels (29..=284)
                 bw.write_bits(0b00_0011, 6);
                 bw.write_bits((chunk - 29) as u32, 8);
                 bw.write_bits(u32::from(color), 2);
@@ -1228,11 +1155,10 @@ fn encode_2bit_string(row: &[u8], out: &mut Vec<u8>) {
             } else if chunk == 28 {
                 // Split 28 as 27 + 1 (since 28 has no direct code)
                 bw.write_bits(0b00_0010, 6);
-                bw.write_bits(15, 4); // 15 + 12 = 27
+                bw.write_bits(15, 4);
                 bw.write_bits(u32::from(color), 2);
                 rem -= 27;
             } else if chunk >= 12 {
-                // 00 0 0 10 LLLL CC (12 bits): L + 12 pixels (12..=27)
                 bw.write_bits(0b00_0010, 6);
                 bw.write_bits((chunk - 12) as u32, 4);
                 bw.write_bits(u32::from(color), 2);
@@ -1240,27 +1166,23 @@ fn encode_2bit_string(row: &[u8], out: &mut Vec<u8>) {
             } else if chunk == 11 {
                 // Split 11 as 10 + 1 (since 11 has no direct code)
                 bw.write_bits(0b001, 3);
-                bw.write_bits(7, 3); // 7 + 3 = 10
+                bw.write_bits(7, 3);
                 bw.write_bits(u32::from(color), 2);
                 rem -= 10;
             } else if chunk >= 4 || (chunk == 3 && color == 0) {
-                // 00 1 LLL CC (8 bits): L + 3 pixels (3..=10)
                 bw.write_bits(0b001, 3);
                 bw.write_bits((chunk - 3) as u32, 3);
                 bw.write_bits(u32::from(color), 2);
                 rem -= chunk;
             } else if color == 0 {
                 if chunk == 2 {
-                    // 00 0 0 01 (6 bits): 2 pixels of color 0
                     bw.write_bits(0b00_0001, 6);
                     rem -= 2;
                 } else {
-                    // 00 0 1 (4 bits): 1 pixel of color 0
                     bw.write_bits(0b0001, 4);
                     rem -= 1;
                 }
             } else {
-                // 1..=3 literal pixels of non-zero color (2, 4, or 6 bits < 8 bits)
                 for _ in 0..chunk {
                     bw.write_bits(u32::from(color), 2);
                 }
@@ -1269,13 +1191,10 @@ fn encode_2bit_string(row: &[u8], out: &mut Vec<u8>) {
         }
     }
 
-    // Mandatory 6-bit end-of-string terminator (`000000`) + byte-boundary zero padding.
     bw.write_bits(0, 6);
     bw.flush_zero_pad();
 }
 
-/// ETSI EN 300 743 Tables 24 & 25: 4-bit/pixel code string (`0x11`), terminated with `00000000`
-/// and zero-padded to a byte boundary.
 fn encode_4bit_string(row: &[u8], out: &mut Vec<u8>) {
     let mut bw = BitWriter::new(out);
     let mut i = 0;
@@ -1292,46 +1211,39 @@ fn encode_4bit_string(row: &[u8], out: &mut Vec<u8>) {
         while rem > 0 {
             let chunk = rem.min(280);
             if chunk >= 25 {
-                // 0000 1 1 11 LLLLLLLL CCCC (20 bits): L + 25 pixels (25..=280)
                 bw.write_bits(0b0000_1111, 8);
                 bw.write_bits((chunk - 25) as u32, 8);
                 bw.write_bits(u32::from(color), 4);
                 rem -= chunk;
             } else if color == 0 && (3..=9).contains(&chunk) {
-                // 0000 0 LLL (8 bits): L + 2 pixels of color 0 (3..=9)
                 bw.write_bits(0b0_0000, 5);
                 bw.write_bits((chunk - 2) as u32, 3);
                 rem -= chunk;
             } else if chunk >= 9 {
-                // 0000 1 1 10 LLLL CCCC (16 bits): L + 9 pixels (9..=24)
                 bw.write_bits(0b0000_1110, 8);
                 bw.write_bits((chunk - 9) as u32, 4);
                 bw.write_bits(u32::from(color), 4);
                 rem -= chunk;
             } else if color == 0 {
                 if chunk == 2 {
-                    // 0000 1 1 01 (8 bits): 2 pixels of color 0
                     bw.write_bits(0b0000_1101, 8);
                     rem -= 2;
                 } else {
-                    // 0000 1 1 00 (8 bits): 1 pixel of color 0
                     bw.write_bits(0b0000_1100, 8);
                     rem -= 1;
                 }
             } else if chunk == 8 {
                 // Split 8 as 7 + 1 (12 + 4 = 16 bits)
                 bw.write_bits(0b00_0010, 6);
-                bw.write_bits(3, 2); // 3 + 4 = 7
+                bw.write_bits(3, 2);
                 bw.write_bits(u32::from(color), 4);
                 rem -= 7;
             } else if chunk >= 4 {
-                // 0000 1 0 LL CCCC (12 bits): L + 4 pixels (4..=7)
                 bw.write_bits(0b00_0010, 6);
                 bw.write_bits((chunk - 4) as u32, 2);
                 bw.write_bits(u32::from(color), 4);
                 rem -= chunk;
             } else {
-                // 1..=3 literal pixels of non-zero color (4, 8, or 12 bits)
                 for _ in 0..chunk {
                     bw.write_bits(u32::from(color), 4);
                 }
@@ -1340,12 +1252,10 @@ fn encode_4bit_string(row: &[u8], out: &mut Vec<u8>) {
         }
     }
 
-    // Mandatory 8-bit end-of-string terminator (`0000 0000`) + byte-boundary zero padding.
     bw.write_bits(0, 8);
     bw.flush_zero_pad();
 }
 
-/// ETSI EN 300 743 Table 26: 8-bit/pixel code string (`0x12`), terminated with `0x00 0x00`.
 fn encode_8bit_string(row: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
 
@@ -1361,11 +1271,9 @@ fn encode_8bit_string(row: &[u8], out: &mut Vec<u8>) {
         while rem > 0 {
             let chunk = rem.min(127);
             if color == 0 {
-                // 00 LL (L in 1..=127): L pixels of color 0
                 out.push(0x00);
                 out.push(chunk as u8);
             } else if chunk >= 3 {
-                // 00 (0x80 | L) CC (L in 3..=127): L pixels of color CC
                 out.push(0x00);
                 out.push(0x80 | (chunk as u8));
                 out.push(color);
@@ -1379,29 +1287,22 @@ fn encode_8bit_string(row: &[u8], out: &mut Vec<u8>) {
         }
     }
 
-    // Mandatory 2-byte end-of-string terminator (`0x00 0x00`).
     out.push(0x00);
     out.push(0x00);
 }
 
-// ---------------------------------------------------------------------------
-// PES Data Field & MPEG-2 PES Framing (ETSI EN 300 743 Tables 2 & 3)
-// ---------------------------------------------------------------------------
-
-/// Wrap a slice of encoded ETSI segments as a PES data field: `0x20 0x00 <segments...> 0xFF`.
 fn wrap_pes_data_field(segments: &[Vec<u8>]) -> Vec<u8> {
     let total_seg_bytes: usize = segments.iter().map(Vec::len).sum();
     let mut out = Vec::with_capacity(3 + total_seg_bytes);
-    out.push(0x20); // data_identifier
-    out.push(0x00); // subtitle_stream_id
+    out.push(0x20);
+    out.push(0x00);
     for seg in segments {
         out.extend_from_slice(seg);
     }
-    out.push(STUFFING); // end_of_PES_data_field_marker (0xFF)
+    out.push(STUFFING);
     out
 }
 
-/// Encode a 33-bit 90 kHz PTS into 5 MPEG-2 PES timestamp bytes (`PTS_DTS_flags = 0b10`).
 #[inline]
 fn encode_pes_pts(pts_90k: u64) -> [u8; 5] {
     let pts = pts_90k & 0x1_FFFF_FFFF;
@@ -1414,8 +1315,6 @@ fn encode_pes_pts(pts_90k: u64) -> [u8; 5] {
     ]
 }
 
-/// Emit one or more MPEG-2 PES packets (`00 00 01 BD`) sharing `pts_90k`, splitting cleanly on
-/// segment boundaries whenever the Display Set exceeds `MAX_PES_SEGMENTS_LEN` (`65524` bytes).
 fn write_pes_display_set(
     out: &mut Vec<u8>,
     pts_90k: u64,
@@ -1453,9 +1352,6 @@ fn write_pes_display_set(
 
         out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBD]);
         out.extend_from_slice(&pes_packet_len.to_be_bytes());
-        // 0x84: '10' marker + data_alignment_indicator = 1
-        // 0x80: PTS_DTS_flags = 10 (PTS only)
-        // 0x05: PES_header_data_length = 5 bytes
         out.extend_from_slice(&[0x84, 0x80, 0x05]);
         out.extend_from_slice(&pts_bytes);
         out.push(0x20);
@@ -1470,10 +1366,6 @@ fn write_pes_display_set(
 
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Unit & Round-Trip Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1592,7 +1484,6 @@ mod tests {
         let rgba = solid_rgba(20, 8, [255, 255, 255, 255]);
         let cue = EncodeCue::new(500, 2_000, vec![EncodeRegion::from_rgba(40, 80, 20, 8, rgba)]);
 
-        // SD 720x576 -> emit_dds: None omits DDS
         let sd_opts = DvbEncodeOptions {
             screen_width: 720,
             screen_height: 576,
@@ -1605,7 +1496,6 @@ mod tests {
             !sd_segs.iter().any(|s| s.segment_type == DISPLAY_DEFINITION),
             "SD 720x576 must omit DDS by default"
         );
-        // Canonical order: PCS -> RCS -> CDS -> ODS -> EDS
         let types: Vec<u8> = sd_segs.iter().map(|s| s.segment_type).collect();
         assert_eq!(
             types,
@@ -1623,7 +1513,6 @@ mod tests {
         parser.parse(&sd_bytes);
         assert_eq!((parser.screen_width(), parser.screen_height()), (720, 576));
 
-        // HD 1920x1080 -> emit_dds: None auto-emits DDS
         let hd_opts = DvbEncodeOptions::default();
         let hd_pkts = encode_dvb_raw_packets(std::slice::from_ref(&cue), hd_opts.clone()).unwrap();
         let hd_segs = iter_segments(&hd_pkts[0].payload);
@@ -1639,7 +1528,6 @@ mod tests {
                 END_OF_DISPLAY_SET
             ]
         );
-        // Verify 0-indexed DDS dimensions: 1919, 1079
         assert_eq!(hd_segs[0].data, &[0x00, 0x07, 0x7F, 0x04, 0x37]);
 
         let hd_bytes = encode_dvb(&[cue], hd_opts).unwrap();
@@ -1655,11 +1543,11 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let px = if x < 8 {
-                    [0, 0, 0, 255] // opaque black — MUST NOT become Y=0 transparent!
+                    [0, 0, 0, 255]
                 } else if y < 2 {
-                    [255, 255, 255, 255] // opaque white
+                    [255, 255, 255, 255]
                 } else {
-                    [0, 0, 0, 0] // transparent
+                    [0, 0, 0, 0]
                 };
                 rgba.extend_from_slice(&px);
             }
@@ -1678,11 +1566,9 @@ mod tests {
                 let off = (y * w as usize + x) * 4;
                 let px = &comp.rgba[off..off + 4];
                 if x < 8 {
-                    // Opaque black encoded with BT.601 limited has Y=16, T=0 => alpha=255!
                     assert_eq!(px[3], 255, "opaque black at ({x},{y}) must remain opaque!");
                     assert!(px[0] <= 24 && px[1] <= 24 && px[2] <= 24);
                 } else if y < 2 {
-                    // Opaque white encoded with BT.601 limited has Y=235, T=0 => ~235 in full-range decoder
                     assert_eq!(px[3], 255);
                     assert!(px[0] >= 230 && px[1] >= 230 && px[2] >= 230);
                 } else {
@@ -1697,9 +1583,7 @@ mod tests {
         let top = EncodeRegion::from_rgba(100, 50, 16, 4, solid_rgba(16, 4, [255, 255, 0, 255]));
         let bot = EncodeRegion::from_rgba(100, 900, 16, 4, solid_rgba(16, 4, [0, 255, 255, 255]));
 
-        // Intentionally pass bottom before top to verify PCS ascending-y sorting.
         let cue1 = EncodeCue::new(1_000, 3_000, vec![bot, top]);
-        // Cue 2 starts at exact end of cue 1 (3_000) -> no redundant clear DS between cue1 & cue2!
         let cue2 = EncodeCue::new(
             3_000,
             5_500,
@@ -1711,7 +1595,6 @@ mod tests {
                 solid_rgba(12, 4, [255, 0, 255, 255]),
             )],
         );
-        // Cue 3 has a gap after cue 2 -> clear DS MUST be emitted at 5_500 and at 9_000!
         let cue3 = EncodeCue::new(
             7_000,
             9_000,
@@ -1727,11 +1610,9 @@ mod tests {
         let pkts =
             encode_dvb_raw_packets(&[cue1.clone(), cue2.clone(), cue3.clone()], DvbEncodeOptions::default())
                 .unwrap();
-        // Expect 5 packets: 1000 (cue1), 3000 (cue2), 5500 (clear), 7000 (cue3), 9000 (clear)
         let pts_list: Vec<u32> = pkts.iter().map(|p| p.pts_ms).collect();
         assert_eq!(pts_list, vec![1_000, 3_000, 5_500, 7_000, 9_000]);
 
-        // Verify segments_only strips `20 00` and `FF` cleanly for Matroska S_DVBSUB.
         let raw_segs = pkts[0].segments_only();
         assert_eq!(raw_segs[0], SYNC_BYTE);
         assert_eq!(raw_segs[raw_segs.len() - 6..], [SYNC_BYTE, END_OF_DISPLAY_SET, 0, 1, 0, 0]);
@@ -1743,10 +1624,10 @@ mod tests {
         assert_eq!(parser.get_cue_end_time(0), 3000.0);
         assert_eq!(parser.get_cue_start_time(1), 3000.0);
         assert_eq!(parser.get_cue_end_time(1), 5500.0);
-        assert!(parser.render_at_index(2).is_none()); // clear at 5500
+        assert!(parser.render_at_index(2).is_none());
         assert_eq!(parser.get_cue_start_time(3), 7000.0);
         assert_eq!(parser.get_cue_end_time(3), 9000.0);
-        assert!(parser.render_at_index(4).is_none()); // clear at 9000
+        assert!(parser.render_at_index(4).is_none());
 
         let frame0 = parser.render_at_index(0).expect("cue1 frame");
         assert_eq!(frame0.compositions.len(), 2);
@@ -1790,7 +1671,6 @@ mod tests {
     #[test]
     fn indexed_buffer_and_odd_height_padding() {
         let pal = vec![[0, 0, 0, 0], [255, 255, 255, 255], [200, 50, 50, 255]];
-        // 10x3 odd height -> padded to 10x4 with transparent bottom row
         let mut idx = vec![0u8; 30];
         for y in 0..3 {
             for x in 0..10 {
@@ -1814,14 +1694,12 @@ mod tests {
         parser.parse(&bytes);
         let frame = parser.render_at_index(0).expect("frame");
         assert_eq!(frame.compositions[0].height, 4);
-        // Bottom padded row must be completely transparent
         let row3 = &frame.compositions[0].rgba[3 * 10 * 4..4 * 10 * 4];
         assert!(row3.chunks_exact(4).all(|px| px[3] == 0));
     }
 
     #[test]
     fn all_rle_run_lengths_round_trip_exact() {
-        // Test every tricky boundary run length: 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 24, 25, 27, 28, 29, 127, 128, 280, 284, 300
         let run_lengths = [1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 24, 25, 27, 28, 29, 127, 128, 280, 284, 300];
         let mut row0 = Vec::new();
         let mut row1 = Vec::new();
@@ -1882,7 +1760,6 @@ mod tests {
 
     #[test]
     fn large_display_set_splits_across_multiple_pes_packets() {
-        // Build a noisy 8-bit 400x200 image (~80 KiB RLE) that exceeds one 65527-byte PES packet.
         let w = 400u16;
         let h = 200u16;
         let mut palette = Vec::with_capacity(200);
@@ -1912,7 +1789,6 @@ mod tests {
         };
 
         let bytes = encode_dvb(&[cue], opts).unwrap();
-        // Count PES start codes `00 00 01 BD` — must be >= 3 (>= 2 for show DS + 1 for clear DS).
         let pes_count = bytes
             .windows(4)
             .filter(|w| *w == [0x00, 0x00, 0x01, 0xBD])
@@ -1928,7 +1804,6 @@ mod tests {
 
     #[test]
     fn raw_framing_and_error_cases() {
-        // Invalid zero dimensions
         assert!(matches!(
             DvbEncoder::new(DvbEncodeOptions {
                 screen_width: 0,
@@ -1938,7 +1813,6 @@ mod tests {
             Err(EncodeError::InvalidDimensions { .. })
         ));
 
-        // Raw framing emits PES data field starting with 0x20 0x00 and ending with 0xFF
         let cue = EncodeCue::new(
             1_000,
             2_000,
@@ -1964,7 +1838,6 @@ mod tests {
         })
         .unwrap();
 
-        // Emit 10 cues (= 20 Display Sets: show + clear) and check page_version wraps cleanly mod 16.
         let mut versions = Vec::new();
         for i in 0..10u32 {
             let cue = EncodeCue::new(
@@ -1979,8 +1852,6 @@ mod tests {
                 )],
             );
             let bytes = enc.encode_cue_bytes(&cue).unwrap();
-            // Two PES data fields concatenated: split on `0x20 0x00` or scan segments.
-            // Each Display Set has DDS(11) + PCS + ... + EDS(6) + 0xFF.
             let mut pos = 0usize;
             while pos < bytes.len() {
                 assert_eq!(&bytes[pos..pos + 2], &[0x20, 0x00]);
@@ -2000,7 +1871,6 @@ mod tests {
         let expected: Vec<u8> = (0..20u8).map(|v| v & 0x0F).collect();
         assert_eq!(versions, expected);
 
-        // TimelineMode::RejectOverlaps rejects overlapping cues; FlattenOverlaps splits them.
         let c1 = EncodeCue::new(
             1_000,
             4_000,
@@ -2028,8 +1898,6 @@ mod tests {
 
     #[test]
     fn indexed_downquantization_and_cds_single_depth_flag_invariant() {
-        // 8-color indexed buffer encoded as 2-bit (max 4 colors) must down-quantize cleanly
-        // and emit CDS entries with ONLY the 0x80 (2-bit) + 0x01 (full_range) flags.
         let pal: Vec<[u8; 4]> = vec![
             [0, 0, 0, 0],
             [255, 0, 0, 255],
@@ -2072,15 +1940,12 @@ mod tests {
                 assert_eq!(flags, expected_flag, "CDS entry flags must set exactly one depth bit + full_range=1");
                 off += 6;
             }
-            // Also verify ODS segment_length is ALWAYS even (ETSI Table 19).
             for ods in segs.iter().filter(|s| s.segment_type == OBJECT_DATA) {
                 assert_eq!(ods.data.len() % 2, 0, "ODS segment_length must be even");
             }
         }
     }
 
-    /// Minimal MPEG-2 TS muxer (PAT + PMT with DVB subtitling descriptor + PES PID 0x0101)
-    /// used solely to feed our MPEG-2 PES output directly into `ffprobe`/`ffmpeg`.
     fn wrap_pes_in_mpegts(pes_stream: &[u8], page_id: u16, is_hd: bool) -> Vec<u8> {
         fn crc32_mpeg2(data: &[u8]) -> u32 {
             let mut crc = 0xFFFF_FFFFu32;
@@ -2103,8 +1968,8 @@ mod tests {
             pkt[0] = 0x47;
             pkt[1] = 0x40 | ((pid >> 8) as u8 & 0x1F);
             pkt[2] = (pid & 0xFF) as u8;
-            pkt[3] = 0x10; // payload only, cc=0
-            pkt[4] = 0x00; // pointer_field
+            pkt[3] = 0x10;
+            pkt[4] = 0x00;
             let start = 5;
             let len = section_without_crc.len();
             pkt[start..start + len].copy_from_slice(section_without_crc);
@@ -2114,40 +1979,37 @@ mod tests {
 
         let mut ts = Vec::new();
 
-        // PAT (PID 0x0000): program 1 -> PMT PID 0x0100
         let pat = [
-            0x00, // table_id = PAT
-            0xB0, 0x0D, // section_syntax_indicator=1, section_length=13
-            0x00, 0x01, // transport_stream_id
-            0xC1, // version=0, current_next=1
-            0x00, 0x00, // section_number, last_section_number
-            0x00, 0x01, // program_number = 1
-            0xE1, 0x00, // reserved (111) + PMT PID 0x0100
+            0x00,
+            0xB0, 0x0D,
+            0x00, 0x01,
+            0xC1,
+            0x00, 0x00,
+            0x00, 0x01,
+            0xE1, 0x00,
         ];
         push_psi_packet(&mut ts, 0x0000, &pat);
 
-        // PMT (PID 0x0100): stream_type 0x06 (Private Data) on PID 0x0101 + DVB subtitling descriptor (0x59)
         let subtitling_type = if is_hd { 0x14u8 } else { 0x10u8 };
         let mut pmt = vec![
-            0x02, // table_id = PMT
-            0xB0, 0x1C, // section_length = 28 (9 header + 5 stream + 10 descriptor + 4 CRC)
-            0x00, 0x01, // program_number = 1
-            0xC1, // version=0, current_next=1
-            0x00, 0x00, // section_number, last_section_number
-            0xE1, 0x01, // PCR_PID = 0x0101
-            0xF0, 0x00, // program_info_length = 0
-            0x06, // stream_type = Private Data (DVB subtitles)
-            0xE1, 0x01, // elementary_PID = 0x0101
-            0xF0, 0x0A, // ES_info_length = 10
-            0x59, 0x08, // DVB subtitling descriptor, length = 8
-            b'e', b'n', b'g', // ISO 639 language
+            0x02,
+            0xB0, 0x1C,
+            0x00, 0x01,
+            0xC1,
+            0x00, 0x00,
+            0xE1, 0x01,
+            0xF0, 0x00,
+            0x06,
+            0xE1, 0x01,
+            0xF0, 0x0A,
+            0x59, 0x08,
+            b'e', b'n', b'g',
             subtitling_type,
         ];
-        pmt.extend_from_slice(&page_id.to_be_bytes()); // composition_page_id
-        pmt.extend_from_slice(&page_id.to_be_bytes()); // ancillary_page_id
+        pmt.extend_from_slice(&page_id.to_be_bytes());
+        pmt.extend_from_slice(&page_id.to_be_bytes());
         push_psi_packet(&mut ts, 0x0100, &pmt);
 
-        // Packetize each individual PES packet (`00 00 01 BD ...`) onto PID 0x0101 with PUSI=1 on start.
         let mut cc = 0u8;
         let mut off = 0usize;
         while off + 6 <= pes_stream.len() {
@@ -2162,23 +2024,21 @@ mod tests {
                 let mut pkt = [0xFFu8; 188];
                 pkt[0] = 0x47;
                 pkt[1] = (if first { 0x40 } else { 0x00 }) | 0x01;
-                pkt[2] = 0x01; // PID 0x0101
+                pkt[2] = 0x01;
                 let rem = pes_pkt.len() - p_off;
                 if rem >= 184 {
-                    pkt[3] = 0x10 | (cc & 0x0F); // payload only
+                    pkt[3] = 0x10 | (cc & 0x0F);
                     pkt[4..188].copy_from_slice(&pes_pkt[p_off..p_off + 184]);
                     p_off += 184;
                 } else {
-                    // Use adaptation field stuffing for exact PES packet framing.
-                    pkt[3] = 0x30 | (cc & 0x0F); // adaptation + payload
+                    pkt[3] = 0x30 | (cc & 0x0F);
                     let stuff = 184 - rem;
                     if stuff == 1 {
-                        pkt[4] = 0; // adaptation_field_length = 0 (1 byte total)
+                        pkt[4] = 0;
                         pkt[5..5 + rem].copy_from_slice(&pes_pkt[p_off..]);
                     } else {
                         pkt[4] = (stuff - 1) as u8;
-                        pkt[5] = 0x00; // adaptation flags
-                        // bytes 6..4+stuff are already 0xFF stuffing
+                        pkt[5] = 0x00;
                         pkt[4 + stuff..188].copy_from_slice(&pes_pkt[p_off..]);
                     }
                     p_off = pes_pkt.len();
@@ -2199,7 +2059,7 @@ mod tests {
         if Command::new("ffmpeg").arg("-version").output().is_err()
             || Command::new("ffprobe").arg("-version").output().is_err()
         {
-            return; // Skip gracefully when ffmpeg/ffprobe are not installed.
+            return;
         }
 
         let w = 64u16;
@@ -2244,7 +2104,6 @@ mod tests {
             ));
             std::fs::write(&tmp_path, &ts).expect("write temp ts");
 
-            // 1. Verify ffprobe identifies `dvb_subtitle` stream and both timed PES packets (1.0s & 3.0s).
             let probe = Command::new("ffprobe")
                 .args([
                     "-v",
@@ -2272,7 +2131,6 @@ mod tests {
                 "ffprobe missing expected PTS timestamps for {name}: {stdout}"
             );
 
-            // 2. Decode with ffmpeg's real dvbsubdec + overlay onto canvas with `-err_detect explode`.
             let decode = Command::new("ffmpeg")
                 .args([
                     "-v",

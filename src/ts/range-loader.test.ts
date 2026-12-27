@@ -163,7 +163,6 @@ test('fetchSubtitleAsset keeps only the requested bytes of an oversized range re
       })
     }
     const start = Number(/bytes=(\d+)-/.exec(range ?? '')![1])
-    // Ignore the requested end and return a much larger body.
     return new Response(new Uint8Array(1024 * 1024).fill(start + 1), { status: 206 })
   }) as typeof fetch
 
@@ -319,7 +318,6 @@ test('fetchSubtitleAsset assemble:false streams chunks without allocating an ass
 
 test('fetchSubtitleAsset flushes first small chunk immediately and coalesces subsequent chunks', async () => {
   const originalFetch = globalThis.fetch
-  // 10 chunks of 100 bytes each; coalesceChunkBytes=250
   const chunks = Array.from({ length: 10 }, (_, i) => new Uint8Array(100).fill(i + 1))
   const deliveredSizes: number[] = []
   const deliveredBytes: number[] = []
@@ -336,7 +334,6 @@ test('fetchSubtitleAsset flushes first small chunk immediately and coalesces sub
       }
     )
 
-    // First chunk flushes immediately (100B), then 3x100=300B, 3x100=300B, 3x100=300B
     expect(deliveredSizes).toEqual([100, 300, 300, 300])
     expect(deliveredBytes.length).toBe(1000)
     expect(result.data.byteLength).toBe(1000)
@@ -435,7 +432,6 @@ test('fetchSubtitleAsset skips already-delivered prefix when server ignores Rang
       })
       return new Response(stream, { status: 200, headers: { 'Content-Length': '8' } })
     }
-    // Server ignores Range and sends full 200 from byte 0
     return makeStreamResponse([full.subarray(0, 3), full.subarray(3, 8)], {
       status: 200,
       headers: { 'Content-Length': '8' }
@@ -463,7 +459,6 @@ test('fetchSubtitleAsset retries 503, fails fast on 404, and does not retry onCh
   const originalFetch = globalThis.fetch
   let calls = 0
 
-  // 503 -> 200 recovery
   globalThis.fetch = (async () => {
     calls += 1
     if (calls === 1) return new Response('unavailable', { status: 503 })
@@ -475,7 +470,6 @@ test('fetchSubtitleAsset retries 503, fails fast on 404, and does not retry onCh
     expect(calls).toBe(2)
     expect(Array.from(res.data)).toEqual([42])
 
-    // 404 fails immediately without retry
     calls = 0
     globalThis.fetch = (async () => {
       calls += 1
@@ -484,7 +478,6 @@ test('fetchSubtitleAsset retries 503, fails fast on 404, and does not retry onCh
     await expect(fetchSubtitleAsset('https://example.test/404.sup', { retryBaseDelayMs: 1 })).rejects.toThrow(/404/)
     expect(calls).toBe(1)
 
-    // onChunk consumer error is not retried
     calls = 0
     globalThis.fetch = (async () => {
       calls += 1
@@ -548,7 +541,6 @@ test('fetchSubtitleAsset preferRange:true fetches chunks in bounded parallel win
     active += 1
     if (active > maxActive) maxActive = active
 
-    // Make earlier chunks slower than later chunks to prove strict in-order delivery
     const delayMs = start === 0 ? 30 : start === 4 ? 5 : 10
     await new Promise((r) => setTimeout(r, delayMs))
     active -= 1
@@ -639,7 +631,6 @@ test('fetchSubtitleAsset restarts cleanly via onReset on ETag/412/416 mismatch w
         return new Response(v2.subarray(5, 6), { status: 206, headers })
       }
 
-      // Clean restart from byte 0 (no Range header)
       expect(range).toBeNull()
       const headers: Record<string, string> = {
         'Content-Length': String(v2.byteLength),
@@ -671,7 +662,6 @@ test('fetchSubtitleAsset restarts cleanly via onReset on ETag/412/416 mismatch w
       expect(Array.from(result.data)).toEqual(Array.from(v2))
       expect(streamed).toEqual(Array.from(v2))
       expect(result.byteLength).toBe(v2.byteLength)
-      // Progress must never go backwards
       for (let i = 1; i < progressLoaded.length; i++) {
         expect(progressLoaded[i]).toBeGreaterThanOrEqual(progressLoaded[i - 1])
       }
@@ -742,7 +732,6 @@ test('fetchSubtitleAsset 200-fallback prefix-skip handles misaligned chunks and 
       })
       return new Response(stream, { status: 200, headers: { 'Content-Length': '10' } })
     }
-    // Misaligned chunks: [0..1] (2B), [2..3] (2B), [4..6] (3B crosses boundary 5!), [7..9] (3B)
     return makeStreamResponse([full.subarray(0, 2), full.subarray(2, 4), full.subarray(4, 7), full.subarray(7, 10)], {
       status: 200,
       headers: { 'Content-Length': '10' }
@@ -760,7 +749,6 @@ test('fetchSubtitleAsset 200-fallback prefix-skip handles misaligned chunks and 
     expect(Array.from(res.data)).toEqual(Array.from(full))
     expect(streamed).toEqual(Array.from(full))
 
-    // Oversized 200 fallback stream must still abort at maxBytes
     calls = 0
     let cancelled = false
     globalThis.fetch = (async () => {
@@ -818,7 +806,6 @@ test('fetchSubtitleAsset preferRange:true retries truncated range slices and rep
     const end = Number(match[2])
     if (start === 4 && !truncatedOnce) {
       truncatedOnce = true
-      // Return only 2 of 4 requested bytes
       return new Response(body.subarray(4, 6), {
         status: 206,
         headers: { 'Content-Range': 'bytes 4-7/12', 'Accept-Ranges': 'bytes' }

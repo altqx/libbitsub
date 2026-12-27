@@ -1,15 +1,4 @@
 #!/usr/bin/env bun
-/**
- * Headless Chromium/Chrome runner for backend pixel parity.
- *
- * Usage:
- *   bun tests/visual/run.mjs
- *
- * Browser resolution order:
- *   CHROME_PATH, then chromium, google-chrome, google-chrome-stable, chromium-browser
- *
- * In CI, install Chrome via browser-actions/setup-chrome and set CHROME_PATH.
- */
 
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -157,7 +146,6 @@ function runBrowser(executable, url) {
     '--hide-scrollbars',
     '--metrics-recording-only',
     '--autoplay-policy=no-user-gesture-required',
-    // Keep the process alive until we kill it after receiving /results.
     url
   ]
 
@@ -165,7 +153,6 @@ function runBrowser(executable, url) {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
-      // Avoid interactive chrome prompts in CI.
       CHROME_LOG_FILE: process.env.CHROME_LOG_FILE || '/dev/null'
     }
   })
@@ -246,13 +233,10 @@ async function main() {
     })
     try {
       chrome.child.kill('SIGKILL')
-    } catch {
-      /* ignore */
-    }
+    } catch {}
   }, timeoutMs)
 
   try {
-    // If the browser dies before posting, fail immediately instead of waiting.
     void chrome.exit.then((exitInfo) => {
       const detail = exitInfo.error
         ? exitInfo.error.message
@@ -282,9 +266,7 @@ async function main() {
     clearTimeout(timer)
     try {
       chrome.child.kill('SIGKILL')
-    } catch {
-      /* ignore */
-    }
+    } catch {}
     await new Promise((resolveClose) => server.close(resolveClose))
   }
 }

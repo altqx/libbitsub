@@ -2,8 +2,7 @@
 
 import type { SubtitleCompositionData } from './types'
 
-// WGSL Vertex Shader
-const VERTEX_SHADER = /* wgsl */ `
+const VERTEX_SHADER = `
 struct VertexOutput {
   @builtin(position) position: vec4f,
   @location(0) texCoord: vec2f,
@@ -15,15 +14,14 @@ struct Uniforms {
 }
 
 struct QuadData {
-  destRect: vec4f,   // x, y, w, h in pixels
-  uvScale: vec4f,    // activeW / capW, activeH / capH, 0, 0
-  uvBounds: vec4f,   // minU, minV, maxU, maxV
+  destRect: vec4f,
+  uvScale: vec4f,
+  uvBounds: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> quadData: QuadData;
 
-// Quad vertices (two triangles)
 const QUAD_POSITIONS = array<vec2f, 6>(
   vec2f(0.0, 0.0),
   vec2f(1.0, 0.0),
@@ -40,12 +38,10 @@ fn vertexMain(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
   let quadPos = QUAD_POSITIONS[vertexIndex];
   let wh = quadData.destRect.zw;
 
-  // Calculate pixel position
   let pixelPos = quadData.destRect.xy + quadPos * wh;
 
-  // Convert to clip space (-1 to 1)
   var clipPos = (pixelPos / uniforms.resolution) * 2.0 - 1.0;
-  clipPos.y = -clipPos.y;  // Flip Y for canvas coordinates
+  clipPos.y = -clipPos.y;
 
   output.position = vec4f(clipPos, 0.0, 1.0);
   output.texCoord = quadPos * quadData.uvScale.xy;
@@ -54,8 +50,7 @@ fn vertexMain(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 }
 `
 
-// WGSL Fragment Shader - sample RGBA texture clamped to active sub-rect
-const FRAGMENT_SHADER = /* wgsl */ `
+const FRAGMENT_SHADER = `
 struct Uniforms {
   resolution: vec2f,
   opacity: f32,
@@ -78,14 +73,13 @@ struct FragmentInput {
 
 @fragment
 fn fragmentMain(input: FragmentInput) -> @location(0) vec4f {
-  // Clamp to active sub-rect texel centers so linear filtering never bleeds stale texels.
   let uv = clamp(input.texCoord, quadData.uvBounds.xy, quadData.uvBounds.zw);
   return textureSample(tex, texSampler, uv) * uniforms.opacity;
 }
 `
 
 const MAX_POOLED_SLOTS = 8
-const SHRINK_MIN_PIXELS = 1024 * 1024 // 4 MiB RGBA threshold before reclaiming oversized pooled textures
+const SHRINK_MIN_PIXELS = 1024 * 1024
 const SUBTITLE_TEXTURE_FORMAT: GPUTextureFormat = 'rgba8unorm'
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
 
@@ -160,9 +154,7 @@ interface TextureInfo {
   hasRenderAttachment: boolean
   width: number
   height: number
-  /** Reference to the last uploaded source pixel data – used to skip redundant upload. */
   sourceData: Uint8ClampedArray | null
-  /** Cached bind group – valid as long as texture view and quad buffer haven't changed. */
   bindGroup: GPUBindGroup | null
 }
 
@@ -173,10 +165,6 @@ export function isWebGPUSupported(): boolean {
   return typeof navigator !== 'undefined' && 'gpu' in navigator
 }
 
-/**
- * WebGPU-based subtitle renderer.
- * Uploads RGBA bitmap data to GPU textures and renders textured quads.
- */
 export class WebGPURenderer {
   device: GPUDevice | null = null
   context: GPUCanvasContext | null = null
@@ -184,19 +172,15 @@ export class WebGPURenderer {
   sampler: GPUSampler | null = null
   bindGroupLayout: GPUBindGroupLayout | null = null
 
-  // Uniform buffer for resolution
   uniformBuffer: GPUBuffer | null = null
 
-  // Quad data buffers (one per pooled composition slot)
   quadDataBuffers: (GPUBuffer | undefined)[] = []
 
-  // Textures for compositions (pooled by slot)
   textures: (TextureInfo | undefined)[] = []
   pendingDestroyTextures: GPUTexture[] = []
 
   format: GPUTextureFormat = 'bgra8unorm'
 
-  // Preallocated scratch buffers (zero per-frame JS TypedArray allocations)
   private readonly uniformScratch = new Float32Array(4)
   private readonly quadDataScratch = new Float32Array(12)
   private premulScratch: Uint8Array | null = null
@@ -209,10 +193,6 @@ export class WebGPURenderer {
   private _lastCanvasWidth = 0
   private _lastCanvasHeight = 0
 
-  /**
-   * Initialize the WebGPU renderer.
-   * Returns a promise that resolves when initialization is complete.
-   */
   async init(): Promise<void> {
     if (this._initPromise) return this._initPromise
     this._initPromise = this._initDevice()
@@ -263,7 +243,6 @@ export class WebGPURenderer {
       })
     }
 
-    // Create shader modules
     const vertexModule = this.device.createShaderModule({
       code: VERTEX_SHADER
     })
@@ -275,7 +254,6 @@ export class WebGPURenderer {
     await this.assertShaderModuleValid(vertexModule, 'vertex')
     await this.assertShaderModuleValid(fragmentModule, 'fragment')
 
-    // Create sampler - use linear filtering for smooth scaling
     this.sampler = this.device.createSampler({
       magFilter: 'linear',
       minFilter: 'linear',
@@ -283,13 +261,11 @@ export class WebGPURenderer {
       addressModeV: 'clamp-to-edge'
     })
 
-    // Create uniform buffer
     this.uniformBuffer = this.device.createBuffer({
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
     })
 
-    // Create bind group layout
     this.bindGroupLayout = this.device.createBindGroupLayout({
       entries: [
         {
@@ -315,12 +291,10 @@ export class WebGPURenderer {
       ]
     })
 
-    // Create pipeline layout
     const pipelineLayout = this.device.createPipelineLayout({
       bindGroupLayouts: [this.bindGroupLayout]
     })
 
-    // Create render pipeline with alpha blending
     this.pipeline = await this.device.createRenderPipelineAsync({
       layout: pipelineLayout,
       vertex: {
@@ -356,9 +330,6 @@ export class WebGPURenderer {
     this._initialized = true
   }
 
-  /**
-   * Configure the canvas for WebGPU rendering.
-   */
   async setCanvas(canvas: HTMLCanvasElement, width: number, height: number): Promise<void> {
     await this.init()
 
@@ -371,13 +342,11 @@ export class WebGPURenderer {
 
     this._canvas = canvas
 
-    // Update canvas size before configuring to keep the swap chain in sync.
     canvas.width = width
     canvas.height = height
     this._lastCanvasWidth = width
     this._lastCanvasHeight = height
 
-    // Get WebGPU context
     if (!this.context) {
       this.context = canvas.getContext('webgpu')
       if (!this.context) {
@@ -391,7 +360,6 @@ export class WebGPURenderer {
       })
     }
 
-    // Update uniform buffer with resolution
     this.uniformScratch[0] = width
     this.uniformScratch[1] = height
     this.uniformScratch[2] = 1
@@ -399,9 +367,6 @@ export class WebGPURenderer {
     this.device.queue.writeBuffer(this.uniformBuffer!, 0, this.uniformScratch)
   }
 
-  /**
-   * Update canvas dimensions.
-   */
   updateSize(width: number, height: number): void {
     if (!this.device || !this._canvas || width <= 0 || height <= 0) return
     if (width === this._lastCanvasWidth && height === this._lastCanvasHeight) return
@@ -462,7 +427,6 @@ export class WebGPURenderer {
       this.pendingDestroyTextures.push(existing.texture)
     }
 
-    // Grow monotonically on both axes so width/height fluctuations don't thrash reallocation.
     const targetW = nextPooledDim(width, this._maxTextureDimension2D)
     const targetH = nextPooledDim(height, this._maxTextureDimension2D)
     const capacityWidth = existing && !shrink ? Math.max(existing.capacityWidth, targetW) : targetW
@@ -477,7 +441,7 @@ export class WebGPURenderer {
     let buffer = this.quadDataBuffers[index]
     if (!buffer) {
       buffer = this.device!.createBuffer({
-        size: 48, // 3 x vec4f (destRect, uvScale, uvBounds)
+        size: 48,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
       })
       this.quadDataBuffers[index] = buffer
@@ -494,9 +458,6 @@ export class WebGPURenderer {
       : this.premulScratch.subarray(0, byteLength)
   }
 
-  /**
-   * Render subtitle compositions to the canvas.
-   */
   render(
     compositions: SubtitleCompositionData[],
     screenWidth: number,
@@ -526,7 +487,6 @@ export class WebGPURenderer {
 
     const commandEncoder = this.device.createCommandEncoder()
 
-    // Begin render pass with clear
     const renderPass = commandEncoder.beginRenderPass({
       colorAttachments: [
         {
@@ -540,7 +500,6 @@ export class WebGPURenderer {
 
     renderPass.setPipeline(this.pipeline)
 
-    // Render each composition
     for (let i = 0; i < compositions.length; i++) {
       const comp = compositions[i]
       const { pixelData, x, y } = comp
@@ -559,7 +518,6 @@ export class WebGPURenderer {
       const texInfo = this.ensureTexture(i, width, height, canCopyExternal)
       const quadBuffer = this.ensureQuadBuffer(i)
 
-      // Only upload when the source ImageData buffer or dimensions changed
       if (texInfo.sourceData !== data || texInfo.width !== width || texInfo.height !== height) {
         let uploadedViaExternal = false
         if (canCopyExternal) {
@@ -592,7 +550,6 @@ export class WebGPURenderer {
         texInfo.height = height
       }
 
-      // Calculate scaled position and size
       const scaledWidth = width * scaleX
       const scaledHeight = height * scaleY
       const adjustedX = x * scaleX + shiftX
@@ -605,7 +562,6 @@ export class WebGPURenderer {
       const maxU = Math.max(minU, (width - 0.5) * invCapW)
       const maxV = Math.max(minV, (height - 0.5) * invCapH)
 
-      // Update quad data buffer using reusable scratch array
       const quadData = this.quadDataScratch
       quadData[0] = adjustedX
       quadData[1] = adjustedY
@@ -622,7 +578,6 @@ export class WebGPURenderer {
 
       this.device.queue.writeBuffer(quadBuffer, 0, quadData)
 
-      // Reuse cached bind group; only invalidated when the pooled texture is reallocated
       if (!texInfo.bindGroup) {
         texInfo.bindGroup = this.device.createBindGroup({
           layout: this.bindGroupLayout!,
@@ -636,19 +591,17 @@ export class WebGPURenderer {
       }
 
       renderPass.setBindGroup(0, texInfo.bindGroup)
-      renderPass.draw(6) // 6 vertices for quad
+      renderPass.draw(6)
     }
 
     renderPass.end()
     this.device.queue.submit([commandEncoder.finish()])
 
-    // Destroy old textures after submit
     for (const tex of this.pendingDestroyTextures) {
       tex.destroy()
     }
     this.pendingDestroyTextures = []
 
-    // Retain up to MAX_POOLED_SLOTS textures/buffers across 2<->1 composition oscillations
     const keepSlots = Math.max(compositions.length, MAX_POOLED_SLOTS)
     if (this.textures.length > keepSlots) {
       for (let i = keepSlots; i < this.textures.length; i++) {
@@ -664,9 +617,6 @@ export class WebGPURenderer {
     }
   }
 
-  /**
-   * Clear the canvas.
-   */
   clear(): void {
     if (!this.device || !this.context) return
 
@@ -693,10 +643,6 @@ export class WebGPURenderer {
     }
   }
 
-  /**
-   * Read back the current swap-chain texture as straight (non-premultiplied) RGBA.
-   * Intended for visual-regression / golden-image tests.
-   */
   async readPixels(): Promise<{ data: Uint8ClampedArray; width: number; height: number }> {
     if (!this.device || !this.context || !this._canvas) {
       return { data: new Uint8ClampedArray(0), width: 0, height: 0 }
@@ -721,7 +667,6 @@ export class WebGPURenderer {
       const encoder = this.device.createCommandEncoder()
       encoder.copyTextureToBuffer({ texture: sourceTexture }, { buffer: readBuffer, bytesPerRow }, { width, height })
       this.device.queue.submit([encoder.finish()])
-      // mapAsync is safe after the copy has been encoded/submitted.
       await readBuffer.mapAsync(GPUMapMode.READ)
 
       const packed = new Uint8Array(readBuffer.getMappedRange())
@@ -759,16 +704,11 @@ export class WebGPURenderer {
     } finally {
       try {
         readBuffer.unmap()
-      } catch {
-        // already unmapped / never mapped
-      }
+      } catch {}
       readBuffer.destroy()
     }
   }
 
-  /**
-   * Check if renderer is initialized.
-   */
   get initialized(): boolean {
     return this._initialized
   }
@@ -790,9 +730,6 @@ export class WebGPURenderer {
     this._maxTextureDimension2D = Number.POSITIVE_INFINITY
   }
 
-  /**
-   * Destroy all resources.
-   */
   destroy(): void {
     for (const tex of this.textures) {
       tex?.texture.destroy()

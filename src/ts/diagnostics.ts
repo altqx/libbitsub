@@ -70,7 +70,6 @@ export function normalizeSubtitleError(
   })
 }
 
-/** create Subtitle Warning. */
 export function createSubtitleWarning(
   code: SubtitleDiagnosticWarningCode,
   message: string,
@@ -89,7 +88,6 @@ export function createSubtitleWarning(
   }
 }
 
-/** warning From Render Issue. */
 export function warningFromRenderIssue(
   renderIssue: string | null | undefined,
   options: {
@@ -138,7 +136,6 @@ export function warningFromRenderIssue(
   }
 }
 
-/** format Subtitle Warning For Console. */
 export function formatSubtitleWarningForConsole(warning: SubtitleDiagnosticWarning): string {
   return `[libbitsub:${warning.code}] ${warning.message}`
 }

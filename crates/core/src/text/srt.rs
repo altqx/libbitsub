@@ -31,13 +31,11 @@ pub fn parse_srt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
     let mut i = 0;
 
     while i < lines.len() {
-        // Skip blank lines between cues.
         if lines[i].trim().is_empty() {
             i += 1;
             continue;
         }
 
-        // Locate cue timing line (either directly at `i` or after an optional sequence line).
         let timing = if let Some(t) = parse_srt_timing_line(lines[i]) {
             i += 1;
             t
@@ -53,7 +51,6 @@ pub fn parse_srt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
             break;
         };
 
-        // Collect payload lines until blank line or an adjacent cue timing block.
         let mut payload_lines = Vec::new();
         while i < lines.len() {
             let line = lines[i];
@@ -143,7 +140,6 @@ fn is_next_cue_start(lines: &[&str], idx: usize) -> bool {
     false
 }
 
-/// Parse `HH:MM:SS,mmm --> HH:MM:SS,mmm [X1:.. X2:.. Y1:.. Y2:..]`.
 fn parse_srt_timing_line(line: &str) -> Option<(u32, u32)> {
     let arrow = line.find("-->")?;
     let left = line[..arrow].trim();
@@ -160,10 +156,8 @@ fn parse_srt_timing_line(line: &str) -> Option<(u32, u32)> {
     Some((start_ms, end_ms))
 }
 
-/// Parse `[HH:]MM:SS[,.]m[mm]` into milliseconds.
 fn parse_srt_timestamp(s: &str) -> Option<u32> {
     let s = s.trim();
-    // Split optional fractional milliseconds on `,` or `.`.
     let (hms, ms) = if let Some(sep_pos) = s.rfind([',', '.']) {
         let frac = &s[sep_pos + 1..];
         if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
@@ -234,7 +228,6 @@ struct SrtStyleState {
     italic: bool,
     underline: bool,
     strikeout: bool,
-    /// Per-line MicroDVD `{y:...}` overrides (cleared at each newline).
     line_bold: bool,
     line_italic: bool,
     line_underline: bool,
@@ -321,7 +314,6 @@ fn parse_srt_payload(lines: &[&str]) -> (Option<u8>, Vec<StyledSpan>) {
         while pos < bytes.len() {
             match bytes[pos] {
                 b'<' => {
-                    // Preserve literal `<<` (e.g., ASCII guillemets `<<Hello>>` or `<<<b>hi</b>`).
                     if pos + 1 < bytes.len() && bytes[pos + 1] == b'<' {
                         text_buf.push_str("<<");
                         pos += 2;
@@ -352,7 +344,6 @@ fn parse_srt_payload(lines: &[&str]) -> (Option<u8>, Vec<StyledSpan>) {
                             continue;
                         }
                     }
-                    // Unrecognized or broken `<` — fail open and preserve literally.
                     text_buf.push('<');
                     pos += 1;
                 }
@@ -425,12 +416,8 @@ enum HtmlTagAction {
     LineBreak,
 }
 
-/// Attempt to parse a recognized SRT HTML tag starting at `start` (`'<'`).
-/// Returns `(next_byte_index, action)` if recognized; `None` means emit `'<'` literally.
 fn parse_html_tag(line: &str, start: usize, no_more_gt: &mut bool) -> Option<(usize, HtmlTagAction)> {
     let rest = &line[start + 1..];
-    // Find closing `>`, respecting quoted attribute values and failing open if another `<` appears
-    // before `>` outside quotes.
     let mut quote: Option<u8> = None;
     let mut close_rel = None;
     let mut saw_gt = false;
@@ -473,7 +460,6 @@ fn parse_html_tag(line: &str, start: usize, no_more_gt: &mut bool) -> Option<(us
         (false, inner)
     };
 
-    // Extract ASCII tag name.
     let name_len = body
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric())
@@ -542,7 +528,7 @@ fn parse_font_attributes(attrs: &str) -> FontFrame {
         if i >= bytes.len() || bytes[i] != b'=' {
             continue;
         }
-        i += 1; // skip '='
+        i += 1;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -609,7 +595,6 @@ fn parse_brace_tag(line: &str, start: usize, close_abs: usize) -> Option<(usize,
     let inner = &line[start + 1..close_abs];
     let end_pos = close_abs + 1;
 
-    // ASS override block `{\...}` inside SRT: extract `\an1..9` or `\a<ssa>` if present.
     if inner.starts_with('\\') {
         let alignment = extract_ass_alignment_from_block(inner);
         return Some((end_pos, BraceAction::AssBlock { alignment }));
@@ -641,7 +626,6 @@ fn parse_brace_tag(line: &str, start: usize, close_abs: usize) -> Option<(usize,
         return Some((end_pos, BraceAction::ToggleStrikeOut(false)));
     }
 
-    // Legacy MicroDVD `{Y:b,i}` (cue-wide) or `{y:i}` (single-line).
     if let Some(flags) = trimmed.strip_prefix("Y:") {
         return Some((
             end_pos,
@@ -661,7 +645,6 @@ fn parse_brace_tag(line: &str, start: usize, close_abs: usize) -> Option<(usize,
         ));
     }
 
-    // Unrecognized `{...}` (e.g., `{laughs}`): preserve as literal text.
     None
 }
 
@@ -761,7 +744,6 @@ fn apply_brace_action(
     }
 }
 
-/// Parse `#RRGGBB`, `#RGB`, `RRGGBB`, or common CSS/HTML named color.
 fn parse_html_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
@@ -793,101 +775,97 @@ fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
 
 fn lookup_named_color(name: &str) -> Option<[u8; 3]> {
     let lower = name.to_ascii_lowercase();
-    // Sorted alphabetically for binary search.
-    const NAMED_COLORS: &[(&str, [u8; 3])] = &[
-        ("aliceblue", [240, 248, 255]),
-        ("aqua", [0, 255, 255]),
-        ("aquamarine", [127, 255, 212]),
-        ("beige", [245, 245, 220]),
-        ("black", [0, 0, 0]),
-        ("blue", [0, 0, 255]),
-        ("blueviolet", [138, 43, 226]),
-        ("brown", [165, 42, 42]),
-        ("chartreuse", [127, 255, 0]),
-        ("chocolate", [210, 105, 30]),
-        ("coral", [255, 127, 80]),
-        ("cornflowerblue", [100, 149, 237]),
-        ("crimson", [220, 20, 60]),
-        ("cyan", [0, 255, 255]),
-        ("darkblue", [0, 0, 139]),
-        ("darkcyan", [0, 139, 139]),
-        ("darkgray", [169, 169, 169]),
-        ("darkgreen", [0, 100, 0]),
-        ("darkgrey", [169, 169, 169]),
-        ("darkmagenta", [139, 0, 139]),
-        ("darkorange", [255, 140, 0]),
-        ("darkred", [139, 0, 0]),
-        ("darkviolet", [148, 0, 211]),
-        ("deeppink", [255, 20, 147]),
-        ("deepskyblue", [0, 191, 255]),
-        ("dimgray", [105, 105, 105]),
-        ("dimgrey", [105, 105, 105]),
-        ("dodgerblue", [30, 144, 255]),
-        ("firebrick", [178, 34, 34]),
-        ("forestgreen", [34, 139, 34]),
-        ("fuchsia", [255, 0, 255]),
-        ("gold", [255, 215, 0]),
-        ("goldenrod", [218, 165, 32]),
-        ("gray", [128, 128, 128]),
-        ("green", [0, 128, 0]),
-        ("greenyellow", [173, 255, 47]),
-        ("grey", [128, 128, 128]),
-        ("hotpink", [255, 105, 180]),
-        ("indigo", [75, 0, 130]),
-        ("ivory", [255, 255, 240]),
-        ("khaki", [240, 230, 140]),
-        ("lavender", [230, 230, 250]),
-        ("lightblue", [173, 216, 230]),
-        ("lightcoral", [240, 128, 128]),
-        ("lightcyan", [224, 255, 255]),
-        ("lightgray", [211, 211, 211]),
-        ("lightgreen", [144, 238, 144]),
-        ("lightgrey", [211, 211, 211]),
-        ("lightpink", [255, 182, 193]),
-        ("lightyellow", [255, 255, 224]),
-        ("lime", [0, 255, 0]),
-        ("limegreen", [50, 205, 50]),
-        ("magenta", [255, 0, 255]),
-        ("maroon", [128, 0, 0]),
-        ("mediumblue", [0, 0, 205]),
-        ("midnightblue", [25, 25, 112]),
-        ("navy", [0, 0, 128]),
-        ("olive", [128, 128, 0]),
-        ("orange", [255, 165, 0]),
-        ("orangered", [255, 69, 0]),
-        ("orchid", [218, 112, 214]),
-        ("pink", [255, 192, 203]),
-        ("plum", [221, 160, 221]),
-        ("purple", [128, 0, 128]),
-        ("red", [255, 0, 0]),
-        ("royalblue", [65, 105, 225]),
-        ("salmon", [250, 128, 114]),
-        ("seagreen", [46, 139, 87]),
-        ("sienna", [160, 82, 45]),
-        ("silver", [192, 192, 192]),
-        ("skyblue", [135, 206, 235]),
-        ("slateblue", [106, 90, 205]),
-        ("slategray", [112, 128, 144]),
-        ("slategrey", [112, 128, 144]),
-        ("snow", [255, 250, 250]),
-        ("springgreen", [0, 255, 127]),
-        ("steelblue", [70, 130, 180]),
-        ("tan", [210, 180, 140]),
-        ("teal", [0, 128, 128]),
-        ("tomato", [255, 99, 71]),
-        ("turquoise", [64, 224, 208]),
-        ("violet", [238, 130, 238]),
-        ("wheat", [245, 222, 179]),
-        ("white", [255, 255, 255]),
-        ("whitesmoke", [245, 245, 245]),
-        ("yellow", [255, 255, 0]),
-        ("yellowgreen", [154, 205, 50]),
-    ];
-
-    NAMED_COLORS
-        .binary_search_by_key(&lower.as_str(), |&(k, _)| k)
-        .ok()
-        .map(|idx| NAMED_COLORS[idx].1)
+    let rgb = match lower.as_str() {
+        "aliceblue" => [240, 248, 255],
+        "aqua" => [0, 255, 255],
+        "aquamarine" => [127, 255, 212],
+        "beige" => [245, 245, 220],
+        "black" => [0, 0, 0],
+        "blue" => [0, 0, 255],
+        "blueviolet" => [138, 43, 226],
+        "brown" => [165, 42, 42],
+        "chartreuse" => [127, 255, 0],
+        "chocolate" => [210, 105, 30],
+        "coral" => [255, 127, 80],
+        "cornflowerblue" => [100, 149, 237],
+        "crimson" => [220, 20, 60],
+        "cyan" => [0, 255, 255],
+        "darkblue" => [0, 0, 139],
+        "darkcyan" => [0, 139, 139],
+        "darkgray" => [169, 169, 169],
+        "darkgreen" => [0, 100, 0],
+        "darkgrey" => [169, 169, 169],
+        "darkmagenta" => [139, 0, 139],
+        "darkorange" => [255, 140, 0],
+        "darkred" => [139, 0, 0],
+        "darkviolet" => [148, 0, 211],
+        "deeppink" => [255, 20, 147],
+        "deepskyblue" => [0, 191, 255],
+        "dimgray" => [105, 105, 105],
+        "dimgrey" => [105, 105, 105],
+        "dodgerblue" => [30, 144, 255],
+        "firebrick" => [178, 34, 34],
+        "forestgreen" => [34, 139, 34],
+        "fuchsia" => [255, 0, 255],
+        "gold" => [255, 215, 0],
+        "goldenrod" => [218, 165, 32],
+        "gray" => [128, 128, 128],
+        "green" => [0, 128, 0],
+        "greenyellow" => [173, 255, 47],
+        "grey" => [128, 128, 128],
+        "hotpink" => [255, 105, 180],
+        "indigo" => [75, 0, 130],
+        "ivory" => [255, 255, 240],
+        "khaki" => [240, 230, 140],
+        "lavender" => [230, 230, 250],
+        "lightblue" => [173, 216, 230],
+        "lightcoral" => [240, 128, 128],
+        "lightcyan" => [224, 255, 255],
+        "lightgray" => [211, 211, 211],
+        "lightgreen" => [144, 238, 144],
+        "lightgrey" => [211, 211, 211],
+        "lightpink" => [255, 182, 193],
+        "lightyellow" => [255, 255, 224],
+        "lime" => [0, 255, 0],
+        "limegreen" => [50, 205, 50],
+        "magenta" => [255, 0, 255],
+        "maroon" => [128, 0, 0],
+        "mediumblue" => [0, 0, 205],
+        "midnightblue" => [25, 25, 112],
+        "navy" => [0, 0, 128],
+        "olive" => [128, 128, 0],
+        "orange" => [255, 165, 0],
+        "orangered" => [255, 69, 0],
+        "orchid" => [218, 112, 214],
+        "pink" => [255, 192, 203],
+        "plum" => [221, 160, 221],
+        "purple" => [128, 0, 128],
+        "red" => [255, 0, 0],
+        "royalblue" => [65, 105, 225],
+        "salmon" => [250, 128, 114],
+        "seagreen" => [46, 139, 87],
+        "sienna" => [160, 82, 45],
+        "silver" => [192, 192, 192],
+        "skyblue" => [135, 206, 235],
+        "slateblue" => [106, 90, 205],
+        "slategray" => [112, 128, 144],
+        "slategrey" => [112, 128, 144],
+        "snow" => [255, 250, 250],
+        "springgreen" => [0, 255, 127],
+        "steelblue" => [70, 130, 180],
+        "tan" => [210, 180, 140],
+        "teal" => [0, 128, 128],
+        "tomato" => [255, 99, 71],
+        "turquoise" => [64, 224, 208],
+        "violet" => [238, 130, 238],
+        "wheat" => [245, 222, 179],
+        "white" => [255, 255, 255],
+        "whitesmoke" => [245, 245, 245],
+        "yellow" => [255, 255, 0],
+        "yellowgreen" => [154, 205, 50],
+        _ => return None,
+    };
+    Some(rgb)
 }
 
 #[cfg(test)]
@@ -943,30 +921,24 @@ Lower index
         let doc = parse_srt(srt).unwrap();
         let spans = &doc.events[0].spans;
 
-        // "foo " -> Bold
         assert_eq!(spans[0].content, SpanContent::Text("foo ".into()));
         assert_eq!(spans[0].overrides, vec![OverrideOp::Bold(700)]);
 
-        // "bar" -> Bold + Italic
         assert_eq!(spans[1].content, SpanContent::Text("bar".into()));
         assert_eq!(
             spans[1].overrides,
             vec![OverrideOp::Bold(700), OverrideOp::Italic(true)]
         );
 
-        // " baz" -> Italic only (bold closed even though italic still open!)
         assert_eq!(spans[2].content, SpanContent::Text(" baz".into()));
         assert_eq!(spans[2].overrides, vec![OverrideOp::Italic(true)]);
 
-        // " " -> plain
         assert_eq!(spans[3].content, SpanContent::Text(" ".into()));
         assert!(spans[3].overrides.is_empty());
 
-        // "under" -> Underline
         assert_eq!(spans[4].content, SpanContent::Text("under".into()));
         assert_eq!(spans[4].overrides, vec![OverrideOp::Underline(true)]);
 
-        // "strike" -> StrikeOut
         assert_eq!(spans[6].content, SpanContent::Text("strike".into()));
         assert_eq!(spans[6].overrides, vec![OverrideOp::StrikeOut(true)]);
     }
@@ -987,7 +959,6 @@ Lower index
             ]
         );
 
-        // Inner font overrides color while inheriting face and size
         assert_eq!(spans[1].content, SpanContent::Text("B".into()));
         assert_eq!(
             spans[1].overrides,
@@ -998,7 +969,6 @@ Lower index
             ]
         );
 
-        // After popping inner font, color returns to #f0a
         assert_eq!(spans[2].content, SpanContent::Text("C".into()));
         assert_eq!(
             spans[2].overrides,
@@ -1009,17 +979,14 @@ Lower index
             ]
         );
 
-        // Named CSS color
         assert_eq!(spans[3].content, SpanContent::Text("D".into()));
         assert!(spans[3]
             .overrides
             .contains(&OverrideOp::PrimaryColor([255, 255, 0])));
 
-        // After popping outer font, overrides are empty
         assert_eq!(spans[4].content, SpanContent::Text("E".into()));
         assert!(spans[4].overrides.is_empty());
 
-        // Depth > 16 stays bounded and balances cleanly
         let mut deep = String::from("1\n00:00:01,000 --> 00:00:02,000\n");
         for _ in 0..20 {
             deep.push_str("<font color=\"red\">");
@@ -1050,7 +1017,6 @@ Lower index
         assert_eq!(ev.spans[0].content, SpanContent::Text("Line1".into()));
         assert_eq!(ev.spans[0].overrides, vec![OverrideOp::Italic(true)]);
         assert_eq!(ev.spans[1].content, SpanContent::HardBreak);
-        // Line2 has cue-wide Bold + Underline, while single-line `{y:i}` cleared on newline!
         assert_eq!(ev.spans[2].content, SpanContent::Text("Line2".into()));
         assert_eq!(
             ev.spans[2].overrides,
@@ -1138,13 +1104,11 @@ Lower index
             .collect();
         assert_eq!(combined, format!("hi{braces}"));
 
-        // Unrecognized brace blocks with a single trailing `}` also stay linear.
         let trailing_brace = format!("{}}}", "{x ".repeat(10_000));
         let srt2 = format!("1\n00:00:01,000 --> 00:00:02,000\n{trailing_brace}\n");
         let doc2 = parse_srt(&srt2).unwrap();
         assert_eq!(doc2.events[0].spans[0].content, SpanContent::Text(trailing_brace));
 
-        // Unclosed quoted `<` sequences without any `>` stay linear too.
         let quoted_lt = "<\"".repeat(15_000);
         let srt3 = format!("1\n00:00:01,000 --> 00:00:02,000\n{quoted_lt}\n");
         let doc3 = parse_srt(&srt3).unwrap();

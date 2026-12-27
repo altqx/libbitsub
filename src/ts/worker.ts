@@ -1,8 +1,3 @@
-/**
- * Web Worker management for libbitsub.
- * Handles off-main-thread subtitle parsing and rendering.
- */
-
 import type { WorkerRequest, WorkerResponse } from './types'
 import { getWasmGlueUrl, getWasmUrl } from './wasm'
 
@@ -25,7 +20,6 @@ export function isWorkerAvailable(): boolean {
   return typeof Worker !== 'undefined' && typeof window !== 'undefined' && typeof Blob !== 'undefined'
 }
 
-/** Create inline worker script with embedded WASM loader. */
 export function createWorkerScript(): string {
   return `
 let wasmModule = null;
@@ -106,7 +100,6 @@ function getOffscreenCachedFrame(surface, key) {
     if (!surface.frameCache) return undefined;
     const entry = surface.frameCache.get(key);
     if (entry === undefined) return undefined;
-    // Refresh LRU order.
     surface.frameCache.delete(key);
     surface.frameCache.set(key, entry);
     return entry;
@@ -452,9 +445,6 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
             return presentCachedEntryToOffscreen(surface, emptyEntry, canvasWidth, canvasHeight, settings);
         }
 
-        // Fast cached path: upload each tight-cropped composition directly from the
-        // zero-copy WASM view into its own tightly sized OffscreenCanvas once, then
-        // blit via drawImage on this frame and all future cache hits!
         if (totalBytes <= OFFSCREEN_CACHE_MAX_BYTES) {
             const cachedComps = [];
             let allUploaded = true;
@@ -502,8 +492,6 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
             }
         }
 
-        // Direct uncached fallback for oversized frames (> OFFSCREEN_CACHE_MAX_BYTES):
-        // paint synchronously via grow-only surface.buffer from the zero-copy WASM view.
         const ctx = surface.ctx;
         const canvas = surface.canvas;
         let resized = false;
@@ -677,7 +665,6 @@ self.onmessage = async function(event) {
                     parser.reset();
                     pgsParsers.set(request.sessionId, parser);
                 }
-                // Send only timestamps added by this chunk (from timestampBase).
                 const timestampBase = parser.count;
                 const added = parser.feed(new Uint8Array(request.data));
                 if (added > 0) clearOffscreenSurfaceCache(request.sessionId);
@@ -756,8 +743,6 @@ self.onmessage = async function(event) {
                     parser.reset();
                     dvbParsers.set(request.sessionId, parser);
                 }
-                // Send only changed entries: new cues plus the previous last cue,
-                // whose end time a new cue can shorten.
                 const previousCount = parser.count;
                 const added = parser.feed(new Uint8Array(request.data));
                 if (added > 0) clearOffscreenSurfaceCache(request.sessionId);
@@ -1302,7 +1287,6 @@ export function isWorkerReady(): boolean {
   return sharedWorker !== null
 }
 
-/** Create or get the shared worker instance. */
 export function getOrCreateWorker(): Promise<Worker> {
   if (sharedWorker) return Promise.resolve(sharedWorker)
   if (workerInitPromise) return workerInitPromise
@@ -1365,9 +1349,7 @@ async function initializeWorker(): Promise<Worker> {
     if (sharedWorker === worker) sharedWorker = null
     try {
       worker.terminate()
-    } catch {
-      /* ignore */
-    }
+    } catch {}
   }
 
   try {
@@ -1390,19 +1372,15 @@ async function initializeWorker(): Promise<Worker> {
     if (sharedWorker === worker) sharedWorker = null
     try {
       worker.terminate()
-    } catch {
-      /* ignore */
-    }
+    } catch {}
     throw workerError
   } finally {
     URL.revokeObjectURL(workerUrl)
   }
 }
 
-/** Default timeout for worker operations (30 seconds for large files) */
 const WORKER_TIMEOUT = 30000
 
-/** Send a message to the worker with timeout support. */
 export function sendToWorker(request: WorkerRequest, timeout = WORKER_TIMEOUT): Promise<WorkerResponse> {
   if (!sharedWorker) {
     return Promise.reject(new Error('Worker not initialized'))
@@ -1459,17 +1437,11 @@ function rejectWorkerCallbacks(worker: Worker, error: Error): void {
   }
 }
 
-/**
- * Test-only helper: tear down shared worker state between Bun test files.
- * Not part of the public runtime API.
- */
 export function resetWorkerForTests(): void {
   if (sharedWorker) {
     try {
       sharedWorker.terminate()
-    } catch {
-      /* ignore */
-    }
+    } catch {}
   }
   sharedWorker = null
   workerInitPromise = null

@@ -124,7 +124,6 @@ test('returns ordinary worker errors to renderer callers', async () => {
 test('sends the wasm and glue URLs to the worker during initialization', async () => {
   MockWorker.response = { type: 'initComplete', success: true }
 
-  // Force a fresh worker so a new init message is sent.
   MockWorker.instances.at(-1)?.onerror?.(new ErrorEvent('error', { message: 'reset' }))
   await getOrCreateWorker()
 

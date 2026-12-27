@@ -1,11 +1,3 @@
-/**
- * Optional Web Worker offload for `libbitsub/encode`.
- *
- * Keeps heavy quantization, text shaping/rasterization, and container muxing off the main
- * thread in browsers while gracefully falling back when `Worker` is unavailable (Node/Bun/SSR),
- * and supporting `onProgress` reporting and `AbortSignal` cancellation.
- */
-
 import type {
   DvbRawCuePacket,
   EncodeExecutionOptions,
@@ -691,14 +683,16 @@ export class SubtitleEncoderWorker {
     }
     try {
       w?.terminate()
-    } catch {
-      /* ignore */
-    }
+    } catch {}
     for (const [id, job] of this.pending) {
       this.pending.delete(id)
       job.cleanup?.()
       job.reject(error)
     }
+  }
+
+  private abortWorkerAndRejectAllPending(reason: unknown, targetWorker: Worker): void {
+    this.failAndReset(createAbortError(reason), targetWorker)
   }
 
   private dispatchOnWorker<T>(
@@ -713,10 +707,7 @@ export class SubtitleEncoderWorker {
 
       const onAbort = () => {
         if (!this.pending.has(id)) return
-        const abortErr = createAbortError(exec?.signal?.reason)
-        // Terminate the worker immediately so CPU work stops on cancellation;
-        // subsequent jobs transparently respawn a fresh worker reusing `cachedWasmModule`.
-        this.failAndReset(abortErr, worker)
+        this.abortWorkerAndRejectAllPending(exec?.signal?.reason, worker)
       }
 
       const cleanup = () => {

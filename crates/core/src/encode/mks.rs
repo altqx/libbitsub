@@ -11,7 +11,6 @@ use super::{
     EncodeCue, EncodeError, RawVobSubTrack, VobSubEncodeOptions, encode_vobsub_raw_track,
 };
 
-// EBML Header element IDs (RFC 8794 / RFC 9559).
 const EBML_ID_HEADER: u32 = 0x1A45_DFA3;
 const EBML_ID_VERSION: u32 = 0x4286;
 const EBML_ID_READ_VERSION: u32 = 0x42F7;
@@ -21,7 +20,6 @@ const EBML_ID_DOC_TYPE: u32 = 0x4282;
 const EBML_ID_DOC_TYPE_VERSION: u32 = 0x4287;
 const EBML_ID_DOC_TYPE_READ_VERSION: u32 = 0x4285;
 
-// Matroska Segment / Info / Tracks / Cluster element IDs.
 const EBML_ID_SEGMENT: u32 = 0x1853_8067;
 const EBML_ID_INFO: u32 = 0x1549_A966;
 const EBML_ID_TIMESTAMP_SCALE: u32 = 0x2A_D7B1;
@@ -55,7 +53,7 @@ const EBML_ID_BLOCK: u32 = 0xA1;
 const EBML_ID_BLOCK_DURATION: u32 = 0x9B;
 
 const MATROSKA_TRACK_TYPE_SUBTITLE: u64 = 0x11;
-const TIMESTAMP_SCALE_NS: u64 = 1_000_000; // 1 ms ticks
+const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 const MAX_CLUSTER_BYTES: usize = 4 * 1024 * 1024;
 const ZLIB_COMPRESSION_LEVEL: u8 = 6;
 
@@ -189,7 +187,6 @@ impl MksEncoder {
             ));
         }
 
-        // Compute overall segment duration across all tracks (in ms = Segment Ticks).
         let max_end_ms: u64 = self
             .tracks
             .iter()
@@ -198,13 +195,11 @@ impl MksEncoder {
             .max()
             .unwrap_or(0);
 
-        // Build Segment children: Info + Tracks + Clusters.
         let mut segment_body = Vec::new();
         write_info_element(&mut segment_body, &self.options, max_end_ms);
         write_tracks_element(&mut segment_body, &self.tracks);
         write_clusters(&mut segment_body, &self.tracks);
 
-        // Assemble final file: EBML Header + Segment.
         let mut out = Vec::with_capacity(64 + segment_body.len());
         write_ebml_header(&mut out);
         write_master_elem(&mut out, EBML_ID_SEGMENT, &segment_body);
@@ -322,7 +317,6 @@ fn write_tracks_element(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
 }
 
 fn write_clusters(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
-    // Collect (start_ms, track_idx, packet_idx) across all tracks and interleave in timestamp order.
     let mut events: Vec<(u32, usize, usize)> = Vec::new();
     for (track_idx, track) in tracks.iter().enumerate() {
         for (pkt_idx, pkt) in track.raw.packets.iter().enumerate() {
@@ -363,7 +357,7 @@ fn write_clusters(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
         let mut block = Vec::with_capacity(4 + payload_cow.len());
         write_vint_value(&mut block, track_num);
         block.extend_from_slice(&rel_ts.to_be_bytes());
-        block.push(0x00); // flags: no lacing
+        block.push(0x00);
         block.extend_from_slice(&payload_cow);
 
         let mut block_group = Vec::with_capacity(block.len() + 16);
@@ -381,7 +375,6 @@ fn write_clusters(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
     }
 }
 
-/// Write a big-endian EBML Element ID (1..=4 bytes).
 #[inline]
 fn write_element_id(out: &mut Vec<u8>, id: u32) {
     if id <= 0xFF {
@@ -415,7 +408,6 @@ fn write_vint_value(out: &mut Vec<u8>, value: u64) {
             return;
         }
     }
-    // Fallback for extreme >56-bit sizes (unreachable in practice for in-memory buffers).
     out.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
 }
 
@@ -450,7 +442,6 @@ fn write_f64_elem(out: &mut Vec<u8>, id: u32, value: f64) {
     write_bin_elem(out, id, &value.to_be_bytes());
 }
 
-/// Map a 2-letter ISO 639-1 (or 3-letter ISO 639-2) language code to Matroska's 3-letter ISO 639-2 code.
 fn iso639_1_to_iso639_2(lang: &str) -> &str {
     let trimmed = lang.trim();
     if trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_lowercase()) {
@@ -524,7 +515,6 @@ mod tests {
         let rgba1 = solid_rgba(32, 16, [255, 255, 255, 255]);
         let rgba2 = solid_rgba(24, 12, [0, 200, 255, 255]);
 
-        // Span > 32,767 ms to force cluster splitting!
         let cues = vec![
             EncodeCue::new(1_000, 3_500, vec![EncodeRegion::from_rgba(80, 360, 32, 16, rgba1.clone())]),
             EncodeCue::new(45_000, 48_000, vec![EncodeRegion::from_rgba(120, 380, 24, 12, rgba2.clone())]),
@@ -653,14 +643,12 @@ mod tests {
         let mks = encode_vobsub_mks_multi(&[track_en, track_ja], MksEncodeOptions::default())
             .expect("multi-track mks encode");
 
-        // Internal libbitsub round-trip (selects first S_VOBSUB track).
         let mut parser = VobSubParser::new();
         parser.load_from_mks(&mks).expect("load_from_mks");
         assert_eq!(parser.count(), 2);
         assert_eq!(parser.language(), "en");
         assert_eq!(parser.track_id(), "English");
 
-        // External tool verification (skip gracefully if tools are absent).
         let tmp_path = std::env::temp_dir().join(format!(
             "libbitsub_test_multi_{}.mks",
             std::process::id()

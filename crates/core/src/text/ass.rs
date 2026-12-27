@@ -161,7 +161,6 @@ pub fn parse_ass(input: &str) -> Result<ParsedTextDocument, EncodeError> {
             continue;
         }
 
-        // Comments in non-font sections.
         if trimmed.starts_with(';') || trimmed.starts_with("!:") {
             continue;
         }
@@ -223,7 +222,6 @@ pub fn parse_ass_drawing(input: &str) -> Vec<DrawingCommand> {
     let mut i = 0;
 
     while i < bytes.len() {
-        // Skip whitespace and stray separators.
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
         }
@@ -235,7 +233,6 @@ pub fn parse_ass_drawing(input: &str) -> Vec<DrawingCommand> {
         if b.is_ascii_alphabetic() {
             let cmd = b.to_ascii_lowercase();
             i += 1;
-            // Skip any extra trailing letters on an unknown command word.
             while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
@@ -255,7 +252,6 @@ pub fn parse_ass_drawing(input: &str) -> Vec<DrawingCommand> {
             continue;
         }
 
-        // Try to read a floating-point number (supports sign, decimal point, and exponent).
         let num_start = i;
         if bytes[i] == b'+' || bytes[i] == b'-' {
             i += 1;
@@ -289,7 +285,6 @@ pub fn parse_ass_drawing(input: &str) -> Vec<DrawingCommand> {
         }
 
         if !has_digit {
-            // Skip unrecognized punctuation to guarantee forward progress.
             i = num_start + 1;
             continue;
         }
@@ -322,7 +317,6 @@ pub fn parse_ass_drawing(input: &str) -> Vec<DrawingCommand> {
             Some(b's') if coords.len() == 2 => {
                 commands.push(DrawingCommand::SplineStart(coords[0], coords[1]));
                 coords.clear();
-                // Subsequent pairs after `s` are spline continuation points.
                 cur_cmd = Some(b'p');
             }
             Some(b'p') if coords.len() == 2 => {
@@ -621,8 +615,6 @@ fn parse_ass_bold(val: i32) -> u16 {
     }
 }
 
-/// Parse `&HAABBGGRR` / `&HBBGGRR` or legacy SSA decimal integer color.
-/// Alpha is inverted (`rgba_a = 255 - ass_a`).
 fn parse_ass_style_color(raw: &str) -> Option<AssColor> {
     let s = raw.trim();
     if s.is_empty() {
@@ -678,7 +670,6 @@ fn parse_dialogue_line(rest: &str, cols: &[&str]) -> Option<TimedTextEvent> {
         return None;
     }
 
-    // `Text` is the final field and may contain arbitrary commas.
     let parts: Vec<&str> = rest.splitn(cols.len(), ',').collect();
 
     let mut layer: i32 = 0;
@@ -775,7 +766,6 @@ fn parse_dialogue_line(rest: &str, cols: &[&str]) -> Option<TimedTextEvent> {
     Some(event)
 }
 
-/// Parse ASS `H:MM:SS.cc` timestamp into milliseconds.
 fn parse_ass_timestamp(raw: &str) -> Option<u32> {
     let s = raw.trim();
     let (hms, ms) = if let Some(sep) = s.rfind(['.', ',']) {
@@ -913,8 +903,6 @@ fn flush_embedded_font(
     }
 }
 
-/// Decode ASS `[Fonts]` UUencoded payload (4 printable ASCII chars `c - 33` -> 3 bytes,
-/// handling 2-char and 3-char tail padding).
 fn decode_ass_uuencoded(encoded: &str) -> Vec<u8> {
     let valid: Vec<u8> = encoded
         .bytes()
@@ -1029,7 +1017,6 @@ fn parse_ass_dialogue_text(text: &str, event: &mut TimedTextEvent) {
                     }
                     no_more_close_brace = true;
                 }
-                // Unclosed `{`: fail-open and keep as literal text.
                 buf.push('{');
                 pos += 1;
             }
@@ -1100,8 +1087,6 @@ fn flush_ass_buffer(buf: &mut String, state: &AssInlineState, spans: &mut Vec<St
     });
 }
 
-/// Split an override block `{...}` (or `\t(...)` tag section) into individual `\tag` slices,
-/// preserving nested parentheses inside `\t(...)`, `\clip(...)`, etc.
 fn split_override_tags(block: &str) -> Vec<&str> {
     let mut tags = Vec::new();
     let bytes = block.as_bytes();
@@ -1149,29 +1134,44 @@ fn is_paren_tag(tag_start: &str) -> bool {
     PAREN_PREFIXES.iter().any(|p| tag_start.starts_with(p))
 }
 
-fn parse_override_block(block: &str, event: &mut TimedTextEvent, state: &mut AssInlineState) {
-    for tag in split_override_tags(block) {
-        apply_single_tag(tag, Some(event), state, None);
+enum TagTarget<'a> {
+    Event(&'a mut TimedTextEvent),
+    Transform(&'a mut Vec<OverrideOp>),
+}
+
+impl TagTarget<'_> {
+    fn emit_op(&mut self, state: &mut AssInlineState, op: OverrideOp) {
+        match self {
+            TagTarget::Transform(ops) => ops.push(op),
+            TagTarget::Event(_) => state.push_override(op),
+        }
+    }
+
+    fn clear_override(
+        &self,
+        state: &mut AssInlineState,
+        predicate: impl Fn(&OverrideOp) -> bool,
+    ) {
+        if matches!(self, TagTarget::Event(_)) {
+            state.remove_override_matching(predicate);
+        }
     }
 }
 
-/// Parse and apply a single ASS override tag (without its leading `\`).
-/// When `transform_ops` is `Some(vec)`, inline ops (and `\clip`/`\iclip`) are appended
-/// to `transform_ops` instead of mutating `state`/`event`.
-fn apply_single_tag(
-    raw_tag: &str,
-    mut event: Option<&mut TimedTextEvent>,
-    state: &mut AssInlineState,
-    mut transform_ops: Option<&mut Vec<OverrideOp>>,
-) {
+fn parse_override_block(block: &str, event: &mut TimedTextEvent, state: &mut AssInlineState) {
+    for tag in split_override_tags(block) {
+        apply_single_tag(tag, TagTarget::Event(event), state);
+    }
+}
+
+fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInlineState) {
     let tag = raw_tag.trim();
     if tag.is_empty() {
         return;
     }
 
-    // 1. Animated `\t([t1,t2,][accel,]tags)` (not nested inside another `\t`).
     if let Some(rest) = tag.strip_prefix("t(") {
-        if transform_ops.is_none() {
+        if matches!(target, TagTarget::Event(_)) {
             if let Some(tr) = parse_transform_tag(rest) {
                 state.transforms.push(tr);
             }
@@ -1179,9 +1179,8 @@ fn apply_single_tag(
         return;
     }
 
-    // 2. Parenthesized event-level tags (and animatable `\clip`/`\iclip`).
     if let Some(rest) = tag.strip_prefix("pos(") {
-        if let Some(ev) = event.as_deref_mut() {
+        if let TagTarget::Event(ev) = target {
             if ev.pos.is_none() && ev.move_effect.is_none() {
                 if let Some(args) = extract_paren_body(rest) {
                     let nums = parse_f32_args(args);
@@ -1195,7 +1194,7 @@ fn apply_single_tag(
     }
 
     if let Some(rest) = tag.strip_prefix("move(") {
-        if let Some(ev) = event.as_deref_mut() {
+        if let TagTarget::Event(ev) = target {
             if ev.pos.is_none() && ev.move_effect.is_none() {
                 if let Some(args) = extract_paren_body(rest) {
                     let nums = parse_f32_args(args);
@@ -1221,7 +1220,7 @@ fn apply_single_tag(
     }
 
     if let Some(rest) = tag.strip_prefix("org(") {
-        if let Some(ev) = event.as_deref_mut() {
+        if let TagTarget::Event(ev) = target {
             if ev.origin.is_none() {
                 if let Some(args) = extract_paren_body(rest) {
                     let nums = parse_f32_args(args);
@@ -1235,7 +1234,7 @@ fn apply_single_tag(
     }
 
     if let Some(rest) = tag.strip_prefix("fade(") {
-        if let Some(ev) = event.as_deref_mut() {
+        if let TagTarget::Event(ev) = target {
             if ev.fade.is_none() {
                 if let Some(args) = extract_paren_body(rest) {
                     let nums = parse_i32_args(args);
@@ -1257,7 +1256,7 @@ fn apply_single_tag(
     }
 
     if let Some(rest) = tag.strip_prefix("fad(") {
-        if let Some(ev) = event.as_deref_mut() {
+        if let TagTarget::Event(ev) = target {
             if ev.fade.is_none() {
                 if let Some(args) = extract_paren_body(rest) {
                     let nums = parse_i32_args(args);
@@ -1276,10 +1275,9 @@ fn apply_single_tag(
     if let Some(rest) = tag.strip_prefix("iclip(") {
         if let Some(args) = extract_paren_body(rest) {
             if let Some(spec) = parse_clip_spec(args, true) {
-                if let Some(ops) = transform_ops.as_deref_mut() {
-                    ops.push(OverrideOp::Clip(spec));
-                } else if let Some(ev) = event.as_deref_mut() {
-                    ev.clip = Some(spec);
+                match target {
+                    TagTarget::Transform(ops) => ops.push(OverrideOp::Clip(spec)),
+                    TagTarget::Event(ev) => ev.clip = Some(spec),
                 }
             }
         }
@@ -1289,31 +1287,20 @@ fn apply_single_tag(
     if let Some(rest) = tag.strip_prefix("clip(") {
         if let Some(args) = extract_paren_body(rest) {
             if let Some(spec) = parse_clip_spec(args, false) {
-                if let Some(ops) = transform_ops.as_deref_mut() {
-                    ops.push(OverrideOp::Clip(spec));
-                } else if let Some(ev) = event.as_deref_mut() {
-                    ev.clip = Some(spec);
+                match target {
+                    TagTarget::Transform(ops) => ops.push(OverrideOp::Clip(spec)),
+                    TagTarget::Event(ev) => ev.clip = Some(spec),
                 }
             }
         }
         return;
     }
 
-    // Helper closure to emit an OverrideOp to either `\t` or `state`.
-    let mut emit_op = |op: OverrideOp| {
-        if let Some(ops) = transform_ops.as_deref_mut() {
-            ops.push(op);
-        } else {
-            state.push_override(op);
-        }
-    };
-
-    // 3. Longest-prefix matched tags.
     if let Some(rest) = tag.strip_prefix("alpha") {
         if let Some(a) = parse_override_alpha(rest) {
-            emit_op(OverrideOp::AllAlpha(a));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| {
+            target.emit_op(state, OverrideOp::AllAlpha(a));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| {
                 matches!(
                     o,
                     OverrideOp::AllAlpha(_)
@@ -1328,7 +1315,7 @@ fn apply_single_tag(
     }
 
     if let Some(rest) = tag.strip_prefix("an") {
-        if let Some(ev) = event.as_deref_mut() {
+        if let TagTarget::Event(ev) = target {
             if ev.alignment_override.is_none() {
                 if let Some(n) = parse_leading_i32(rest) {
                     if (1..=9).contains(&n) {
@@ -1342,7 +1329,7 @@ fn apply_single_tag(
 
     if let Some(rest) = tag.strip_prefix('a') {
         if rest.is_empty() || rest.as_bytes()[0].is_ascii_digit() {
-            if let Some(ev) = event.as_deref_mut() {
+            if let TagTarget::Event(ev) = target {
                 if ev.alignment_override.is_none() {
                     if let Some(n) = parse_leading_i32(rest) {
                         if let Ok(ssa) = u8::try_from(n) {
@@ -1359,18 +1346,18 @@ fn apply_single_tag(
 
     if let Some(rest) = tag.strip_prefix("blur") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::Blur(f.max(0.0)));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::Blur(_)));
+            target.emit_op(state, OverrideOp::Blur(f.max(0.0)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::Blur(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("bord") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::Border(f.max(0.0)));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| {
+            target.emit_op(state, OverrideOp::Border(f.max(0.0)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| {
                 matches!(
                     o,
                     OverrideOp::Border(_) | OverrideOp::BorderX(_) | OverrideOp::BorderY(_)
@@ -1383,36 +1370,36 @@ fn apply_single_tag(
     if let Some(rest) = tag.strip_prefix("be") {
         if let Some(n) = parse_leading_f32(rest) {
             let clamped = n.round().clamp(0.0, 127.0) as u8;
-            emit_op(OverrideOp::BlurEdges(clamped));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::BlurEdges(_)));
+            target.emit_op(state, OverrideOp::BlurEdges(clamped));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::BlurEdges(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("xbord") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::BorderX(f.max(0.0)));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::BorderX(_)));
+            target.emit_op(state, OverrideOp::BorderX(f.max(0.0)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::BorderX(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("ybord") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::BorderY(f.max(0.0)));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::BorderY(_)));
+            target.emit_op(state, OverrideOp::BorderY(f.max(0.0)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::BorderY(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("shad") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::Shadow(f.max(0.0)));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| {
+            target.emit_op(state, OverrideOp::Shadow(f.max(0.0)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| {
                 matches!(
                     o,
                     OverrideOp::Shadow(_) | OverrideOp::ShadowX(_) | OverrideOp::ShadowY(_)
@@ -1424,99 +1411,99 @@ fn apply_single_tag(
 
     if let Some(rest) = tag.strip_prefix("xshad") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::ShadowX(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::ShadowX(_)));
+            target.emit_op(state, OverrideOp::ShadowX(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::ShadowX(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("yshad") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::ShadowY(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::ShadowY(_)));
+            target.emit_op(state, OverrideOp::ShadowY(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::ShadowY(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("fscx") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::ScaleX(f.max(0.0)));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::ScaleX(_)));
+            target.emit_op(state, OverrideOp::ScaleX(f.max(0.0)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::ScaleX(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("fscy") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::ScaleY(f.max(0.0)));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::ScaleY(_)));
+            target.emit_op(state, OverrideOp::ScaleY(f.max(0.0)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::ScaleY(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("fsp") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::Spacing(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::Spacing(_)));
+            target.emit_op(state, OverrideOp::Spacing(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::Spacing(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("frz") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::RotateZ(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::RotateZ(_)));
+            target.emit_op(state, OverrideOp::RotateZ(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::RotateZ(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("frx") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::RotateX(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::RotateX(_)));
+            target.emit_op(state, OverrideOp::RotateX(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::RotateX(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("fry") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::RotateY(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::RotateY(_)));
+            target.emit_op(state, OverrideOp::RotateY(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::RotateY(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("fr") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::RotateZ(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::RotateZ(_)));
+            target.emit_op(state, OverrideOp::RotateZ(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::RotateZ(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("fax") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::ShearX(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::ShearX(_)));
+            target.emit_op(state, OverrideOp::ShearX(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::ShearX(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("fay") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::ShearY(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::ShearY(_)));
+            target.emit_op(state, OverrideOp::ShearY(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::ShearY(_)));
         }
         return;
     }
@@ -1524,9 +1511,9 @@ fn apply_single_tag(
     if let Some(rest) = tag.strip_prefix("fn") {
         let name = rest.trim();
         if !name.is_empty() {
-            emit_op(OverrideOp::FontName(name.to_string()));
-        } else if transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::FontName(_)));
+            target.emit_op(state, OverrideOp::FontName(name.to_string()));
+        } else {
+            target.clear_override(state, |o| matches!(o, OverrideOp::FontName(_)));
         }
         return;
     }
@@ -1534,108 +1521,104 @@ fn apply_single_tag(
     if let Some(rest) = tag.strip_prefix("fs") {
         if let Some(f) = parse_leading_f32(rest) {
             if f > 0.0 {
-                emit_op(OverrideOp::FontSize(f));
+                target.emit_op(state, OverrideOp::FontSize(f));
             }
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::FontSize(_)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::FontSize(_)));
         }
         return;
     }
 
     if tag.starts_with("fe") {
-        // Legacy Windows codepage encoding tag — ignored cleanly.
         return;
     }
 
-    // Color overrides (`\1c`, `\2c`, `\3c`, `\4c`, `\c`).
     if let Some(rest) = tag.strip_prefix("1c") {
         if let Some(rgb) = parse_override_color(rest) {
-            emit_op(OverrideOp::PrimaryColor(rgb));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::PrimaryColor(_)));
+            target.emit_op(state, OverrideOp::PrimaryColor(rgb));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::PrimaryColor(_)));
         }
         return;
     }
     if let Some(rest) = tag.strip_prefix("2c") {
         if let Some(rgb) = parse_override_color(rest) {
-            emit_op(OverrideOp::SecondaryColor(rgb));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::SecondaryColor(_)));
+            target.emit_op(state, OverrideOp::SecondaryColor(rgb));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::SecondaryColor(_)));
         }
         return;
     }
     if let Some(rest) = tag.strip_prefix("3c") {
         if let Some(rgb) = parse_override_color(rest) {
-            emit_op(OverrideOp::OutlineColor(rgb));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::OutlineColor(_)));
+            target.emit_op(state, OverrideOp::OutlineColor(rgb));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::OutlineColor(_)));
         }
         return;
     }
     if let Some(rest) = tag.strip_prefix("4c") {
         if let Some(rgb) = parse_override_color(rest) {
-            emit_op(OverrideOp::BackColor(rgb));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::BackColor(_)));
+            target.emit_op(state, OverrideOp::BackColor(rgb));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::BackColor(_)));
         }
         return;
     }
 
-    // Alpha overrides (`\1a`, `\2a`, `\3a`, `\4a`).
     if let Some(rest) = tag.strip_prefix("1a") {
         if let Some(a) = parse_override_alpha(rest) {
-            emit_op(OverrideOp::PrimaryAlpha(a));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::PrimaryAlpha(_)));
+            target.emit_op(state, OverrideOp::PrimaryAlpha(a));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::PrimaryAlpha(_)));
         }
         return;
     }
     if let Some(rest) = tag.strip_prefix("2a") {
         if let Some(a) = parse_override_alpha(rest) {
-            emit_op(OverrideOp::SecondaryAlpha(a));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::SecondaryAlpha(_)));
+            target.emit_op(state, OverrideOp::SecondaryAlpha(a));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::SecondaryAlpha(_)));
         }
         return;
     }
     if let Some(rest) = tag.strip_prefix("3a") {
         if let Some(a) = parse_override_alpha(rest) {
-            emit_op(OverrideOp::OutlineAlpha(a));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::OutlineAlpha(_)));
+            target.emit_op(state, OverrideOp::OutlineAlpha(a));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::OutlineAlpha(_)));
         }
         return;
     }
     if let Some(rest) = tag.strip_prefix("4a") {
         if let Some(a) = parse_override_alpha(rest) {
-            emit_op(OverrideOp::BackAlpha(a));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::BackAlpha(_)));
+            target.emit_op(state, OverrideOp::BackAlpha(a));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::BackAlpha(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix('c') {
         if let Some(rgb) = parse_override_color(rest) {
-            emit_op(OverrideOp::PrimaryColor(rgb));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::PrimaryColor(_)));
+            target.emit_op(state, OverrideOp::PrimaryColor(rgb));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::PrimaryColor(_)));
         }
         return;
     }
 
-    // Drawing tags (`\pbo`, `\p`).
     if let Some(rest) = tag.strip_prefix("pbo") {
         if let Some(f) = parse_leading_f32(rest) {
-            emit_op(OverrideOp::DrawingBaselineOffset(f));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::DrawingBaselineOffset(_)));
+            target.emit_op(state, OverrideOp::DrawingBaselineOffset(f));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::DrawingBaselineOffset(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix('p') {
-        if transform_ops.is_none() {
+        if matches!(target, TagTarget::Event(_)) {
             if let Some(n) = parse_leading_i32(rest) {
                 state.drawing_scale = n.clamp(0, 255) as u8;
             }
@@ -1643,9 +1626,8 @@ fn apply_single_tag(
         return;
     }
 
-    // Karaoke tags (`\kf`, `\K`, `\ko`, `\kt`, `\k`).
     if let Some(rest) = tag.strip_prefix("kf").or_else(|| tag.strip_prefix('K')) {
-        if transform_ops.is_none() {
+        if matches!(target, TagTarget::Event(_)) {
             if let Some(cs) = parse_leading_i32(rest) {
                 let dur_ms = (cs.max(0) as u32).saturating_mul(10);
                 let start_offset_ms = state.karaoke_cursor_ms;
@@ -1661,7 +1643,7 @@ fn apply_single_tag(
     }
 
     if let Some(rest) = tag.strip_prefix("ko") {
-        if transform_ops.is_none() {
+        if matches!(target, TagTarget::Event(_)) {
             if let Some(cs) = parse_leading_i32(rest) {
                 let dur_ms = (cs.max(0) as u32).saturating_mul(10);
                 let start_offset_ms = state.karaoke_cursor_ms;
@@ -1677,7 +1659,7 @@ fn apply_single_tag(
     }
 
     if let Some(rest) = tag.strip_prefix("kt") {
-        if transform_ops.is_none() {
+        if matches!(target, TagTarget::Event(_)) {
             if let Some(cs) = parse_leading_i32(rest) {
                 state.karaoke_cursor_ms = (cs.max(0) as u32).saturating_mul(10);
             }
@@ -1686,7 +1668,7 @@ fn apply_single_tag(
     }
 
     if let Some(rest) = tag.strip_prefix('k') {
-        if transform_ops.is_none() {
+        if matches!(target, TagTarget::Event(_)) {
             if let Some(cs) = parse_leading_i32(rest) {
                 let dur_ms = (cs.max(0) as u32).saturating_mul(10);
                 let start_offset_ms = state.karaoke_cursor_ms;
@@ -1701,45 +1683,44 @@ fn apply_single_tag(
         return;
     }
 
-    // Single-letter style toggles (`\b`, `\i`, `\u`, `\s`), wrap style (`\q`), reset (`\r`).
     if let Some(rest) = tag.strip_prefix('b') {
         if let Some(n) = parse_leading_i32(rest) {
-            emit_op(OverrideOp::Bold(parse_ass_bold(n)));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::Bold(_)));
+            target.emit_op(state, OverrideOp::Bold(parse_ass_bold(n)));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::Bold(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix('i') {
         if let Some(n) = parse_leading_i32(rest) {
-            emit_op(OverrideOp::Italic(n != 0));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::Italic(_)));
+            target.emit_op(state, OverrideOp::Italic(n != 0));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::Italic(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix('u') {
         if let Some(n) = parse_leading_i32(rest) {
-            emit_op(OverrideOp::Underline(n != 0));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::Underline(_)));
+            target.emit_op(state, OverrideOp::Underline(n != 0));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::Underline(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix('s') {
         if let Some(n) = parse_leading_i32(rest) {
-            emit_op(OverrideOp::StrikeOut(n != 0));
-        } else if rest.trim().is_empty() && transform_ops.is_none() {
-            state.remove_override_matching(|o| matches!(o, OverrideOp::StrikeOut(_)));
+            target.emit_op(state, OverrideOp::StrikeOut(n != 0));
+        } else if rest.trim().is_empty() {
+            target.clear_override(state, |o| matches!(o, OverrideOp::StrikeOut(_)));
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix('q') {
-        if let Some(ev) = event.as_deref_mut() {
+        if let TagTarget::Event(ev) = target {
             if let Some(n) = parse_leading_i32(rest) {
                 if (0..=3).contains(&n) {
                     ev.wrap_style_override = Some(n as u8);
@@ -1756,12 +1737,10 @@ fn apply_single_tag(
         } else {
             Some(name.to_string())
         };
-        emit_op(OverrideOp::Reset(opt));
+        target.emit_op(state, OverrideOp::Reset(opt));
     }
 }
 
-/// Extract text inside `(...)` starting right after the opening `(`.
-/// Balances nested parentheses so `\clip(...)` inside `\t(...)` works properly.
 fn extract_paren_body(after_open: &str) -> Option<&str> {
     let mut depth: usize = 1;
     for (idx, b) in after_open.bytes().enumerate() {
@@ -1776,7 +1755,6 @@ fn extract_paren_body(after_open: &str) -> Option<&str> {
             _ => {}
         }
     }
-    // Fail open if closing `)` is missing.
     Some(after_open)
 }
 
@@ -1812,7 +1790,7 @@ fn parse_transform_tag(after_open: &str) -> Option<AnimatedTransform> {
     let mut ops = Vec::new();
     let mut dummy_state = AssInlineState::default();
     for inner_tag in split_override_tags(tags_part) {
-        apply_single_tag(inner_tag, None, &mut dummy_state, Some(&mut ops));
+        apply_single_tag(inner_tag, TagTarget::Transform(&mut ops), &mut dummy_state);
     }
 
     if ops.is_empty() {
@@ -1923,7 +1901,6 @@ fn parse_leading_i32(raw: &str) -> Option<i32> {
     parse_leading_f32(raw).map(|f| f.round() as i32)
 }
 
-/// Parse `&HBBGGRR&` (or `&HBBGGRR`) override color to `[r, g, b]`.
 fn parse_override_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
     let hex_raw = s
@@ -1952,7 +1929,6 @@ fn parse_override_color(raw: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-/// Parse `&HAA&` (or `&HAA`) override alpha (ASS inverted `0x00` = opaque -> RGBA `255`).
 fn parse_override_alpha(raw: &str) -> Option<u8> {
     let s = raw.trim();
     let hex_raw = s
@@ -2055,9 +2031,7 @@ Dialogue: 0:00:01.25, 0:00:04.50, 2, Title, Banner;50;1;10,Hello, world, with co
         assert_eq!(st.font_name, "Inter");
         assert_eq!(st.font_size, 64.0);
         assert_eq!(st.alignment, 8);
-        // &H00FF8040 => AA=00 (rgba_a=255), BB=FF, GG=80, RR=40
         assert_eq!(st.primary_color, AssColor::rgba(0x40, 0x80, 0xFF, 255));
-        // &H80000000 => AA=80 (rgba_a=127), RGB=0
         assert_eq!(st.back_color, AssColor::rgba(0, 0, 0, 127));
         assert_eq!(st.bold, 600);
         assert_eq!(st.border_style, BorderStyle::OpaqueBox);
@@ -2101,17 +2075,15 @@ Dialogue: Marked=0,0:00:01.00,0:00:02.00,TopMid,,0,0,0,Scroll up;100;500;20;50,L
 Dialogue: Marked=0,0:00:02.00,0:00:03.00,MidRight,,0,0,0,Scroll down;50;400;10,Down
 ";
         let doc = parse_ass(ssa).unwrap();
-        assert!(doc.script_info.scaled_border_and_shadow); // default true
+        assert!(doc.script_info.scaled_border_and_shadow);
         assert_eq!(doc.styles.len(), 2);
 
-        // SSA alignment 6 (top-center) -> ASS 8; decimal 65535 = 0x0000FFFF => R=255, G=255, B=0
         let s0 = &doc.styles[0];
         assert_eq!(s0.alignment, 8);
         assert_eq!(s0.primary_color, AssColor::rgba(255, 255, 0, 255));
         assert_eq!(s0.bold, 700);
         assert!(s0.italic);
 
-        // SSA alignment 11 (mid-right) -> ASS 6; AlphaLevel=128 -> rgba_a=127; BorderStyle=4
         let s1 = &doc.styles[1];
         assert_eq!(s1.alignment, 6);
         assert_eq!(s1.primary_color, AssColor::rgba(255, 0, 0, 127));
@@ -2212,7 +2184,6 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an5\\pos(960,540)\\org(100,
         assert!(s0.overrides.contains(&OverrideOp::ShearX(0.2)));
         assert!(s0.overrides.contains(&OverrideOp::ShearY(-0.1)));
 
-        // Nested `\clip(...)` inside `\t(...)` parsed properly!
         assert_eq!(s0.transforms.len(), 1);
         let tr = &s0.transforms[0];
         assert_eq!(tr.t1_ms, Some(0));
@@ -2234,7 +2205,6 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an5\\pos(960,540)\\org(100,
             ]
         );
 
-        // Reset span clears prior overrides and transforms
         let s1 = &ev.spans[1];
         assert_eq!(s1.content, SpanContent::Text("Reset".into()));
         assert_eq!(
@@ -2308,7 +2278,6 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(10,20,300,400,500,2500
                 duration_ms: 1000,
             })
         );
-        // `\kt300` jumped cursor to 3000ms
         assert_eq!(
             ev.spans[2].karaoke,
             Some(KaraokeTiming {
@@ -2372,8 +2341,8 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(10,20,300,400,500,2500
 
     #[test]
     fn decodes_embedded_uuencoded_fonts_with_tail_padding() {
-        let payload1: Vec<u8> = b"OTTO\x00\x01\x02\x03\x04\x05\xFF\xFE\x7F".to_vec(); // len 13 (rem 1 -> 2-char tail)
-        let payload2: Vec<u8> = b"\x00\x01\x00\x00\xAB\xCD\xEF\x12".to_vec(); // len 8 (rem 2 -> 3-char tail)
+        let payload1: Vec<u8> = b"OTTO\x00\x01\x02\x03\x04\x05\xFF\xFE\x7F".to_vec();
+        let payload2: Vec<u8> = b"\x00\x01\x00\x00\xAB\xCD\xEF\x12".to_vec();
         let enc1 = uuencode_ass(&payload1);
         let enc2 = uuencode_ass(&payload2);
 
@@ -2402,7 +2371,6 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(10,20,300,400,500,2500
 
     #[test]
     fn parses_all_ssa_alignments_and_bare_tag_resets_and_transform_variants() {
-        // Test every SSA alignment 1,2,3 / 5,6,7 / 9,10,11 -> ASS 1,2,3 / 7,8,9 / 4,5,6
         let pairs = [
             (1, 1),
             (2, 2),
@@ -2422,7 +2390,6 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(10,20,300,400,500,2500
             assert_eq!(doc.events[0].alignment_override, Some(expected));
         }
 
-        // Bare `\c` and `\b` reset their individual overrides; `\t` supports 0/1/2/3 numeric args
         let ass = "[Events]\nDialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\c&H0000FF&\\b1}RedBold{\\c\\b}Plain{\\t(\\fr360)\\t(2.0,\\fscx150)\\t(100,500,\\blur3)}Anim\n";
         let doc = parse_ass(ass).unwrap();
         let spans = &doc.events[0].spans;

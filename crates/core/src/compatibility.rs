@@ -1,9 +1,3 @@
-//! Formal compatibility suite for PGS / VobSub / MKS correctness.
-//!
-//! Covers malformed payloads, palette edge cases, zero-length RLE runs,
-//! alternate display sizes, and pixel-level golden frames so recent decoder
-//! fixes stay locked in as durable guarantees.
-
 #![cfg(test)]
 
 use crate::pgs::{
@@ -16,10 +10,6 @@ use crate::vobsub::{
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-
-// =============================================================================
-// Fixture builders
-// =============================================================================
 
 fn push_be_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_be_bytes());
@@ -44,7 +34,6 @@ fn write_pgs_segment(out: &mut Vec<u8>, pts: u32, segment_type: u8, payload: &[u
     out.extend_from_slice(payload);
 }
 
-/// Encode a solid rectangle as PGS RLE (palette index `color`).
 fn encode_pgs_solid_rle(width: u16, height: u16, color: u8) -> Vec<u8> {
     let mut data = Vec::new();
     for _ in 0..height {
@@ -138,7 +127,6 @@ fn build_ods(object_id: u16, width: u16, height: u16, rle: &[u8]) -> Vec<u8> {
     ods
 }
 
-/// Build a minimal valid single-cue PGS (.sup) binary.
 fn build_pgs_sup(
     pts: u32,
     screen_w: u16,
@@ -354,10 +342,6 @@ fn assert_all_pixels_eq(rgba: &[u8], expected: [u8; 4]) {
     }
 }
 
-// =============================================================================
-// Malformed payload fixtures
-// =============================================================================
-
 #[test]
 fn malformed_pgs_bad_magic_is_ignored() {
     let mut parser = PgsParser::new();
@@ -449,10 +433,6 @@ fn malformed_idx_missing_palette_still_parses_timestamps() {
     assert_eq!(parsed.timestamps[0].timestamp_ms, 1000);
 }
 
-// =============================================================================
-// Palette edge cases
-// =============================================================================
-
 #[test]
 fn palette_high_index_255_is_addressable() {
     let palette = default_white_on_black_palette();
@@ -488,10 +468,6 @@ fn palette_empty_entries_remain_transparent() {
     apply_palette_rgba_bytes(&indexed, &palette, &mut rgba);
     assert_all_pixels_eq(&rgba, [0, 0, 0, 0]);
 }
-
-// =============================================================================
-// Zero-length RLE runs
-// =============================================================================
 
 #[test]
 fn pgs_zero_length_color_run_does_not_hang_or_write() {
@@ -542,10 +518,6 @@ fn vobsub_zero_length_run_is_end_of_line_with_code_color() {
     assert_eq!(rgba.len(), 6 * 4);
     assert_all_pixels_eq(&rgba, [1, 2, 3, 255]);
 }
-
-// =============================================================================
-// Alternate display sizes
-// =============================================================================
 
 #[test]
 fn alternate_display_sizes_parse_and_report_screen_metrics() {
@@ -601,10 +573,6 @@ fn vobsub_idx_alternate_sizes_are_reflected_in_metadata() {
     }
 }
 
-// =============================================================================
-// Pixel-level golden frames (software decoder path)
-// =============================================================================
-
 #[test]
 fn golden_pgs_solid_near_white_block() {
     let sup = build_pgs_sup(
@@ -625,7 +593,6 @@ fn golden_pgs_solid_near_white_block() {
     let rgba = comp.get_rgba();
 
     assert_eq!(rgba.len(), 4 * 2 * 4);
-    // Studio-range white (Y=235, Cb=Cr=128) maps to RGB(235,235,235).
     for pixel in rgba.chunks_exact(4) {
         assert_eq!(pixel, [235, 235, 235, 255]);
     }
@@ -657,7 +624,6 @@ fn golden_pgs_transparent_object_is_fully_clear() {
         .unwrap()
         .get_rgba()
         .to_vec();
-    // Transparent palette entry keeps converted YCbCr RGB with A=0.
     assert_all_pixels_eq(&rgba, [16, 16, 16, 0]);
 }
 

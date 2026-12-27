@@ -1,8 +1,7 @@
-//! PGS file parser and subtitle data management.
-
 use memchr::memchr;
 use std::collections::HashMap;
 
+use super::rle::TargetBufferState;
 use super::{
     IndexedDisplaySet, IndexedObjectSegment, MAX_PGS_BITMAP_PIXELS, MAX_PGS_OBJECT_DATA_LEN,
     SegmentFeedAttempt, apply_palette_cropped_rgba_bytes, apply_palette_rgba_bytes,
@@ -15,48 +14,28 @@ use crate::utils::{
 
 const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FRAME_COMPOSITIONS: usize = 256;
-/// Byte budget for decoded indexed bitmaps retained across renders.
 const MAX_INDEXED_CACHE_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum ODS fragments accepted for one object.
 const MAX_OBJECT_FRAGMENTS: usize = 4096;
-/// Maximum cues to look ahead in the current epoch to decide whether an object
-/// bitmap will be reused by a subsequent cue (e.g. fade / palette update).
 const EPOCH_REUSE_LOOKAHEAD: usize = 16;
 
 /// PGS subtitle parser and renderer.
 pub struct PgsParser {
-    /// Owned input buffer backing zero-copy ODS byte ranges from `parse`/`parse_owned`.
     owned_buffer: Vec<u8>,
-    /// All parsed display sets
     display_sets: Vec<IndexedDisplaySet>,
-    /// Timestamps in milliseconds for quick lookup
     timestamps_ms: Vec<u32>,
-    /// Cached epoch/acquisition boundary index for each display set (O(1) lookup).
     boundary_indices: Vec<usize>,
-    /// Cached presentation screen size from the first PCS (O(1) lookup).
     screen_size: Option<(u16, u16)>,
-    /// Cache for decoded indexed pixels (before palette application), keyed by
-    /// `(source_ds_index, object_id, object_version)` to guarantee version safety.
     indexed_cache: HashMap<(usize, u16, u8), DecodedBitmap>,
-    /// Total bytes held by `indexed_cache`
     indexed_cache_bytes: usize,
-    /// Last rendered boundary index (for cache invalidation)
     last_boundary_index: Option<usize>,
-    /// Incrementally maintained rendering context for the active epoch.
     cached_context: Option<RenderContext>,
-    /// Highest display-set index applied to the cached context.
     cached_context_index: Option<usize>,
-    /// Last non-fatal render issue for diagnostics.
     last_render_issue: Option<String>,
-    /// Unparsed trailing bytes awaiting the next complete segment in `feed()`.
     pending: Vec<u8>,
-    /// In-progress display set accumulating segments incrementally in `feed()`.
     partial_display_set: IndexedDisplaySet,
-    /// Total bytes already absorbed into `partial_display_set` for pending-budget accounting.
     partial_display_set_bytes: usize,
 }
 
-/// Cached decoded bitmap (indexed pixels, before palette)
 struct DecodedBitmap {
     pub indexed: Vec<u8>,
     pub width: u16,
@@ -101,7 +80,6 @@ impl PgsParser {
         self.partial_display_set_bytes = 0;
     }
 
-    /// Push a completed display set and maintain O(1) metadata caches.
     #[inline]
     fn push_display_set(&mut self, display_set: IndexedDisplaySet) {
         let index = self.display_sets.len();
@@ -158,7 +136,6 @@ impl PgsParser {
                         current = IndexedDisplaySet::new();
                         has_segments = false;
                     }
-                    // Recover by scanning for next magic number "PG" (0x50 0x47)
                     offset += 1;
                     if let Some(pos) = memchr(0x50, &data[offset..]) {
                         let candidate = offset + pos;
@@ -235,7 +212,6 @@ impl PgsParser {
                     if let Some(pos) = memchr(0x50, &self.pending[offset..]) {
                         let candidate = offset + pos;
                         if candidate + 1 >= len {
-                            // Keep trailing 0x50 in case next chunk starts with 0x47 ('G').
                             offset = candidate;
                             break;
                         } else if self.pending[candidate + 1] == 0x47 {
@@ -377,21 +353,18 @@ impl PgsParser {
             return None;
         }
 
-        // Find boundary (epoch start or acquisition point) in O(1)
         let boundary_index = self.find_boundary_index(index);
         self.ensure_context_for_index(boundary_index, index);
 
         let display_sets = &self.display_sets;
         let owned_buffer = &self.owned_buffer;
 
-        // Get current display set
         let ds = &display_sets[index];
         let Some(composition) = ds.composition.as_ref() else {
             self.last_render_issue = Some("MISSING_COMPOSITION".to_string());
             return None;
         };
 
-        // Empty composition_objects means clear the screen
         if composition.composition_objects.is_empty() {
             self.last_render_issue = Some("EMPTY_CUE".to_string());
             return None;
@@ -405,7 +378,6 @@ impl PgsParser {
             return None;
         };
 
-        // Find the palette to use via O(1) slot lookup
         let Some((pal_ds_index, pal_index)) = context.palettes[composition.palette_id as usize]
         else {
             self.last_render_issue = Some("MISSING_PALETTE".to_string());
@@ -417,7 +389,6 @@ impl PgsParser {
         let indexed_cache_bytes = &mut self.indexed_cache_bytes;
         let last_render_issue = &mut self.last_render_issue;
 
-        // Render all composition objects
         let mut compositions = Vec::with_capacity(composition.composition_objects.len().min(4));
         let mut total_pixels = 0usize;
 
@@ -426,7 +397,6 @@ impl PgsParser {
                 *last_render_issue = Some("FRAME_COMPOSITION_LIMIT_EXCEEDED".to_string());
                 break;
             }
-            // Get resolved object
             let obj = match context.objects.get(&comp_obj.object_id) {
                 Some(obj) => obj,
                 None => continue,
@@ -489,8 +459,12 @@ impl PgsParser {
                     obj_width = obj.width;
                     obj_height = obj.height;
                 } else {
-                    // Single-use cue: 1-pass direct RLE -> RGBA bytes (no indexed alloc/pass).
-                    decode_rle_to_rgba_bytes_inner(rle_data, &palette.rgba, &mut rgba, true);
+                    decode_rle_to_rgba_bytes_inner(
+                        rle_data,
+                        &palette.rgba,
+                        &mut rgba,
+                        TargetBufferState::PreZeroed,
+                    );
                     obj_width = obj.width;
                     obj_height = obj.height;
                 }
@@ -682,9 +656,6 @@ impl PgsParser {
         })
     }
 
-    /// Render subtitle at the given index returning pre-indexed bitmaps and their 256-entry
-    /// RGBA palettes without expanding pixels to 32-bit RGBA. Used by `cues_from_pgs` so
-    /// PGS→DVB and PGS→VobSub transcoding can bypass redundant RGBA expansion & re-quantization.
     #[cfg(feature = "encode")]
     pub(crate) fn render_indexed_at_index(
         &mut self,
@@ -713,7 +684,6 @@ impl PgsParser {
         let (pal_ds_index, pal_index) = context.palettes[composition.palette_id as usize]?;
         let palette = &display_sets[pal_ds_index].palettes[pal_index];
 
-        // Convert the 256-entry packed u32 palette to `[u8; 4]` once for all objects in this cue.
         let palette_rgba: Vec<[u8; 4]> = palette.rgba.iter().map(|&c| c.to_le_bytes()).collect();
 
         let indexed_cache = &mut self.indexed_cache;
@@ -807,8 +777,6 @@ impl PgsParser {
         self.indexed_cache_bytes = 0;
     }
 
-    /// Check whether `object_id` is referenced again by a subsequent cue in the same epoch
-    /// before being redefined or reset, so fade / palette-update epochs reuse `indexed_cache`.
     fn is_object_reused_in_epoch(
         display_sets: &[IndexedDisplaySet],
         index: usize,
@@ -852,8 +820,6 @@ impl PgsParser {
                 .is_none_or(|cached_index| target_index < cached_index);
 
         if needs_rebuild {
-            // Only wipe indexed_cache when entering a different epoch; preserve it
-            // on backward seeks within the same epoch to avoid re-decoding RLE.
             if boundary_changed {
                 self.clear_indexed_cache();
                 self.last_boundary_index = Some(boundary_index);
@@ -887,7 +853,6 @@ impl PgsParser {
         self.cached_context_index = Some(target_index);
     }
 
-    /// Find the boundary index (epoch start or acquisition point) before the given index in O(1).
     #[inline]
     fn find_boundary_index(&self, index: usize) -> usize {
         self.boundary_indices.get(index).copied().unwrap_or(0)
@@ -928,9 +893,7 @@ impl Default for PgsParser {
 }
 
 enum ResolvedObjectData {
-    /// Zero-copy reference into `display_sets[ds_index].objects[obj_index].data`.
     SingleSegment { ds_index: usize, obj_index: usize },
-    /// Concatenated RLE payload for a multi-segment ODS sequence.
     Assembled(Vec<u8>),
 }
 
@@ -939,7 +902,6 @@ struct ResolvedObject {
     version: u8,
     width: u16,
     height: u16,
-    /// Display-set index that defined/completed this object.
     source_ds_index: usize,
     data: ResolvedObjectData,
 }
@@ -963,13 +925,9 @@ impl ResolvedObject {
     }
 }
 
-/// Rendering context built from display sets.
 struct RenderContext {
-    /// Object parts by ID (only for in-progress multi-segment objects)
     object_parts: HashMap<u16, PendingObject>,
-    /// Assembled/resolved objects by ID
     objects: HashMap<u16, ResolvedObject>,
-    /// Compact O(1) palette slot table referencing `(ds_index, palette_index)`
     palettes: [Option<(usize, usize)>; 256],
 }
 
@@ -992,7 +950,6 @@ impl RenderContext {
         let mut updated_multi_ids: Vec<u16> = Vec::new();
 
         for (obj_index, obj) in ds.objects.iter().enumerate() {
-            // Fast path: complete single-segment ODS (0xC0) — zero copies, zero allocations!
             if obj.is_first_in_sequence() && obj.is_last_in_sequence() {
                 self.object_parts.remove(&obj.id);
                 updated_multi_ids.retain(|&id| id != obj.id);
@@ -1044,8 +1001,6 @@ impl RenderContext {
             }
         }
 
-        // Assemble only once the declared payload has fully arrived, and drain
-        // completed PendingObjects out of `object_parts` without cloning again.
         for object_id in updated_multi_ids {
             let is_complete = self
                 .object_parts
@@ -1076,7 +1031,6 @@ impl RenderContext {
     }
 }
 
-/// Multi-segment ODS accumulator that appends payload bytes directly into one buffer.
 struct PendingObject {
     id: u16,
     version: u8,
@@ -1116,8 +1070,6 @@ impl PendingObject {
         })
     }
 
-    /// Append a continuation fragment. Returns false once the object can no
-    /// longer assemble (too many fragments or more data than declared).
     fn push(&mut self, fragment: &IndexedObjectSegment, backing: &[u8]) -> bool {
         if self.fragment_count >= MAX_OBJECT_FRAGMENTS {
             return false;
@@ -1325,7 +1277,6 @@ mod tests {
         context.apply_display_set(0, &ds0, &[]);
         assert!(!context.objects.contains_key(&1));
 
-        // Empty continuations are tracked without reassembling.
         let empty = object_segment(1, 0x00, 0, Vec::new());
         let ds1 = display_set_showing(1, vec![empty.clone(), empty]);
         context.apply_display_set(1, &ds1, &[]);
@@ -1367,8 +1318,6 @@ mod tests {
 
     #[test]
     fn indexed_cache_stays_within_byte_budget() {
-        // Five 16 MiB objects in one epoch, each reused by a palette-only cue so
-        // every object actually enters `indexed_cache` and exercises budget eviction.
         let mut display_sets = Vec::new();
         for id in 1..=5u16 {
             display_sets.push(display_set_showing(
@@ -1400,13 +1349,13 @@ mod tests {
             bytes.extend_from_slice(&0x5047u16.to_be_bytes());
             bytes.extend_from_slice(&0u32.to_be_bytes());
             bytes.extend_from_slice(&0u32.to_be_bytes());
-            bytes.push(0x14); // PDS
+            bytes.push(0x14);
             bytes.extend_from_slice(&palette_len.to_be_bytes());
             bytes.extend(std::iter::repeat_n(0u8, palette_len as usize));
             bytes.extend_from_slice(&0x5047u16.to_be_bytes());
             bytes.extend_from_slice(&0u32.to_be_bytes());
             bytes.extend_from_slice(&0u32.to_be_bytes());
-            bytes.push(0x80); // END
+            bytes.push(0x80);
             bytes.extend_from_slice(&0u16.to_be_bytes());
 
             let (display_set, consumed) = DisplaySet::parse(&bytes, true).expect("display set");
@@ -1438,8 +1387,8 @@ mod tests {
         p.extend_from_slice(&0u16.to_be_bytes());
         p.push(state);
         p.push(palette_update);
-        p.push(0); // palette_id
-        p.push(1); // object count
+        p.push(0);
+        p.push(1);
         p.extend_from_slice(&obj_id.to_be_bytes());
         p.push(0);
         p.push(0);
@@ -1450,10 +1399,10 @@ mod tests {
 
     fn build_pds_payload(alpha: u8) -> Vec<u8> {
         vec![
-            0, 0, // palette id 0, version 0
-            0, 16, 128, 128, 0, // entry 0: non-zero RGB, alpha 0
-            1, 235, 128, 128, alpha, // entry 1: white with variable alpha
-            2, 81, 90, 240, alpha, // entry 2: color
+            0, 0,
+            0, 16, 128, 128, 0,
+            1, 235, 128, 128, alpha,
+            2, 81, 90, 240, alpha,
         ]
     }
 
@@ -1471,7 +1420,7 @@ mod tests {
         let mut first = Vec::new();
         first.extend_from_slice(&1u16.to_be_bytes());
         first.push(0);
-        first.push(0x80); // first
+        first.push(0x80);
         first.push(((total_len >> 16) & 0xff) as u8);
         first.push(((total_len >> 8) & 0xff) as u8);
         first.push((total_len & 0xff) as u8);
@@ -1483,7 +1432,7 @@ mod tests {
         let mut last = Vec::new();
         last.extend_from_slice(&1u16.to_be_bytes());
         last.push(0);
-        last.push(0x40); // last
+        last.push(0x40);
         last.extend_from_slice(&rle[split..]);
         write_pgs_seg(&mut out, pts, 0x15, &last);
 
@@ -1582,7 +1531,6 @@ mod tests {
         let w = 128usize;
         let h = 64usize;
         let mut palette = vec![0u32; 256];
-        // Non-zero RGB on transparent entry 0 to verify RGB preservation inside crop box too
         palette[0] = crate::utils::rgb_to_rgba(16, 16, 16, 0);
         palette[1] = crate::utils::rgb_to_rgba(250, 240, 230, 255);
         palette[2] = crate::utils::rgb_to_rgba(10, 200, 100, 128);
@@ -1672,8 +1620,6 @@ mod tests {
                 .expect("direct cropped frame");
             assert_eq!(parser_direct.last_render_issue(), "", "{label}");
 
-            // Include a palette-update cue reusing object 1 so render_at_index(0)
-            // populates `indexed_cache`, ensuring render_cropped_at_index(0) tests the cache path.
             let mut palette_followup = make_ds();
             palette_followup.pts = 180_000;
             palette_followup.objects.clear();
@@ -1729,7 +1675,6 @@ mod tests {
         let w = 40usize;
         let h = 20usize;
         let mut pixels = vec![0u8; w * h];
-        // Put opaque pixels at (2, 2) outside PCS crop and at (15..25, 6..12) inside PCS crop
         pixels[2 * w + 2] = 1;
         for y in 6..12 {
             for x in 15..25 {
@@ -1784,25 +1729,23 @@ mod tests {
         let frame = parser.render_cropped_at_index(0).expect("cropped frame");
         assert_eq!(frame.compositions.len(), 1);
         let c = &frame.compositions[0];
-        // Opaque inside crop [10..30, 4..16] is [15..25, 6..12] => offset (15-10, 6-4) = (5, 2) from (50, 40)
         assert_eq!((c.x, c.y, c.width, c.height), (55, 42, 10, 6));
         assert!(c.rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
     }
 
     #[test]
     fn feed_incremental_matches_parse_across_1byte_1kb_and_random_chunks() {
-        // Build a stream with leading junk + 3 multi-segment cues
         let mut rle = Vec::new();
         for row in 0..8u8 {
             rle.push(1);
-            rle.extend_from_slice(&[0x00, 0x84, 2]); // 4 pixels of color 2
-            rle.extend_from_slice(&[0x00, 0x03]); // 3 transparent pixels
+            rle.extend_from_slice(&[0x00, 0x84, 2]);
+            rle.extend_from_slice(&[0x00, 0x03]);
             if row % 2 == 0 {
-                rle.extend_from_slice(&[0x00, 0x00]); // EOL
+                rle.extend_from_slice(&[0x00, 0x00]);
             }
         }
         let mut stream = Vec::new();
-        stream.extend_from_slice(b"JUNK_PREFIX_P"); // ends with 'P' right before 'PG'
+        stream.extend_from_slice(b"JUNK_PREFIX_P");
         stream.extend_from_slice(&build_multi_segment_cue(90_000, 8, 8, &rle));
         stream.extend_from_slice(&build_multi_segment_cue(180_000, 8, 8, &rle));
         stream.extend_from_slice(&build_multi_segment_cue(270_000, 8, 8, &rle));
@@ -1819,7 +1762,6 @@ mod tests {
             })
             .collect();
 
-        // 1-byte chunks, 7-byte chunks, 1024-byte chunks, and pseudo-random chunks
         for mode in [1usize, 7, 1024, 0] {
             let mut p = PgsParser::new();
             let mut off = 0usize;
@@ -1864,10 +1806,9 @@ mod tests {
 
     #[test]
     fn fade_epoch_and_backward_scrub_preserve_pixels_and_cache() {
-        let rle = vec![1, 2, 0x00, 0x02, 1, 2, 0x00, 0x02]; // 4x2 = 8 pixels
+        let rle = vec![1, 2, 0x00, 0x02, 1, 2, 0x00, 0x02];
         let mut stream = Vec::new();
 
-        // Cue 0: EpochStart with single-segment ODS
         write_pgs_seg(
             &mut stream,
             90_000,
@@ -1889,7 +1830,6 @@ mod tests {
         write_pgs_seg(&mut stream, 90_000, 0x15, &ods);
         write_pgs_seg(&mut stream, 90_000, 0x80, &[]);
 
-        // Cues 1..=5: Normal palette-only fade updates
         for i in 1..=5u8 {
             let pts = 90_000 + (i as u32) * 3750;
             write_pgs_seg(
@@ -1917,7 +1857,6 @@ mod tests {
             "fade epoch should populate indexed_cache"
         );
 
-        // Backward scrub within same epoch must preserve indexed_cache and match pixels exactly!
         let cached_bytes_before = parser.indexed_cache_bytes;
         for i in (0..6).rev() {
             let frame = parser.render_at_index(i).expect("backward frame");
@@ -1929,11 +1868,10 @@ mod tests {
     #[test]
     fn decode_rle_to_rgba_bytes_matches_two_pass_including_truncated_tail() {
         let mut palette = vec![0u32; 256];
-        palette[0] = u32::from_le_bytes([16, 16, 16, 0]); // non-zero transparent RGB
+        palette[0] = u32::from_le_bytes([16, 16, 16, 0]);
         palette[1] = u32::from_le_bytes([235, 235, 235, 255]);
         palette[2] = u32::from_le_bytes([40, 120, 200, 180]);
 
-        // Only encodes 7 pixels for a 12-pixel buffer so trailing 5 pixels test tail fill
         let rle = [1u8, 0x00, 0x02, 0x00, 0x83, 2, 0x00, 0x00, 1];
         let mut indexed = vec![0u8; 12];
         decode_rle_to_indexed(&rle, &mut indexed);
@@ -1941,10 +1879,14 @@ mod tests {
         apply_palette_rgba_bytes(&indexed, &palette, &mut expected);
 
         let mut direct_zeroed = vec![0u8; 12 * 4];
-        decode_rle_to_rgba_bytes_inner(&rle, &palette, &mut direct_zeroed, true);
+        decode_rle_to_rgba_bytes_inner(
+            &rle,
+            &palette,
+            &mut direct_zeroed,
+            TargetBufferState::PreZeroed,
+        );
         assert_eq!(direct_zeroed, expected);
 
-        // Also check public decode_rle_to_rgba_bytes on exact-length RLE
         let rle_full = [1u8, 0x00, 0x02, 0x00, 0x83, 2, 0x00, 0x40, 0x06];
         let mut indexed_full = vec![0u8; 12];
         decode_rle_to_indexed(&rle_full, &mut indexed_full);
@@ -1979,9 +1921,8 @@ mod tests {
 
     #[test]
     fn streaming_feed_render_before_palette_update_arrives_is_bit_exact() {
-        let rle = vec![1, 2, 0x00, 0x02, 2, 1, 0x00, 0x02]; // 4x2
+        let rle = vec![1, 2, 0x00, 0x02, 2, 1, 0x00, 0x02];
 
-        // Cue 0: EpochStart defining object 1 with alpha=60
         let mut cue0 = Vec::new();
         write_pgs_seg(
             &mut cue0,
@@ -1998,7 +1939,6 @@ mod tests {
         );
         write_pgs_seg(&mut cue0, 90_000, 0x80, &[]);
 
-        // Cue 1: Normal palette-only update (alpha=220) arriving LATER via feed()
         let mut cue1 = Vec::new();
         write_pgs_seg(
             &mut cue1,
@@ -2009,7 +1949,6 @@ mod tests {
         write_pgs_seg(&mut cue1, 180_000, 0x14, &build_pds_payload(220));
         write_pgs_seg(&mut cue1, 180_000, 0x80, &[]);
 
-        // Cue 2: Normal update without palette_update_flag (0x00) still reusing obj 1 with alpha=140
         let mut cue2 = Vec::new();
         write_pgs_seg(
             &mut cue2,
@@ -2020,7 +1959,6 @@ mod tests {
         write_pgs_seg(&mut cue2, 270_000, 0x14, &build_pds_payload(140));
         write_pgs_seg(&mut cue2, 270_000, 0x80, &[]);
 
-        // Reference batch parse
         let combined = [cue0.as_slice(), cue1.as_slice(), cue2.as_slice()].concat();
         let mut batch = PgsParser::new();
         assert_eq!(batch.parse(&combined), 3);
@@ -2034,17 +1972,14 @@ mod tests {
             .rgba
             .clone();
 
-        // Progressive streaming: feed(cue 0) -> render(0) BEFORE cue 1 arrives!
         let mut stream = PgsParser::new();
         assert_eq!(stream.feed(&cue0), 1);
         let s0_early = stream.render_at_index(0).unwrap().compositions[0]
             .rgba
             .clone();
         assert_eq!(s0_early, ref0);
-        // Cue 0 went 1-pass since cue 1 had not arrived yet
         assert_eq!(stream.indexed_cache_bytes, 0);
 
-        // Now cue 1 (palette-only) arrives and is rendered
         assert_eq!(stream.feed(&cue1), 1);
         let s1 = stream.render_at_index(1).unwrap().compositions[0]
             .rgba
@@ -2052,13 +1987,11 @@ mod tests {
         assert_eq!(s1, ref1);
         assert!(stream.indexed_cache_bytes > 0);
 
-        // Seeking back to cue 0 after cue 1 populated indexed_cache must still match ref0 bit-for-bit
         let s0_back = stream.render_at_index(0).unwrap().compositions[0]
             .rgba
             .clone();
         assert_eq!(s0_back, ref0);
 
-        // Now cue 2 (Normal, palette_update_flag=0x00) arrives and reuses cue 0's object
         assert_eq!(stream.feed(&cue2), 1);
         let s2 = stream.render_at_index(2).unwrap().compositions[0]
             .rgba
@@ -2068,9 +2001,8 @@ mod tests {
 
     #[test]
     fn ods_range_lifecycle_parse_feed_clear_cache_reset_and_three_part_ods() {
-        let rle = vec![1, 2, 1, 2, 2, 1, 2, 1]; // 4x2
+        let rle = vec![1, 2, 1, 2, 2, 1, 2, 1];
 
-        // Build a 3-fragment ODS (0x80 first, 0x00 middle, 0x40 last)
         let mut cue_3part = Vec::new();
         write_pgs_seg(
             &mut cue_3part,
@@ -2107,7 +2039,6 @@ mod tests {
         write_pgs_seg(&mut cue_3part, 90_000, 0x15, &frag3);
         write_pgs_seg(&mut cue_3part, 90_000, 0x80, &[]);
 
-        // Single-segment cue appended later via feed() after parse_owned()
         let mut cue_single = Vec::new();
         write_pgs_seg(
             &mut cue_single,
@@ -2124,7 +2055,6 @@ mod tests {
         );
         write_pgs_seg(&mut cue_single, 180_000, 0x80, &[]);
 
-        // Append truncated trailing garbage to verify no OOB panic on parse_owned
         let mut with_trunc = cue_3part.clone();
         with_trunc.extend_from_slice(&cue_single[..20]);
 
@@ -2135,7 +2065,6 @@ mod tests {
             .clone();
         assert_eq!(f0.len(), 4 * 2 * 4);
 
-        // Mix feed() after parse_owned() — existing OdsData::Range entries must remain valid!
         assert_eq!(parser.feed(&cue_single), 1);
         assert_eq!(parser.count(), 2);
         let f1 = parser.render_at_index(1).unwrap().compositions[0]
@@ -2143,12 +2072,10 @@ mod tests {
             .clone();
         assert_eq!(f1[3], 180);
 
-        // clear_cache() must preserve owned_buffer so re-rendering cue 0 succeeds identically
         parser.clear_cache();
         assert_eq!(parser.render_at_index(0).unwrap().compositions[0].rgba, f0);
         assert_eq!(parser.render_at_index(1).unwrap().compositions[0].rgba, f1);
 
-        // reset() clears everything cleanly and subsequent out-of-range renders fail safely
         parser.reset();
         assert_eq!(parser.count(), 0);
         assert!(parser.owned_buffer.is_empty());
@@ -2157,12 +2084,11 @@ mod tests {
 
     #[test]
     fn backward_seek_across_epochs_and_redefined_object_never_serves_stale_pixels() {
-        let rle_a = vec![1; 4 * 2]; // 4x2 color 1
-        let rle_b = vec![2; 6 * 3]; // 6x3 color 2 (SAME id=1, SAME version=0, NEW dimensions!)
-        let rle_c = vec![1, 2, 1, 2, 1, 2, 1, 2]; // 4x2 alternating (id=1, version=1)
+        let rle_a = vec![1; 4 * 2];
+        let rle_b = vec![2; 6 * 3];
+        let rle_c = vec![1, 2, 1, 2, 1, 2, 1, 2];
 
         let mut stream = Vec::new();
-        // Epoch 0, Cue 0: id=1, v=0, 4x2 (color 1)
         write_pgs_seg(
             &mut stream,
             90_000,
@@ -2178,7 +2104,6 @@ mod tests {
         );
         write_pgs_seg(&mut stream, 90_000, 0x80, &[]);
 
-        // Epoch 0, Cue 1: palette-only fade on Cue 0's object (caches (0, 1, 0))
         write_pgs_seg(
             &mut stream,
             120_000,
@@ -2188,7 +2113,6 @@ mod tests {
         write_pgs_seg(&mut stream, 120_000, 0x14, &build_pds_payload(200));
         write_pgs_seg(&mut stream, 120_000, 0x80, &[]);
 
-        // Epoch 0, Cue 2: SAME epoch, redefines id=1 with SAME version=0 but 6x3 & color 2!
         write_pgs_seg(
             &mut stream,
             150_000,
@@ -2204,7 +2128,6 @@ mod tests {
         );
         write_pgs_seg(&mut stream, 150_000, 0x80, &[]);
 
-        // Epoch 0, Cue 3: palette-only fade on Cue 2's 6x3 object (caches (2, 1, 0))
         write_pgs_seg(
             &mut stream,
             180_000,
@@ -2214,7 +2137,6 @@ mod tests {
         write_pgs_seg(&mut stream, 180_000, 0x14, &build_pds_payload(150));
         write_pgs_seg(&mut stream, 180_000, 0x80, &[]);
 
-        // Epoch 1, Cue 4: new EpochStart with id=1, v=1, 4x2 alternating
         write_pgs_seg(
             &mut stream,
             270_000,
@@ -2230,7 +2152,6 @@ mod tests {
         );
         write_pgs_seg(&mut stream, 270_000, 0x80, &[]);
 
-        // Reference: fresh parser per cue
         let mut refs = Vec::new();
         for i in 0..5 {
             let mut fresh = PgsParser::new();
@@ -2240,7 +2161,6 @@ mod tests {
             refs.push((c.width, c.height, c.rgba.clone()));
         }
 
-        // Now scrub forward, backward across epochs, and ping-pong inside Epoch 0
         let mut p = PgsParser::new();
         assert_eq!(p.parse(&stream), 5);
         for &idx in &[0, 1, 2, 3, 4, 3, 2, 1, 0, 2, 0, 4, 1, 3, 0] {
@@ -2264,17 +2184,15 @@ mod tests {
             &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
         );
         write_pgs_seg(&mut stream, 90_000, 0x14, &build_pds_payload(255));
-        // Incomplete 0x80 fragment for obj 1
         let mut incomplete = Vec::new();
         incomplete.extend_from_slice(&1u16.to_be_bytes());
         incomplete.push(0);
         incomplete.push(0x80);
-        incomplete.extend_from_slice(&[0x00, 0x00, 0x20]); // expects 28 payload bytes
+        incomplete.extend_from_slice(&[0x00, 0x00, 0x20]);
         incomplete.extend_from_slice(&4u16.to_be_bytes());
         incomplete.extend_from_slice(&2u16.to_be_bytes());
         incomplete.extend_from_slice(&[1, 1]);
         write_pgs_seg(&mut stream, 90_000, 0x15, &incomplete);
-        // Followed in the SAME DisplaySet by a valid complete 0xC0 segment for obj 1
         write_pgs_seg(
             &mut stream,
             90_000,

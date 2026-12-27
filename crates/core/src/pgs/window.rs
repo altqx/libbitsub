@@ -1,5 +1,3 @@
-//! Window Definition Segment parsing.
-
 use crate::utils::BigEndianReader;
 
 /// Window definition specifies the on-screen rectangle for rendering.

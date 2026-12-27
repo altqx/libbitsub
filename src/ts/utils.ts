@@ -1,7 +1,3 @@
-/**
- * Utility functions for libbitsub.
- */
-
 import type {
   AutoSubtitleSource,
   FrameData,
@@ -123,12 +119,23 @@ function looksLikeMpegPesDvb(binary: Uint8Array): boolean {
   return false
 }
 
+const DVB_FRAME_MAGIC_D = 0x44
+const DVB_FRAME_MAGIC_V = 0x56
+const DVB_FRAME_HEADER_BYTES = 10
+
+function hasDvFrameHeader(binary: Uint8Array): boolean {
+  return (
+    binary.length >= DVB_FRAME_HEADER_BYTES &&
+    binary[0] === DVB_FRAME_MAGIC_D &&
+    binary[1] === DVB_FRAME_MAGIC_V
+  )
+}
+
 function looksLikeDvbBinary(binary: Uint8Array): boolean {
-  if (binary.length >= 10 && binary[0] === 0x44 && binary[1] === 0x56) {
-    // "DV" framed dump
+  if (hasDvFrameHeader(binary)) {
     const payloadLen = ((binary[6] << 24) | (binary[7] << 16) | (binary[8] << 8) | binary[9]) >>> 0
-    if (payloadLen > 0 && binary.length >= 10 + Math.min(payloadLen, 64)) {
-      if (looksLikeDvbPayload(binary.subarray(10))) return true
+    if (payloadLen > 0 && binary.length >= DVB_FRAME_HEADER_BYTES + Math.min(payloadLen, 64)) {
+      if (looksLikeDvbPayload(binary.subarray(DVB_FRAME_HEADER_BYTES))) return true
     }
   }
 
@@ -333,7 +340,6 @@ function looksLikeVobSubBinary(binary: Uint8Array): boolean {
   return false
 }
 
-/** is Mks Source. */
 export function isMksSource(source: Pick<AutoSubtitleSource, 'data' | 'subData' | 'fileName' | 'subUrl'>): boolean {
   const fileHint = [source.fileName, source.subUrl].find(Boolean)?.toLowerCase()
   if (fileHint?.endsWith('.mks')) return true
@@ -342,7 +348,6 @@ export function isMksSource(source: Pick<AutoSubtitleSource, 'data' | 'subData' 
   return binary ? looksLikeMksBinary(binary) : false
 }
 
-/** Binary search for timestamp index. */
 export function binarySearchTimestamp(timestamps: Float64Array, timeMs: number): number {
   const len = timestamps.length
   if (len === 0) return -1
@@ -364,7 +369,6 @@ export function binarySearchTimestamp(timestamps: Float64Array, timeMs: number):
   return result
 }
 
-/** Convert worker frame data to SubtitleData. */
 export function convertFrameData(frame: FrameData): SubtitleData {
   const compositionData: SubtitleCompositionData[] = frame.compositions.flatMap((comp) => {
     if (frame.preTrimmed) {
@@ -395,7 +399,6 @@ export function convertFrameData(frame: FrameData): SubtitleData {
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
 
-/** trim Transparent Image Data. */
 export function trimTransparentImageData(
   pixels: Uint8Array | Uint8ClampedArray,
   width: number,
@@ -416,7 +419,6 @@ export function trimTransparentImageData(
   if (IS_LITTLE_ENDIAN && (clampedPixels.byteOffset & 3) === 0) {
     const u32 = new Uint32Array(clampedPixels.buffer, clampedPixels.byteOffset, width * height)
 
-    // 1. Find minY top-down and initial minX/maxX on that row.
     for (let y = 0; y < height; y++) {
       const rowStart = y * width
       const rowEnd = rowStart + width
@@ -441,7 +443,6 @@ export function trimTransparentImageData(
       return null
     }
 
-    // 2. Find maxY bottom-up and expand minX/maxX on that row.
     maxY = minY
     for (let y = height - 1; y > minY; y--) {
       const rowStart = y * width
@@ -464,7 +465,6 @@ export function trimTransparentImageData(
       if (maxY !== minY) break
     }
 
-    // 3. Narrow minX/maxX across middle rows, scanning only outside [minX..maxX].
     for (let y = minY + 1; y < maxY && (minX > 0 || maxX < maxRightLimit); y++) {
       const rowStart = y * width
       for (let x = 0; x < minX; x++) {
@@ -481,7 +481,6 @@ export function trimTransparentImageData(
       }
     }
   } else {
-    // Fallback for unaligned byteOffset or big-endian architectures.
     const rowStride = width * 4
 
     for (let y = 0; y < height; y++) {
@@ -580,7 +579,6 @@ export function trimTransparentImageData(
   }
 }
 
-/** Calculate the bounding box for a subtitle frame. */
 export function getSubtitleBounds(data: SubtitleData): SubtitleCueBounds | null {
   if (data.compositionData.length === 0) return null
 
@@ -608,7 +606,6 @@ export function getSubtitleBounds(data: SubtitleData): SubtitleCueBounds | null 
   }
 }
 
-/** Byte budget for decoded frames held by a renderer's frame cache. */
 export const FRAME_CACHE_BYTE_LIMIT = 128 * 1024 * 1024
 
 function frameByteLength(frame: SubtitleData | null | undefined): number {
@@ -618,7 +615,6 @@ function frameByteLength(frame: SubtitleData | null | undefined): number {
   return bytes
 }
 
-/** Frame cache that keeps a running total of decoded pixel bytes. */
 export class FrameCache extends Map<number, SubtitleData | null> {
   bytes = 0
 
@@ -639,7 +635,6 @@ export class FrameCache extends Map<number, SubtitleData | null> {
     super.clear()
   }
 
-  /** Move an existing entry to the most-recently-used position without recounting bytes. */
   touch(key: number): void {
     if (!super.has(key)) return
     const value = super.get(key)!
@@ -656,7 +651,6 @@ function cachedFrameBytes(cache: Map<number, SubtitleData | null>): number {
 }
 
 function evictCachedFrames(state: WorkerRendererState): void {
-  // Evict by count, and by bytes while more than the newest frame remains.
   while (
     state.frameCache.size > state.cacheLimit ||
     (state.frameCache.size > 1 && cachedFrameBytes(state.frameCache) > FRAME_CACHE_BYTE_LIMIT)
@@ -668,10 +662,6 @@ function evictCachedFrames(state: WorkerRendererState): void {
   }
 }
 
-/**
- * Replace timestamps from `base` onward with `delta`. The backing buffer grows
- * geometrically, so applying N incremental updates costs O(N) overall.
- */
 export function spliceTimestamps(current: Float64Array, base: number, delta: Float64Array): Float64Array {
   const start = Math.min(base, current.length)
   const length = start + delta.length
@@ -685,7 +675,6 @@ export function spliceTimestamps(current: Float64Array, base: number, delta: Flo
   return view
 }
 
-/** Retrieve a cached frame and refresh its LRU recency. Returns undefined on cache miss. */
 export function getCachedFrame(state: WorkerRendererState, index: number): SubtitleData | null | undefined {
   if (!state.frameCache.has(index)) return undefined
   const value = state.frameCache.get(index) ?? null
@@ -698,7 +687,6 @@ export function getCachedFrame(state: WorkerRendererState, index: number): Subti
   return value
 }
 
-/** Store a frame in the cache and evict older entries when the limit is exceeded. */
 export function setCachedFrame(
   state: WorkerRendererState,
   index: number,
@@ -719,14 +707,12 @@ export function setCachedFrame(
   evictCachedFrames(state)
 }
 
-/** Update the frame cache size limit and immediately trim the cache. */
 export function setCacheLimit(state: WorkerRendererState, cacheLimit: number): number {
   state.cacheLimit = Math.max(0, Math.floor(cacheLimit))
   evictCachedFrames(state)
   return state.cacheLimit
 }
 
-/** Generate a unique worker session ID. */
 export function createWorkerSessionId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -737,7 +723,6 @@ export function createWorkerSessionId(): string {
 
 /** Detect the subtitle format from binary content, filenames or URLs. */
 export function detectSubtitleFormat(source: AutoSubtitleSource): SubtitleFormatName | null {
-  // VobSub almost always ships with an .idx companion.
   if (source.idxContent || source.idxUrl) return 'vobsub'
 
   const fileHint = [source.fileName, source.subUrl].find(Boolean)?.toLowerCase()
@@ -748,7 +733,6 @@ export function detectSubtitleFormat(source: AutoSubtitleSource): SubtitleFormat
 
   const binary = toBinaryView(source.data ?? source.subData)
   if (!binary) {
-    // Bare .sub without bytes cannot be distinguished; prefer VobSub historically.
     if (fileHint?.endsWith('.sub')) return 'vobsub'
     return null
   }
@@ -762,7 +746,6 @@ export function detectSubtitleFormat(source: AutoSubtitleSource): SubtitleFormat
   return null
 }
 
-/** Create initial worker state. */
 export function createWorkerState(): WorkerRendererState {
   return {
     useWorker: isWorkerAvailable(),

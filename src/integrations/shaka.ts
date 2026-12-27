@@ -92,7 +92,5 @@ export function attachBitSubToShaka(player: ShakaPlayerLike, options: BitSubShak
   }
 }
 
-/** Shared attach options and controller types. */
 export type { AttachBitSubOptions, BitSubController, BitSubSourceOptions, BitSubRenderer } from './shared'
-/** Attach or construct a libbitsub controller. */
 export { attachBitSub, createBitSubRenderer } from './shared'

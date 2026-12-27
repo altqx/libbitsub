@@ -1,7 +1,3 @@
-/**
- * Pixel comparison helpers for visual-regression / golden-image tests.
- */
-
 export type RgbaPixels = {
   data: Uint8ClampedArray | Uint8Array
   width: number
@@ -29,7 +25,6 @@ export function createImageData(width: number, height: number, fill?: [number, n
 }
 
 export function fingerprintRgba(data: ArrayLike<number>): string {
-  // FNV-1a 32-bit — stable across runtimes, easy to embed in goldens.
   let hash = 0x811c9dc5
   for (let i = 0; i < data.length; i += 1) {
     hash ^= data[i]!
@@ -69,10 +64,6 @@ export function diffPixels(actual: RgbaPixels, expected: RgbaPixels): PixelDiffS
   }
 }
 
-/**
- * Compare two RGBA buffers with a per-channel tolerance.
- * GPU backends may introduce 1-level rounding differences after premultiply.
- */
 export function assertPixelsMatch(
   actual: RgbaPixels,
   expected: RgbaPixels,
@@ -89,7 +80,6 @@ export function assertPixelsMatch(
   }
 }
 
-/** Sample a single pixel (x,y) as [r,g,b,a]. */
 export function samplePixel(pixels: RgbaPixels, x: number, y: number): [number, number, number, number] {
   const index = (y * pixels.width + x) * 4
   return [

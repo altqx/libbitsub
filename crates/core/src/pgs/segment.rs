@@ -1,5 +1,3 @@
-//! PGS segment types and identifiers.
-
 /// Segment type identifiers as defined in the PGS specification.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

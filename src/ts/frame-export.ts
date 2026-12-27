@@ -157,7 +157,6 @@ function normalizeRenderedFrame(
   return renderFrameData(frame, options)
 }
 
-/** Default output area limit, matching the per-frame limit of the parsers. */
 const DEFAULT_MAX_EXPORT_PIXELS = 16_777_216
 
 function copyExactBoundsComposition(src: Uint8ClampedArray, totalPixels: number): Uint8ClampedArray<ArrayBuffer> {
@@ -287,8 +286,6 @@ export function renderFrameData(
   const offsetY = crop === 'screen' ? 0 : (bounds?.y ?? 0)
   const targetWidth = Math.max(1, crop === 'screen' ? frame.width : (bounds?.width ?? 1))
   const targetHeight = Math.max(1, crop === 'screen' ? frame.height : (bounds?.height ?? 1))
-  // Sparse or far-apart compositions can describe a huge rectangle from few
-  // source pixels, so check the output size before allocating it.
   const maxPixels = options.maxPixels ?? DEFAULT_MAX_EXPORT_PIXELS
   if (
     !Number.isSafeInteger(targetWidth) ||
@@ -298,7 +295,6 @@ export function renderFrameData(
     throw new RangeError(`Subtitle frame export of ${targetWidth}x${targetHeight} exceeds the ${maxPixels} pixel limit`)
   }
 
-  // Fast path: single composition matching the exact output dimensions (common for crop: 'bounds').
   if (frame.compositionData.length === 1) {
     const comp = frame.compositionData[0]
     const src = comp.pixelData.data

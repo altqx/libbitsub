@@ -54,6 +54,68 @@ const DEFAULT_DISPLAY_SETTINGS: SubtitleDisplaySettings = {
   opacity: 1.0
 }
 
+interface ControlledRuntimeProps {
+  displaySettings: Partial<SubtitleDisplaySettings> | undefined
+  timeOffset: number | undefined
+  cacheLimit: number | undefined
+  prefetchWindow: UseBitSubOptions['prefetchWindow']
+  debug: boolean | undefined
+}
+
+function snapshotControlledProps(options?: UseBitSubOptions | null): ControlledRuntimeProps {
+  return {
+    displaySettings: options?.displaySettings ? { ...options.displaySettings } : undefined,
+    timeOffset: options?.timeOffset,
+    cacheLimit: options?.cacheLimit,
+    prefetchWindow: options?.prefetchWindow ? { ...options.prefetchWindow } : undefined,
+    debug: options?.debug
+  }
+}
+
+function buildDisplaySettingsPatch(
+  prev: Partial<SubtitleDisplaySettings> | undefined,
+  next: Partial<SubtitleDisplaySettings>
+): Partial<SubtitleDisplaySettings> {
+  if (!prev) return next
+
+  const patch: Partial<SubtitleDisplaySettings> = { ...next }
+  if (prev.scale !== undefined && next.scale === undefined) patch.scale = DEFAULT_DISPLAY_SETTINGS.scale
+  if (prev.aspectMode !== undefined && next.aspectMode === undefined) {
+    patch.aspectMode = DEFAULT_DISPLAY_SETTINGS.aspectMode
+  }
+  if (prev.verticalOffset !== undefined && next.verticalOffset === undefined) {
+    patch.verticalOffset = DEFAULT_DISPLAY_SETTINGS.verticalOffset
+  }
+  if (prev.horizontalOffset !== undefined && next.horizontalOffset === undefined) {
+    patch.horizontalOffset = DEFAULT_DISPLAY_SETTINGS.horizontalOffset
+  }
+  if (prev.horizontalAlign !== undefined && next.horizontalAlign === undefined) {
+    patch.horizontalAlign = DEFAULT_DISPLAY_SETTINGS.horizontalAlign
+  }
+  if (prev.bottomPadding !== undefined && next.bottomPadding === undefined) {
+    patch.bottomPadding = DEFAULT_DISPLAY_SETTINGS.bottomPadding
+  }
+  if (prev.safeArea !== undefined && next.safeArea === undefined) patch.safeArea = DEFAULT_DISPLAY_SETTINGS.safeArea
+  if (prev.opacity !== undefined && next.opacity === undefined) patch.opacity = DEFAULT_DISPLAY_SETTINGS.opacity
+  return patch
+}
+
+function syncControlledProp<Target, Value>(
+  target: Target | null | undefined,
+  prev: Value | undefined,
+  next: Value | undefined,
+  apply: (target: Target, value: Value, prev: Value | undefined) => void,
+  reset: (target: Target) => void
+): Value | undefined {
+  if (!target) return next
+  if (next !== undefined) {
+    apply(target, next, prev)
+  } else if (prev !== undefined) {
+    reset(target)
+  }
+  return next
+}
+
 /**
  * Bind a libbitsub renderer to a video element ref for the lifetime of the source.
  * Cleans up automatically on unmount or when the source identity changes.
@@ -87,19 +149,13 @@ export function useBitSub(
   onWebGPUFallbackRef.current = options?.onWebGPUFallback
   onWebGL2FallbackRef.current = options?.onWebGL2Fallback
 
-  // Track previous controlled values so removing a prop restores defaults without clobbering uncontrolled imperative calls.
-  const prevDisplaySettingsRef = useRef<Partial<SubtitleDisplaySettings> | undefined>(undefined)
-  const prevTimeOffsetRef = useRef<number | undefined>(undefined)
-  const prevCacheLimitRef = useRef<number | undefined>(undefined)
-  const prevHasPrefetchRef = useRef<boolean>(false)
-  const prevDebugRef = useRef<boolean | undefined>(undefined)
+  const controlledPropsRef = useRef<ControlledRuntimeProps>(snapshotControlledProps())
 
   const hasOptions = options !== null
   const enabled = options?.enabled !== false
   const container = options?.container
   const canvas = options?.canvas
 
-  // Structural / source-identity dependencies (no JSON.stringify, reference identity for ArrayBuffers)
   const subUrl = options?.subUrl
   const idxUrl = options?.idxUrl
   const fileName = options?.fileName
@@ -114,7 +170,6 @@ export function useBitSub(
   const rangeRequests = options?.rangeRequests
   const maxSubtitleBytes = options?.maxSubtitleBytes
 
-  // Runtime-mutable options applied in-place via lightweight effects below
   const displaySettings = options?.displaySettings
   const dsScale = displaySettings?.scale
   const dsAspectMode = displaySettings?.aspectMode
@@ -174,14 +229,7 @@ export function useBitSub(
       const next = attachBitSub(video, attachOptions)
       controllerRef.current = next
       setController(next)
-      // Synchronize controlled-prop trackers with what the new renderer was initialized with.
-      prevDisplaySettingsRef.current = currentOptions.displaySettings
-        ? { ...currentOptions.displaySettings }
-        : undefined
-      prevTimeOffsetRef.current = currentOptions.timeOffset
-      prevCacheLimitRef.current = currentOptions.cacheLimit
-      prevHasPrefetchRef.current = currentOptions.prefetchWindow !== undefined
-      prevDebugRef.current = currentOptions.debug
+      controlledPropsRef.current = snapshotControlledProps(currentOptions)
       return () => {
         next.dispose()
         if (controllerRef.current === next) {
@@ -218,27 +266,14 @@ export function useBitSub(
   ])
 
   useEffect(() => {
-    const ctrl = controllerRef.current
-    const prev = prevDisplaySettingsRef.current
     const nextSettings = optionsRef.current?.displaySettings
-    prevDisplaySettingsRef.current = nextSettings ? { ...nextSettings } : undefined
-    if (!ctrl) return
-
-    if (nextSettings) {
-      // If any previously controlled field was removed (now undefined), restore its default.
-      let patch: Partial<SubtitleDisplaySettings> = nextSettings
-      if (prev) {
-        for (const key of Object.keys(prev) as (keyof SubtitleDisplaySettings)[]) {
-          if (prev[key] !== undefined && nextSettings[key] === undefined) {
-            if (patch === nextSettings) patch = { ...nextSettings }
-            ;(patch as Record<string, unknown>)[key] = DEFAULT_DISPLAY_SETTINGS[key]
-          }
-        }
-      }
-      ctrl.setDisplaySettings(patch)
-    } else if (prev !== undefined) {
-      ctrl.resetDisplaySettings()
-    }
+    controlledPropsRef.current.displaySettings = syncControlledProp(
+      controllerRef.current,
+      controlledPropsRef.current.displaySettings,
+      nextSettings ? { ...nextSettings } : undefined,
+      (ctrl, next, prev) => ctrl.setDisplaySettings(buildDisplaySettingsPatch(prev, next)),
+      (ctrl) => ctrl.resetDisplaySettings()
+    )
   }, [
     hasDisplaySettings,
     dsScale,
@@ -252,52 +287,48 @@ export function useBitSub(
   ])
 
   useEffect(() => {
-    const prev = prevTimeOffsetRef.current
-    prevTimeOffsetRef.current = timeOffset
-    const renderer = controllerRef.current?.renderer
-    if (!renderer) return
-    if (timeOffset !== undefined) {
-      renderer.timeOffset = timeOffset
-    } else if (prev !== undefined) {
-      renderer.timeOffset = 0
-    }
+    controlledPropsRef.current.timeOffset = syncControlledProp(
+      controllerRef.current?.renderer,
+      controlledPropsRef.current.timeOffset,
+      timeOffset,
+      (renderer, next) => {
+        renderer.timeOffset = next
+      },
+      (renderer) => {
+        renderer.timeOffset = 0
+      }
+    )
   }, [timeOffset])
 
   useEffect(() => {
-    const prev = prevCacheLimitRef.current
-    prevCacheLimitRef.current = cacheLimit
-    const renderer = controllerRef.current?.renderer
-    if (!renderer) return
-    if (cacheLimit !== undefined) {
-      renderer.setCacheLimit(cacheLimit)
-    } else if (prev !== undefined) {
-      renderer.setCacheLimit(24)
-    }
+    controlledPropsRef.current.cacheLimit = syncControlledProp(
+      controllerRef.current?.renderer,
+      controlledPropsRef.current.cacheLimit,
+      cacheLimit,
+      (renderer, next) => renderer.setCacheLimit(next),
+      (renderer) => renderer.setCacheLimit(24)
+    )
   }, [cacheLimit])
 
   useEffect(() => {
-    const prevHad = prevHasPrefetchRef.current
-    prevHasPrefetchRef.current = hasPrefetchWindow
-    const renderer = controllerRef.current?.renderer
-    if (!renderer) return
     const nextPrefetch = optionsRef.current?.prefetchWindow
-    if (nextPrefetch !== undefined) {
-      renderer.setPrefetchWindow(nextPrefetch)
-    } else if (prevHad) {
-      renderer.setPrefetchWindow(undefined)
-    }
+    controlledPropsRef.current.prefetchWindow = syncControlledProp(
+      controllerRef.current?.renderer,
+      controlledPropsRef.current.prefetchWindow,
+      nextPrefetch ? { ...nextPrefetch } : undefined,
+      (renderer, next) => renderer.setPrefetchWindow(next),
+      (renderer) => renderer.setPrefetchWindow(undefined)
+    )
   }, [hasPrefetchWindow, prefetchBefore, prefetchAfter])
 
   useEffect(() => {
-    const prev = prevDebugRef.current
-    prevDebugRef.current = debug
-    const renderer = controllerRef.current?.renderer
-    if (!renderer) return
-    if (debug !== undefined) {
-      renderer.setDebug(debug)
-    } else if (prev !== undefined) {
-      renderer.setDebug(false)
-    }
+    controlledPropsRef.current.debug = syncControlledProp(
+      controllerRef.current?.renderer,
+      controlledPropsRef.current.debug,
+      debug,
+      (renderer, next) => renderer.setDebug(next),
+      (renderer) => renderer.setDebug(false)
+    )
   }, [debug])
 
   return { controller, error }
@@ -323,9 +354,6 @@ export function BitSubOverlay(props: BitSubOverlayProps): ReactElement | null {
   return <span className={className} style={{ display: 'none', ...style }} aria-hidden='true' />
 }
 
-/** Shared attach options and controller types. */
 export type { AttachBitSubOptions, BitSubController, BitSubSourceOptions, BitSubRenderer } from './shared'
-/** Attach or construct a libbitsub controller. */
 export { attachBitSub, createBitSubRenderer } from './shared'
-/** Runtime overlay display settings. */
 export type { SubtitleDisplaySettings }

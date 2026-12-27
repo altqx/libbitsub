@@ -20,7 +20,7 @@
  * ```
  */
 
-import { attachBitSub, type AttachBitSubOptions, type BitSubController, type BitSubSourceOptions } from './shared'
+import { attachBitSub, type AttachBitSubOptions, type BitSubController } from './shared'
 
 /** Minimal hls.js surface used by the adapter. */
 export interface HlsLike {
@@ -48,8 +48,12 @@ function eventName(hls: HlsLike, key: 'MEDIA_ATTACHED' | 'MEDIA_DETACHED' | 'DES
   return hls.Events?.[key] ?? fallback
 }
 
-function hasSubtitleSource(source: BitSubSourceOptions): boolean {
-  return Boolean(source.subUrl || source.subContent || source.idxUrl || source.idxContent || source.fileName)
+function assertHlsVideo(media: HTMLMediaElement | null): HTMLVideoElement | null {
+  if (!media) return null
+  if (!(media instanceof HTMLVideoElement)) {
+    throw new Error('libbitsub hls.js adapter requires hls.media to be an HTMLVideoElement')
+  }
+  return media
 }
 
 /**
@@ -57,44 +61,16 @@ function hasSubtitleSource(source: BitSubSourceOptions): boolean {
  * Binds to `hls.media` and re-attaches on MEDIA_ATTACHED when event APIs exist.
  */
 export function attachBitSubToHls(hls: HlsLike, options: BitSubHlsOptions = {}): BitSubHlsHandle {
-  const initialMedia = hls.media
-  if (initialMedia && !(initialMedia instanceof HTMLVideoElement)) {
-    throw new Error('libbitsub hls.js adapter requires hls.media to be an HTMLVideoElement')
-  }
-
-  // Allow constructing before attachMedia(); load waits until a video is available.
-  const placeholderVideo = initialMedia instanceof HTMLVideoElement ? initialMedia : document.createElement('video')
-  const { autoLoad: initialAutoLoad = true, ...initialSource } = options
-  let lastSource: BitSubSourceOptions = { ...initialSource }
-  let autoLoad = initialAutoLoad
-
-  const controller = attachBitSub(placeholderVideo, {
-    ...initialSource,
-    autoLoad: initialMedia instanceof HTMLVideoElement ? initialAutoLoad : false
-  })
+  const controller = attachBitSub(assertHlsVideo(hls.media), options)
 
   const bindMedia = (media: HTMLMediaElement | null): void => {
     if (controller.disposed) return
-    if (media && !(media instanceof HTMLVideoElement)) {
-      throw new Error('libbitsub hls.js adapter requires hls.media to be an HTMLVideoElement')
-    }
-
-    if (!media) {
-      controller.setVideo(null)
-      return
-    }
-
-    // setVideo reloads the last source when present; otherwise load explicitly if autoLoad.
-    const needsExplicitLoad = autoLoad && hasSubtitleSource(lastSource) && controller.renderer === null
-    controller.setVideo(media)
-    if (needsExplicitLoad && controller.renderer === null && hasSubtitleSource(lastSource)) {
-      controller.load(lastSource)
-    }
+    controller.setVideo(assertHlsVideo(media))
   }
 
   const onMediaAttached = (): void => bindMedia(hls.media)
   const onMediaDetached = (): void => {
-    if (!controller.disposed) controller.clear()
+    if (!controller.disposed) controller.setVideo(null)
   }
   const onDestroying = (): void => dispose()
 
@@ -105,10 +81,6 @@ export function attachBitSubToHls(hls: HlsLike, options: BitSubHlsOptions = {}):
   hls.on?.(mediaAttached, onMediaAttached)
   hls.on?.(mediaDetached, onMediaDetached)
   hls.on?.(destroying, onDestroying)
-
-  if (initialMedia instanceof HTMLVideoElement) {
-    bindMedia(initialMedia)
-  }
 
   const dispose = (): void => {
     hls.off?.(mediaAttached, onMediaAttached)
@@ -129,22 +101,21 @@ export function attachBitSubToHls(hls: HlsLike, options: BitSubHlsOptions = {}):
       return controller.disposed
     },
     load: (source) => {
-      lastSource = { ...source }
-      autoLoad = true
-      if (!(controller.video instanceof HTMLVideoElement) || controller.video === placeholderVideo) {
-        const media = hls.media
-        if (media instanceof HTMLVideoElement) {
+      if (controller.disposed) {
+        throw new Error('BitSubController has been disposed')
+      }
+      const media = hls.media
+      if (media instanceof HTMLVideoElement) {
+        if (controller.video !== media) {
+          controller.clear()
           controller.setVideo(media)
-        } else {
-          throw new Error('libbitsub hls.js adapter: call hls.attachMedia(video) before load()')
         }
+      } else if (!controller.video) {
+        throw new Error('libbitsub hls.js adapter: call hls.attachMedia(video) before load()')
       }
       return controller.load(source)
     },
-    clear: () => {
-      autoLoad = false
-      controller.clear()
-    },
+    clear: () => controller.clear(),
     dispose,
     getDisplaySettings: () => controller.getDisplaySettings(),
     setDisplaySettings: (settings) => controller.setDisplaySettings(settings),
@@ -154,7 +125,5 @@ export function attachBitSubToHls(hls: HlsLike, options: BitSubHlsOptions = {}):
   }
 }
 
-/** Shared attach options and controller types. */
 export type { AttachBitSubOptions, BitSubController, BitSubSourceOptions, BitSubRenderer } from './shared'
-/** Attach or construct a libbitsub controller. */
 export { attachBitSub, createBitSubRenderer } from './shared'

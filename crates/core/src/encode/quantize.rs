@@ -58,14 +58,8 @@ pub struct ColconSegment {
     pub alpha_values: [u8; 4],
 }
 
-// ---------------------------------------------------------------------------
-// Fast Open-Addressed Hash Tables (Golden-Ratio Multiplicative Hashing)
-// ---------------------------------------------------------------------------
-
 const GOLDEN_RATIO_32: u32 = 0x9E37_79B1;
 
-/// Open-addressed map from packed big-endian RGBA `u32` (never `0` since `a > 0`) to `u32`.
-/// Used first as a pixel-count histogram and then reused in-place as a `color -> palette_idx` LUT.
 struct RgbaColorMap {
     keys: Vec<u32>,
     vals: Vec<u32>,
@@ -74,18 +68,40 @@ struct RgbaColorMap {
     shift: u32,
 }
 
+struct RgbaPaletteLut(RgbaColorMap);
+
 impl RgbaColorMap {
+    const EMPTY_SLOT_KEY: u32 = 0;
+
+    #[inline]
+    fn pack_visible_key(rgba: [u8; 4]) -> u32 {
+        debug_assert!(rgba[3] != 0);
+        let key = u32::from_be_bytes(rgba);
+        debug_assert!(key != Self::EMPTY_SLOT_KEY);
+        key
+    }
+
     fn with_capacity_hint(expected_unique: usize) -> Self {
         let cap = (expected_unique.saturating_mul(2))
             .next_power_of_two()
             .clamp(16, 1 << 22);
         Self {
-            keys: vec![0u32; cap],
+            keys: vec![Self::EMPTY_SLOT_KEY; cap],
             vals: vec![0u32; cap],
             len: 0,
             mask: cap - 1,
             shift: 32 - cap.trailing_zeros(),
         }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     #[inline]
@@ -98,15 +114,15 @@ impl RgbaColorMap {
         let new_cap = (self.keys.len() * 2).max(16);
         let new_mask = new_cap - 1;
         let new_shift = 32 - new_cap.trailing_zeros();
-        let mut new_keys = vec![0u32; new_cap];
+        let mut new_keys = vec![Self::EMPTY_SLOT_KEY; new_cap];
         let mut new_vals = vec![0u32; new_cap];
 
         for (&k, &v) in self.keys.iter().zip(self.vals.iter()) {
-            if k == 0 {
+            if k == Self::EMPTY_SLOT_KEY {
                 continue;
             }
             let mut slot = (k.wrapping_mul(GOLDEN_RATIO_32) >> new_shift) as usize;
-            while new_keys[slot] != 0 {
+            while new_keys[slot] != Self::EMPTY_SLOT_KEY {
                 slot = (slot + 1) & new_mask;
             }
             new_keys[slot] = k;
@@ -120,8 +136,8 @@ impl RgbaColorMap {
     }
 
     #[inline]
-    fn add_count(&mut self, key: u32, delta: u32) {
-        debug_assert!(key != 0);
+    fn increment_visible_color(&mut self, key: u32, delta: u32) {
+        debug_assert!(key != Self::EMPTY_SLOT_KEY);
         if (self.len + 1) * 2 > self.keys.len() {
             self.grow();
         }
@@ -132,7 +148,7 @@ impl RgbaColorMap {
                 self.vals[slot] = self.vals[slot].saturating_add(delta);
                 return;
             }
-            if k == 0 {
+            if k == Self::EMPTY_SLOT_KEY {
                 self.keys[slot] = key;
                 self.vals[slot] = delta;
                 self.len += 1;
@@ -142,31 +158,67 @@ impl RgbaColorMap {
         }
     }
 
+    fn iter_counts(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.keys
+            .iter()
+            .copied()
+            .zip(self.vals.iter().copied())
+            .filter(|&(k, _)| k != Self::EMPTY_SLOT_KEY)
+    }
+
     #[inline]
-    fn set_existing(&mut self, key: u32, val: u32) {
-        debug_assert!(key != 0);
+    fn assign_palette_index(&mut self, key: u32, palette_index: u8) {
+        debug_assert!(key != Self::EMPTY_SLOT_KEY);
         let mut slot = self.hash_slot(key);
         loop {
             let k = self.keys[slot];
             if k == key {
-                self.vals[slot] = val;
+                self.vals[slot] = palette_index as u32;
                 return;
             }
-            debug_assert!(k != 0, "key must exist in RgbaColorMap");
+            debug_assert!(k != Self::EMPTY_SLOT_KEY, "key must exist in RgbaColorMap");
             slot = (slot + 1) & self.mask;
         }
     }
 
+    fn into_sorted_palette_lut(mut self, palette: &mut Vec<[u8; 4]>) -> RgbaPaletteLut {
+        let mut keys = Vec::with_capacity(self.len);
+        for &k in &self.keys {
+            if k != Self::EMPTY_SLOT_KEY {
+                keys.push(k);
+            }
+        }
+        keys.sort_unstable();
+        for key in keys {
+            let idx = palette.len() as u8;
+            palette.push(key.to_be_bytes());
+            self.assign_palette_index(key, idx);
+        }
+        RgbaPaletteLut(self)
+    }
+
+    fn into_mapped_palette_lut(
+        mut self,
+        mut map_key: impl FnMut(u32) -> u8,
+    ) -> RgbaPaletteLut {
+        for (&k, v) in self.keys.iter().zip(self.vals.iter_mut()) {
+            if k != Self::EMPTY_SLOT_KEY {
+                *v = map_key(k) as u32;
+            }
+        }
+        RgbaPaletteLut(self)
+    }
+
     #[inline]
-    fn get(&self, key: u32) -> u32 {
-        debug_assert!(key != 0);
+    fn palette_index_of(&self, key: u32) -> u8 {
+        debug_assert!(key != Self::EMPTY_SLOT_KEY);
         let mut slot = self.hash_slot(key);
         loop {
             let k = self.keys[slot];
             if k == key {
-                return self.vals[slot];
+                return self.vals[slot] as u8;
             }
-            if k == 0 {
+            if k == Self::EMPTY_SLOT_KEY {
                 return 0;
             }
             slot = (slot + 1) & self.mask;
@@ -174,8 +226,8 @@ impl RgbaColorMap {
     }
 
     #[inline]
-    fn get_or_insert_with(&mut self, key: u32, f: impl FnOnce() -> u8) -> u8 {
-        debug_assert!(key != 0);
+    fn get_or_insert_palette_index(&mut self, key: u32, f: impl FnOnce() -> u8) -> u8 {
+        debug_assert!(key != Self::EMPTY_SLOT_KEY);
         if (self.len + 1) * 2 > self.keys.len() {
             self.grow();
         }
@@ -185,7 +237,7 @@ impl RgbaColorMap {
             if k == key {
                 return self.vals[slot] as u8;
             }
-            if k == 0 {
+            if k == Self::EMPTY_SLOT_KEY {
                 let v = f();
                 self.keys[slot] = key;
                 self.vals[slot] = v as u32;
@@ -197,7 +249,22 @@ impl RgbaColorMap {
     }
 }
 
-/// Open-addressed map from 24-bit packed RGB `u32` (`0..0x0100_0000`, sentinel `u32::MAX`) to `u64` weight.
+impl RgbaPaletteLut {
+    fn with_capacity_hint(expected_unique: usize) -> Self {
+        Self(RgbaColorMap::with_capacity_hint(expected_unique))
+    }
+
+    #[inline]
+    fn palette_index_of(&self, key: u32) -> u8 {
+        self.0.palette_index_of(key)
+    }
+
+    #[inline]
+    fn get_or_insert_palette_index(&mut self, key: u32, f: impl FnOnce() -> u8) -> u8 {
+        self.0.get_or_insert_palette_index(key, f)
+    }
+}
+
 struct RgbWeightMap {
     keys: Vec<u32>,
     vals: Vec<u64>,
@@ -287,18 +354,12 @@ impl RgbWeightMap {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Zero-Division Premultiplied-Alpha Metric & Exact 4D KD-Tree Palette Matcher
-// ---------------------------------------------------------------------------
-
-/// Exact rounded premultiplied channel `round(c * a / 255)` using shift+add (zero divisions).
 #[inline]
 fn premul_channel(c: u8, a: u8) -> i16 {
     let prod = c as u32 * a as u32 + 128;
     ((prod + (prod >> 8)) >> 8) as i16
 }
 
-/// Premultiplied 4D coordinates `[pr, pg, pb, a]` in `0..=255`.
 #[inline]
 fn premul_rgba(px: [u8; 4]) -> [i16; 4] {
     let a = px[3];
@@ -310,7 +371,6 @@ fn premul_rgba(px: [u8; 4]) -> [i16; 4] {
     ]
 }
 
-/// Premultiplied 4D weighted squared distance `2*(dr² + dg² + db²) + 3*da²` (fits in `u32`, max 585,225).
 #[inline]
 fn premul_dist_sq(p: [i16; 4], q: [i16; 4]) -> u32 {
     let dr = (p[0] - q[0]) as i32;
@@ -338,17 +398,67 @@ struct PremulEntry {
 struct KdNode {
     min: [i16; 4],
     max: [i16; 4],
-    /// For leaf: entry count (`1..=255`). For internal node: `0`.
-    count: u8,
-    /// For leaf: start index in `entries`. For internal: right child index in `nodes` (left is `idx + 1`).
-    child_or_start: u16,
+    entry_count: u8,
+    right_child_or_start: u16,
+}
+
+impl KdNode {
+    const INTERNAL_NODE_MARKER: u8 = 0;
+
+    #[inline]
+    fn leaf(min: [i16; 4], max: [i16; 4], start: usize, count: usize) -> Self {
+        debug_assert!(count > 0 && count <= u8::MAX as usize);
+        Self {
+            min,
+            max,
+            entry_count: count as u8,
+            right_child_or_start: start as u16,
+        }
+    }
+
+    #[inline]
+    fn internal(min: [i16; 4], max: [i16; 4], right_child: u16) -> Self {
+        Self {
+            min,
+            max,
+            entry_count: Self::INTERNAL_NODE_MARKER,
+            right_child_or_start: right_child,
+        }
+    }
+
+    #[inline]
+    fn set_right_child(&mut self, right_child: u16) {
+        debug_assert!(!self.is_leaf());
+        self.right_child_or_start = right_child;
+    }
+
+    #[inline]
+    fn is_leaf(&self) -> bool {
+        self.entry_count != Self::INTERNAL_NODE_MARKER
+    }
+
+    #[inline]
+    fn palette_range(&self) -> std::ops::Range<usize> {
+        debug_assert!(self.is_leaf());
+        let start = self.right_child_or_start as usize;
+        start..start + self.entry_count as usize
+    }
+
+    #[inline]
+    fn left_child_index(node_index: u16) -> u16 {
+        node_index + 1
+    }
+
+    #[inline]
+    fn right_child_index(&self) -> u16 {
+        debug_assert!(!self.is_leaf());
+        self.right_child_or_start
+    }
 }
 
 const KD_LEAF_MAX: usize = 8;
 const KD_LINEAR_THRESHOLD: usize = 16;
 
-/// Exact lower-bound premultiplied squared distance from `q` to any point inside the 4D AABB `[min, max]`.
-/// Branchless min/max formulation avoids unpredictable branches inside KD-tree traversal.
 #[inline]
 fn box_dist_sq(q: [i16; 4], min: [i16; 4], max: [i16; 4]) -> u32 {
     let dr = (min[0] - q[0]).max(0).max(q[0] - max[0]) as i32;
@@ -358,9 +468,6 @@ fn box_dist_sq(q: [i16; 4], min: [i16; 4], max: [i16; 4]) -> u32 {
     (2 * (dr * dr + dg * dg + db * db) + 3 * da * da) as u32
 }
 
-/// Exact nearest-palette matcher in premultiplied 4D RGBA space with deterministic lowest-index
-/// tie-breaking. Uses linear scan for small palettes (`<= 16`) and a cache-resident flat 4D
-/// AABB KD-tree for larger palettes (`17..=256`).
 struct PaletteMatcher {
     entries: Vec<PremulEntry>,
     coords_by_idx: Vec<[i16; 4]>,
@@ -422,12 +529,7 @@ impl PaletteMatcher {
         }
 
         if count <= KD_LEAF_MAX {
-            nodes.push(KdNode {
-                min: min_v,
-                max: max_v,
-                count: count as u8,
-                child_or_start: start as u16,
-            });
+            nodes.push(KdNode::leaf(min_v, max_v, start, count));
             return node_idx;
         }
 
@@ -447,28 +549,18 @@ impl PaletteMatcher {
         }
 
         if best_range == 0 {
-            nodes.push(KdNode {
-                min: min_v,
-                max: max_v,
-                count: count as u8,
-                child_or_start: start as u16,
-            });
+            nodes.push(KdNode::leaf(min_v, max_v, start, count));
             return node_idx;
         }
 
         entries[start..end].sort_unstable_by_key(|e| (e.coords[best_axis], e.idx));
         let mid = start + count / 2;
 
-        // Reserve slot for this internal node; left child is placed immediately at node_idx + 1.
-        nodes.push(KdNode {
-            min: min_v,
-            max: max_v,
-            count: 0,
-            child_or_start: 0,
-        });
-        Self::build_node(entries, nodes, start, mid);
+        nodes.push(KdNode::internal(min_v, max_v, 0));
+        let _left_idx = Self::build_node(entries, nodes, start, mid);
+        debug_assert_eq!(_left_idx, KdNode::left_child_index(node_idx));
         let right_idx = Self::build_node(entries, nodes, mid, end);
-        nodes[node_idx as usize].child_or_start = right_idx;
+        nodes[node_idx as usize].set_right_child(right_idx);
         node_idx
     }
 
@@ -477,8 +569,6 @@ impl PaletteMatcher {
         self.nearest_with_hint(px, 0)
     }
 
-    /// Exact nearest palette entry, seeded with `hint` (a previously matched index) so
-    /// spatially coherent scanline pixels start with a tight upper bound at the KD-tree root.
     #[inline]
     fn nearest_with_hint(&self, px: [u8; 4], hint: u8) -> u8 {
         if px[3] == 0 || self.entries.is_empty() {
@@ -518,7 +608,6 @@ impl PaletteMatcher {
         let mut best_idx = h_idx;
         let mut best_dist = premul_dist_sq(q, self.coords_by_idx[h_idx as usize]);
 
-        // Iterative DFS stack: (node_index, lower_bound_dist_sq).
         let mut stack = [(0u16, 0u32); 32];
         let mut sp = 1usize;
         stack[0] = (0, 0);
@@ -532,10 +621,8 @@ impl PaletteMatcher {
 
             loop {
                 let node = self.nodes[node_idx as usize];
-                if node.count != 0 {
-                    let start = node.child_or_start as usize;
-                    let end = start + node.count as usize;
-                    for e in &self.entries[start..end] {
+                if node.is_leaf() {
+                    for e in &self.entries[node.palette_range()] {
                         let d = premul_dist_sq(q, e.coords);
                         if d < best_dist || (d == best_dist && e.idx < best_idx) {
                             best_dist = d;
@@ -545,8 +632,8 @@ impl PaletteMatcher {
                     break;
                 }
 
-                let left = node_idx + 1;
-                let right = node.child_or_start;
+                let left = KdNode::left_child_index(node_idx);
+                let right = node.right_child_index();
                 let nl = &self.nodes[left as usize];
                 let nr = &self.nodes[right as usize];
                 let dl = box_dist_sq(q, nl.min, nl.max);
@@ -572,10 +659,6 @@ impl PaletteMatcher {
         best_idx
     }
 }
-
-// ---------------------------------------------------------------------------
-// Deterministic Median-Cut (BinaryHeap + 256-Bucket Stable Counting Sort)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 struct WeightedRgba {
@@ -978,10 +1061,6 @@ fn median_cut_rgb(mut items: Vec<WeightedRgb>, target: usize) -> Vec<[u8; 3]> {
     centroids
 }
 
-// ---------------------------------------------------------------------------
-// Public Quantization & Mapping APIs
-// ---------------------------------------------------------------------------
-
 /// Quantize an unpremultiplied RGBA image (`width * height * 4` bytes) to at most `max_colors`
 /// palette entries (`2..=256`). Index `0` is ALWAYS `[0, 0, 0, 0]` (fully transparent).
 pub fn quantize_rgba(
@@ -1004,75 +1083,55 @@ pub fn quantize_rgba(
         };
     }
 
-    // Build exact color histogram using open-addressed u32 map + 1-entry run-length bypass.
     let mut hist = RgbaColorMap::with_capacity_hint(pixel_count.min(4096));
-    let mut last_key = 0u32;
+    let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
     let mut last_run = 0u32;
 
     for chunk in rgba.chunks_exact(4).take(pixel_count) {
         if chunk[3] == 0 {
             continue;
         }
-        let key = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let key = RgbaColorMap::pack_visible_key([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if key == last_key {
             last_run += 1;
         } else {
             if last_run > 0 {
-                hist.add_count(last_key, last_run);
+                hist.increment_visible_color(last_key, last_run);
             }
             last_key = key;
             last_run = 1;
         }
     }
     if last_run > 0 {
-        hist.add_count(last_key, last_run);
+        hist.increment_visible_color(last_key, last_run);
     }
 
-    let mut palette = Vec::with_capacity(max_colors.min(hist.len + 1));
+    let mut palette = Vec::with_capacity(max_colors.min(hist.len() + 1));
     palette.push([0, 0, 0, 0]);
 
-    if hist.len == 0 {
+    if hist.is_empty() {
         return QuantizedImage {
             indices: vec![0u8; pixel_count],
             palette,
         };
     }
 
-    if hist.len <= max_visible {
-        // Exact lossless fast path: sort unique BE u32 keys (= lexicographic [r, g, b, a]),
-        // write assigned palette indices back into the SAME open-addressed map!
-        let mut keys = Vec::with_capacity(hist.len);
-        for &k in &hist.keys {
-            if k != 0 {
-                keys.push(k);
-            }
-        }
-        keys.sort_unstable();
-        for key in keys {
-            let idx = palette.len() as u8;
-            palette.push(key.to_be_bytes());
-            hist.set_existing(key, idx as u32);
-        }
-
-        let indices = map_rgba_with_lookup_table(rgba, pixel_count, &hist);
+    if hist.len() <= max_visible {
+        let lut = hist.into_sorted_palette_lut(&mut palette);
+        let indices = map_rgba_with_lookup_table(rgba, pixel_count, &lut);
         return QuantizedImage { indices, palette };
     }
 
-    // 4D Median-Cut in RGBA space for visible pixels.
-    // `RgbaColorMap` uses a fixed deterministic multiplicative hash (no SipHash randomness),
-    // so iteration order is already 100% deterministic across runs and platforms.
-    let mut items = Vec::with_capacity(hist.len);
-    for (&k, &w) in hist.keys.iter().zip(hist.vals.iter()) {
-        if k != 0 {
-            let [r, g, b, a] = k.to_be_bytes();
-            items.push(WeightedRgba {
-                r,
-                g,
-                b,
-                a,
-                weight: w as u64,
-            });
-        }
+    let mut items = Vec::with_capacity(hist.len());
+    for (k, w) in hist.iter_counts() {
+        let [r, g, b, a] = k.to_be_bytes();
+        items.push(WeightedRgba {
+            r,
+            g,
+            b,
+            a,
+            weight: w as u64,
+        });
     }
     let visible_colors = median_cut_rgba(items, max_visible);
     palette.extend_from_slice(&visible_colors);
@@ -1080,20 +1139,14 @@ pub fn quantize_rgba(
     let indices = match dither {
         DitherMode::None => {
             let matcher = PaletteMatcher::new(&palette);
-            if hist.len.saturating_mul(3) <= pixel_count {
-                // Subtitle / blurred cue path: far fewer unique colors than pixels.
-                // Map every unique color ONCE and reuse `hist` as the lookup table.
+            if hist.len().saturating_mul(3) <= pixel_count {
                 let mut hint = 0u8;
-                for (k, v) in hist.keys.iter().zip(hist.vals.iter_mut()) {
-                    if *k != 0 {
-                        hint = matcher.nearest_with_hint(k.to_be_bytes(), hint);
-                        *v = hint as u32;
-                    }
-                }
-                map_rgba_with_lookup_table(rgba, pixel_count, &hist)
+                let lut = hist.into_mapped_palette_lut(|key| {
+                    hint = matcher.nearest_with_hint(key.to_be_bytes(), hint);
+                    hint
+                });
+                map_rgba_with_lookup_table(rgba, pixel_count, &lut)
             } else {
-                // High-entropy gradient path: drop multi-MB hash table immediately and map
-                // scanlines directly with L1/L2 direct-mapped cache + spatial hint!
                 drop(hist);
                 map_rgba_direct_cached(rgba, pixel_count, &matcher)
             }
@@ -1107,12 +1160,10 @@ pub fn quantize_rgba(
     QuantizedImage { indices, palette }
 }
 
-/// Direct scanline mapping for high-entropy gradients using a 16K L2-resident direct-mapped
-/// cache and spatial `last_idx` hint seeding into the 4D AABB KD-tree.
 fn map_rgba_direct_cached(rgba: &[u8], pixel_count: usize, matcher: &PaletteMatcher) -> Vec<u8> {
     let mut indices = vec![0u8; pixel_count];
-    let mut dm_cache = vec![(0u32, 0u8); 16384];
-    let mut last_key = 0u32;
+    let mut dm_cache = vec![(RgbaColorMap::EMPTY_SLOT_KEY, 0u8); 16384];
+    let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
     let mut last_idx = 0u8;
 
     for (dst, chunk) in indices.iter_mut().zip(rgba.chunks_exact(4).take(pixel_count)) {
@@ -1120,7 +1171,8 @@ fn map_rgba_direct_cached(rgba: &[u8], pixel_count: usize, matcher: &PaletteMatc
             *dst = 0;
             continue;
         }
-        let key = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let px = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        let key = RgbaColorMap::pack_visible_key(px);
         if key == last_key {
             *dst = last_idx;
             continue;
@@ -1130,7 +1182,7 @@ fn map_rgba_direct_cached(rgba: &[u8], pixel_count: usize, matcher: &PaletteMatc
         let idx = if entry.0 == key {
             entry.1
         } else {
-            let found = matcher.nearest_with_hint([chunk[0], chunk[1], chunk[2], chunk[3]], last_idx);
+            let found = matcher.nearest_with_hint(px, last_idx);
             dm_cache[slot] = (key, found);
             found
         };
@@ -1142,15 +1194,13 @@ fn map_rgba_direct_cached(rgba: &[u8], pixel_count: usize, matcher: &PaletteMatc
     indices
 }
 
-/// Fill output index buffer from an already-populated `RgbaColorMap` (`BE u32 -> palette_idx`)
-/// with a 1-entry register cache for horizontal runs.
 fn map_rgba_with_lookup_table(
     rgba: &[u8],
     pixel_count: usize,
-    lut: &RgbaColorMap,
+    lut: &RgbaPaletteLut,
 ) -> Vec<u8> {
     let mut indices = vec![0u8; pixel_count];
-    let mut last_key = 0u32;
+    let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
     let mut last_idx = 0u8;
 
     for (dst, chunk) in indices.iter_mut().zip(rgba.chunks_exact(4).take(pixel_count)) {
@@ -1158,11 +1208,11 @@ fn map_rgba_with_lookup_table(
             *dst = 0;
             continue;
         }
-        let key = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let key = RgbaColorMap::pack_visible_key([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if key == last_key {
             *dst = last_idx;
         } else {
-            let idx = lut.get(key) as u8;
+            let idx = lut.palette_index_of(key);
             last_key = key;
             last_idx = idx;
             *dst = idx;
@@ -1191,40 +1241,40 @@ pub fn map_rgba_to_palette(
             let mut indices = vec![0u8; pixel_count];
 
             if palette.len() <= 4 {
-                // Tiny palette (e.g., 4-color VobSub): 1-entry run cache + direct premul scan
-                // is faster than allocating and probing a hash table.
-                let mut last_key = 0u32;
+                let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
                 let mut last_idx = 0u8;
                 for (dst, chunk) in indices.iter_mut().zip(rgba.chunks_exact(4).take(pixel_count)) {
                     if chunk[3] == 0 {
                         *dst = 0;
                         continue;
                     }
-                    let key = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let px = [chunk[0], chunk[1], chunk[2], chunk[3]];
+                    let key = RgbaColorMap::pack_visible_key(px);
                     if key == last_key {
                         *dst = last_idx;
                     } else {
-                        let idx = matcher.nearest([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        let idx = matcher.nearest(px);
                         last_key = key;
                         last_idx = idx;
                         *dst = idx;
                     }
                 }
             } else {
-                let mut cache = RgbaColorMap::with_capacity_hint(pixel_count.min(2048));
-                let mut last_key = 0u32;
+                let mut cache = RgbaPaletteLut::with_capacity_hint(pixel_count.min(2048));
+                let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
                 let mut last_idx = 0u8;
                 for (dst, chunk) in indices.iter_mut().zip(rgba.chunks_exact(4).take(pixel_count)) {
                     if chunk[3] == 0 {
                         *dst = 0;
                         continue;
                     }
-                    let key = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let px = [chunk[0], chunk[1], chunk[2], chunk[3]];
+                    let key = RgbaColorMap::pack_visible_key(px);
                     if key == last_key {
                         *dst = last_idx;
                     } else {
-                        let px = [chunk[0], chunk[1], chunk[2], chunk[3]];
-                        let idx = cache.get_or_insert_with(key, || matcher.nearest_with_hint(px, last_idx));
+                        let idx = cache
+                            .get_or_insert_palette_index(key, || matcher.nearest_with_hint(px, last_idx));
                         last_key = key;
                         last_idx = idx;
                         *dst = idx;
@@ -1237,8 +1287,6 @@ pub fn map_rgba_to_palette(
     }
 }
 
-/// Fixed-point 2-row Floyd-Steinberg error diffusion (`scale = 16`, zero float/libm overhead)
-/// with a 4096-entry direct-mapped cache + 4D AABB KD-tree fallback.
 fn map_rgba_floyd_steinberg(
     rgba: &[u8],
     width: usize,
@@ -1255,15 +1303,12 @@ fn map_rgba_floyd_steinberg(
 
     let matcher = PaletteMatcher::new(palette);
 
-    // Direct-mapped 16384-entry cache: (BE RGBA key != 0, palette index).
-    let mut dm_cache = vec![(0u32, 0u8); 16384];
+    let mut dm_cache = vec![(RgbaColorMap::EMPTY_SLOT_KEY, 0u8); 16384];
     let mut last_idx = 0u8;
 
-    // Only keep two rows of fixed-point (x16) RGBA values in L1/L2 cache.
     let mut cur_row: Vec<[i32; 4]> = vec![[0; 4]; width];
     let mut next_row: Vec<[i32; 4]> = vec![[0; 4]; width];
 
-    // Initialize row 0
     for x in 0..width {
         let off = x * 4;
         cur_row[x] = [
@@ -1310,7 +1355,7 @@ fn map_rgba_floyd_steinberg(
             let idx = if px[3] == 0 {
                 0u8
             } else {
-                let key = u32::from_be_bytes(px);
+                let key = RgbaColorMap::pack_visible_key(px);
                 let slot = (key.wrapping_mul(GOLDEN_RATIO_32) >> 18) as usize;
                 let entry = dm_cache[slot];
                 if entry.0 == key {
@@ -1335,7 +1380,6 @@ fn map_rgba_floyd_steinberg(
                 continue;
             }
 
-            // (x + 1, y): 7/16
             if x + 1 < width && rgba[(i + 1) * 4 + 3] != 0 {
                 let n = &mut cur_row[x + 1];
                 n[0] = (n[0] + ((er * 7) >> 4)).clamp(0, MAX_FIXED);
@@ -1345,7 +1389,6 @@ fn map_rgba_floyd_steinberg(
             }
 
             if has_next {
-                // (x - 1, y + 1): 3/16
                 if x > 0 && rgba[next_row_off + (x - 1) * 4 + 3] != 0 {
                     let n = &mut next_row[x - 1];
                     n[0] = (n[0] + ((er * 3) >> 4)).clamp(0, MAX_FIXED);
@@ -1353,7 +1396,6 @@ fn map_rgba_floyd_steinberg(
                     n[2] = (n[2] + ((eb * 3) >> 4)).clamp(0, MAX_FIXED);
                     n[3] = (n[3] + ((ea * 3) >> 4)).clamp(0, MAX_FIXED);
                 }
-                // (x, y + 1): 5/16
                 if rgba[next_row_off + x * 4 + 3] != 0 {
                     let n = &mut next_row[x];
                     n[0] = (n[0] + ((er * 5) >> 4)).clamp(0, MAX_FIXED);
@@ -1361,7 +1403,6 @@ fn map_rgba_floyd_steinberg(
                     n[2] = (n[2] + ((eb * 5) >> 4)).clamp(0, MAX_FIXED);
                     n[3] = (n[3] + ((ea * 5) >> 4)).clamp(0, MAX_FIXED);
                 }
-                // (x + 1, y + 1): 1/16
                 if x + 1 < width && rgba[next_row_off + (x + 1) * 4 + 3] != 0 {
                     let n = &mut next_row[x + 1];
                     n[0] = (n[0] + (er >> 4)).clamp(0, MAX_FIXED);
@@ -1377,10 +1418,6 @@ fn map_rgba_floyd_steinberg(
 
     indices
 }
-
-// ---------------------------------------------------------------------------
-// VobSub Global 16-Color Palette & O(H × W) CHG_COLCON Solver
-// ---------------------------------------------------------------------------
 
 /// Derive an optimal 16-entry RGB global `.idx` palette across all cues in a VobSub/MKS track.
 /// Slot `0` is kept `[0, 0, 0]` (black, used for transparent background); slots `1..16` capture
@@ -1449,11 +1486,8 @@ pub(crate) fn build_global_vobsub_palette_iter<'a>(
         return out;
     }
 
-    // Reserve slot 0 for black `[0, 0, 0]` if present or background, fill slots 1..16 (up to 15 colors,
-    // or all 16 if `[0,0,0]` is not needed separately).
     let has_black = hist.contains_key(0);
     let target = if has_black { 16 } else { 15 };
-    // `RgbWeightMap` uses a fixed deterministic multiplicative hash (no SipHash randomness).
     let mut items = Vec::with_capacity(hist.len);
     for (&k, &w) in hist.keys.iter().zip(hist.vals.iter()) {
         if k != RgbWeightMap::EMPTY {
@@ -1504,7 +1538,6 @@ fn nearest_global_rgb(rgb: [u8; 3], global_palette: &[[u8; 3]; 16]) -> u8 {
     best_idx as u8
 }
 
-/// Tiny stack-allocated direct-mapped cache for `RGB -> global_palette_idx (0..16)`.
 struct RgbToGlobalCache<'a> {
     global_palette: &'a [[u8; 3]; 16],
     table: [(u32, u8); 256],
@@ -1563,8 +1596,6 @@ fn build_vobsub_pal4(
     p
 }
 
-/// Select the best 3 visible `(global_palette_idx, alpha4)` pairs from a 256-bin histogram
-/// indexed by `(gi << 4) | a4`. Fully deterministic tie-breaking matching `ba7d01c`.
 fn solve_3_visible_from_hist(
     hist: &[u64; 256],
     global_palette: &[[u8; 3]; 16],
@@ -1603,8 +1634,6 @@ fn solve_3_visible_from_hist(
         );
     }
 
-    // Run 4D Median-Cut on the quantized (RGB, alpha4*17) pairs to get 3 clusters, then snap
-    // each centroid to the nearest (global_palette_idx, alpha4).
     let mut items: Vec<WeightedRgba> = pairs
         .iter()
         .map(|&((gi, a4), w)| {
@@ -1630,7 +1659,6 @@ fn solve_3_visible_from_hist(
         }
     }
 
-    // Fill any remaining slots with highest-weight unselected pairs (deterministic tie-breaker).
     if chosen.len() < 3 {
         pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for (pair, _) in pairs {
@@ -1659,8 +1687,6 @@ fn solve_3_visible_from_hist(
     )
 }
 
-/// Evaluate total premultiplied squared quantization error of a 256-bin `(gi, a4)` histogram
-/// against a 4-entry VobSub RGBA palette in at most 256 iterations (O(1) per band).
 fn hist_error_for_pal4(
     hist: &[u64; 256],
     pal4: &[[u8; 4]; 4],
@@ -1710,7 +1736,6 @@ pub fn quantize_vobsub_cue(
     let h = height as usize;
     let mut rgb_cache = RgbToGlobalCache::new(global_palette);
 
-    // Fast path when CHG_COLCON is disabled or height < 2: single-pass total histogram only.
     if !allow_chg_colcon || h < 2 {
         let mut total_hist = [0u64; 256];
         for px in rgba.chunks_exact(4).take(w * h) {
@@ -1748,8 +1773,6 @@ pub fn quantize_vobsub_cue(
         };
     }
 
-    // Single pass over all pixels: build per-row `[u32; 256]` histograms and sum into `total_hist`.
-    // Eliminates the O(H² × W) pixel rescanning during CHG_COLCON band merging.
     let mut row_hists: Vec<[u32; 256]> = vec![[0u32; 256]; h];
     let mut row_has_ink = vec![false; h];
     let mut total_hist = [0u64; 256];
@@ -1793,7 +1816,6 @@ pub fn quantize_vobsub_cue(
         base_entries[3].1,
     ];
 
-    // Fast path: <=3 visible colors -> standard 4-color SPU.
     if distinct_pairs <= 3 {
         let pal4 = build_vobsub_pal4(global_palette, base_colors, base_alphas);
         let indices = map_rgba_to_palette(rgba, w, h, &pal4, dither);
@@ -1805,7 +1827,6 @@ pub fn quantize_vobsub_cue(
         };
     }
 
-    // Step 1: solve each non-empty row's preferred 3 visible colors from its 256-bin histogram.
     let mut row_palettes: Vec<([u8; 4], [u8; 4])> = vec![([0u8; 4], [0u8; 4]); h];
     let mut tmp_hist = [0u64; 256];
     for y in 0..h {
@@ -1823,7 +1844,6 @@ pub fn quantize_vobsub_cue(
         );
     }
 
-    // Step 2: merge contiguous non-empty rows incrementally via O(256) histogram addition.
     struct RawBand {
         start_row: usize,
         end_row: usize,
@@ -1900,12 +1920,10 @@ pub fn quantize_vobsub_cue(
         y = end + 1;
     }
 
-    // Check if bands actually differ from base palette and stay within a sensible count (<= 16).
     let differs = bands
         .iter()
         .any(|b| b.colors != base_colors || b.alphas != base_alphas);
     if !differs || bands.len() <= 1 || bands.len() > 16 {
-        // Also check horizontal split (left vs right) on a single band when distinct_pairs > 3.
         if bands.len() == 1 && w >= 4 {
             if let Some(hsplit) = try_horizontal_colcon_split(
                 rgba,
@@ -1933,8 +1951,6 @@ pub fn quantize_vobsub_cue(
         };
     }
 
-    // Compare quantization error with vs without CHG_COLCON directly from the 256-bin histograms
-    // BEFORE mapping any pixels!
     let base_pal4 = build_vobsub_pal4(global_palette, base_colors, base_alphas);
     let base_err = hist_error_for_pal4(&total_hist, &base_pal4, global_palette);
 
@@ -1966,7 +1982,6 @@ pub fn quantize_vobsub_cue(
         };
     }
 
-    // CHG_COLCON wins: map each band ONCE into the output buffer.
     let mut band_indices = vec![0u8; w * h];
     for b in &bands {
         let pal4 = build_vobsub_pal4(global_palette, b.colors, b.alphas);
@@ -1984,7 +1999,6 @@ pub fn quantize_vobsub_cue(
     }
 }
 
-/// Try a horizontal left/right `CHG_COLCON` split for a single band (e.g. side-by-side colored text).
 #[allow(clippy::too_many_arguments)]
 fn try_horizontal_colcon_split(
     rgba: &[u8],
@@ -2061,7 +2075,7 @@ fn try_horizontal_colcon_split(
     let mut split_indices = vec![0u8; w * h];
 
     for row in start_row..=end_row {
-        let mut last_key = 0u32;
+        let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
         let mut last_idx = 0u8;
         let row_dst = &mut split_indices[row * w..(row + 1) * w];
         let row_src = &rgba[row * w * 4..(row + 1) * w * 4];
@@ -2071,27 +2085,29 @@ fn try_horizontal_colcon_split(
                 *dst = 0;
                 continue;
             }
-            let key = u32::from_be_bytes([px[0], px[1], px[2], px[3]]);
+            let rgba_px = [px[0], px[1], px[2], px[3]];
+            let key = RgbaColorMap::pack_visible_key(rgba_px);
             if key == last_key {
                 *dst = last_idx;
             } else {
-                let idx = l_matcher.nearest([px[0], px[1], px[2], px[3]]);
+                let idx = l_matcher.nearest(rgba_px);
                 last_key = key;
                 last_idx = idx;
                 *dst = idx;
             }
         }
-        last_key = 0;
+        last_key = RgbaColorMap::EMPTY_SLOT_KEY;
         for (dst, px) in row_dst[mid..].iter_mut().zip(row_src[mid * 4..].chunks_exact(4)) {
             if px[3] == 0 {
                 *dst = 0;
                 continue;
             }
-            let key = u32::from_be_bytes([px[0], px[1], px[2], px[3]]);
+            let rgba_px = [px[0], px[1], px[2], px[3]];
+            let key = RgbaColorMap::pack_visible_key(rgba_px);
             if key == last_key {
                 *dst = last_idx;
             } else {
-                let idx = r_matcher.nearest([px[0], px[1], px[2], px[3]]);
+                let idx = r_matcher.nearest(rgba_px);
                 last_key = key;
                 last_idx = idx;
                 *dst = idx;
@@ -2130,10 +2146,10 @@ mod tests {
     #[test]
     fn exact_fast_path_preserves_colors_and_transparent_zero() {
         let rgba = vec![
-            0, 0, 0, 0,       // transparent
-            255, 0, 0, 255,   // red
-            0, 255, 0, 128,   // semi-green
-            255, 0, 0, 255,   // red
+            0, 0, 0, 0,
+            255, 0, 0, 255,
+            0, 255, 0, 128,
+            255, 0, 0, 255,
         ];
         let q = quantize_rgba(&rgba, 2, 2, 255, DitherMode::None);
         assert_eq!(q.palette[0], [0, 0, 0, 0]);
@@ -2159,7 +2175,6 @@ mod tests {
 
     #[test]
     fn vobsub_colcon_plans_vertical_bands_for_multi_color_cue() {
-        // Top 2 rows: red + green + blue; bottom 2 rows: yellow + cyan + magenta (6 colors > 3).
         let mut rgba = Vec::new();
         let top_colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255]];
         let bot_colors = [[255, 255, 0, 255], [0, 255, 255, 255], [255, 0, 255, 255], [255, 255, 0, 255]];
@@ -2192,7 +2207,6 @@ mod tests {
         let matcher = PaletteMatcher::new(&palette);
         assert!(matcher.use_tree);
 
-        // Test 10,000 varied query colors including exact matches and boundary alpha values.
         for t in 0..10_000u32 {
             let px = if t < palette.len() as u32 {
                 palette[t as usize]
@@ -2240,7 +2254,6 @@ mod tests {
         let a_fs = quantize_rgba(&rgba, 64, 32, 64, DitherMode::FloydSteinberg);
         let b_fs = quantize_rgba(&rgba, 64, 32, 64, DitherMode::FloydSteinberg);
         assert_eq!(a_fs, b_fs);
-        // Transparent columns must always map to index 0.
         for y in 0..32usize {
             for x in 0..4usize {
                 assert_eq!(a_fs.indices[y * 64 + x], 0);
@@ -2251,7 +2264,6 @@ mod tests {
 
     #[test]
     fn vobsub_colcon_incremental_row_histogram_vertical_horizontal_and_plain() {
-        // 1. Vertical 2-band cue with 6 distinct opaque colors: deterministic CHG_COLCON bands.
         let (w, h) = (24u16, 16u16);
         let top = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
         let bot = [[255, 255, 0, 255], [0, 255, 255, 255], [255, 0, 255, 255]];
@@ -2272,7 +2284,6 @@ mod tests {
         let v_off = quantize_vobsub_cue(&v_rgba, w, h, &v_global, DitherMode::None, false);
         assert!(v_off.colcon_bands.is_empty());
 
-        // 2. Horizontal split cue: left half RGB, right half YCM on identical rows.
         let mut h_rgba = vec![0u8; w as usize * h as usize * 4];
         for y in 0..h as usize {
             for x in 0..w as usize {
@@ -2293,7 +2304,6 @@ mod tests {
         assert_eq!(h1.colcon_bands.len(), 1);
         assert_eq!(h1.colcon_bands[0].segments.len(), 2);
 
-        // 3. Plain 2-color cue (white + black): never emits CHG_COLCON.
         let mut p_rgba = vec![0u8; w as usize * h as usize * 4];
         for y in 2..14usize {
             for x in 2..22usize {

@@ -1,8 +1,3 @@
-/**
- * Shared normalization and wire-code mapping helpers between TypeScript and `pkg-encode` WASM.
- * Kept self-contained so both main-thread encoders and Web Worker payloads share identical rules.
- */
-
 import type {
   BitmapSource,
   ColorMatrix,
@@ -100,7 +95,6 @@ export interface NormalizedPlainCue {
   style: NormalizedTextStyle | null
 }
 
-/** Create a standard DOMException/Error with `name === 'AbortError'`. */
 export function createAbortError(reason?: unknown): Error {
   if (reason instanceof Error && reason.name === 'AbortError') {
     return reason
@@ -114,7 +108,6 @@ export function createAbortError(reason?: unknown): Error {
   return err
 }
 
-/** Throw an `AbortError` immediately if `signal` is already aborted. */
 export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw createAbortError(signal.reason)

@@ -38,7 +38,6 @@ class MockOffscreenCanvas {
       save() {},
       restore() {},
       putImageData(imageData: ImageData) {
-        // Snapshot pixels synchronously just like the real 2D canvas does before returning.
         ctx.putImageDataCalls.push({
           width: imageData.width,
           height: imageData.height,
@@ -127,7 +126,6 @@ async function createWorkerHarness(): Promise<MockWorkerHarness> {
       renderAtIndex(index: number) {
         counts.pgsRenders += 1
         if (harnessState.growOnNextRender) {
-          // Force linear memory growth (detaches any previously held ArrayBuffer!).
           wasmMemory.grow(4)
           harnessState.growOnNextRender = false
         }
@@ -260,7 +258,6 @@ async function createWorkerHarness(): Promise<MockWorkerHarness> {
     }
   }
 
-  // Run the generated worker script inside an isolated function scope with injected mocks.
   const script = createWorkerScript().replace('const mod = await import(jsGlueUrl);', 'const mod = __mockWasmModule;')
 
   const posted: Array<Record<string, unknown>> = []
@@ -320,7 +317,6 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     const mainCanvas = new MockOffscreenCanvas(1920, 1080)
     await harness.send({ type: 'attachOffscreenCanvas', sessionId, canvas: mainCanvas })
 
-    // First present: cache miss -> 1 WASM render, 0 JS fallback copies, 1 frame freed synchronously
     const first = await harness.send({
       type: 'presentOffscreen',
       sessionId,
@@ -335,14 +331,12 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     expect(harness.counts.fallbackRgbaCopies).toBe(0)
     expect(harness.counts.framesFreed).toBe(1)
 
-    // Verify exact RGBA bytes uploaded directly from WASM linear memory
     const cachedCanvas = mainCanvas.ctx.drawImageCalls[0]!.source
     expect(cachedCanvas.width).toBe(40)
     expect(cachedCanvas.height).toBe(20)
     expect(cachedCanvas.ctx.putImageDataCalls).toHaveLength(1)
     expect(Array.from(cachedCanvas.ctx.putImageDataCalls[0]!.pixels.subarray(0, 4))).toEqual([51, 120, 200, 255])
 
-    // Next 60 settings/resize ticks: 100% cache hits!
     for (let i = 0; i < 60; i++) {
       const res = await harness.send({
         type: 'presentOffscreen',
@@ -369,7 +363,6 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     const mainCanvas = new MockOffscreenCanvas(1920, 1080)
     await harness.send({ type: 'attachOffscreenCanvas', sessionId, canvas: mainCanvas })
 
-    // Fill cache with 16 unique frames (indices 0..15)
     for (let i = 0; i < 16; i++) {
       await harness.send({
         type: 'presentOffscreen',
@@ -385,7 +378,6 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     const canvasForCue0 = mainCanvas.ctx.drawImageCalls[0]!.source
     const canvasForCue1 = mainCanvas.ctx.drawImageCalls[1]!.source
 
-    // Touch cue 0 so cue 1 becomes the LRU victim
     await harness.send({
       type: 'presentOffscreen',
       sessionId,
@@ -397,7 +389,6 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     })
     expect(harness.counts.pgsRenders).toBe(16)
 
-    // Present cue 16 -> must evict cue 1 (not cue 0!) and shrink cue 1's canvas to 0x0
     await harness.send({
       type: 'presentOffscreen',
       sessionId,
@@ -412,7 +403,6 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     expect(canvasForCue1.width).toBe(0)
     expect(canvasForCue1.height).toBe(0)
 
-    // Re-presenting cue 1 must miss and re-render
     await harness.send({
       type: 'presentOffscreen',
       sessionId,
@@ -451,7 +441,7 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     await presentVob()
     expect(harness.counts.vobSubRenders).toBe(1)
     await presentVob()
-    expect(harness.counts.vobSubRenders).toBe(1) // cache hit
+    expect(harness.counts.vobSubRenders).toBe(1)
 
     for (const invalidation of [
       { type: 'clearVobSubCache', sessionId: vobSession },
@@ -466,7 +456,6 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
       expect(harness.counts.vobSubRenders).toBe(before + 1)
     }
 
-    // DVB reset & clearDvbCache invalidation
     const dvbSession = 'dvb-invalidation'
     await harness.send({ type: 'loadDvb', sessionId: dvbSession, data: new ArrayBuffer(16) })
     const dvbCanvas = new MockOffscreenCanvas(1920, 1080)
@@ -527,7 +516,6 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     })
     expect(first.status).toBe('rendered')
 
-    // Next render grows WASM linear memory, detaching oldBuffer!
     harness.growOnNextRender = true
     const second = await harness.send({
       type: 'presentOffscreen',
@@ -540,7 +528,7 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     })
     expect(second.status).toBe('rendered')
     expect(harness.wasmMemory.buffer).not.toBe(oldBuffer)
-    expect(oldBuffer.byteLength).toBe(0) // detached!
+    expect(oldBuffer.byteLength).toBe(0)
     expect(harness.counts.fallbackRgbaCopies).toBe(0)
 
     const uploaded = canvas.ctx.drawImageCalls[1]!.source.ctx.putImageDataCalls[0]!

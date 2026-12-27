@@ -85,7 +85,6 @@ function resolveVideoElement(player: VideoJsPlayerLike): HTMLVideoElement | null
  */
 export function registerBitSubPlugin(videojs: VideoJsLike, pluginName = 'bitsub'): void {
   const existing = typeof videojs.getPlugin === 'function' ? videojs.getPlugin(pluginName) : undefined
-  // Only skip when a previous registerBitSubPlugin call marked the plugin.
   if (existing && (existing as { __libbitsubPlugin?: boolean }).__libbitsubPlugin) {
     return
   }
@@ -203,7 +202,5 @@ export type VideoJsBitSubPlayer = VideoJsPlayerLike & {
   bitsub(options?: BitSubVideoJsOptions): BitSubVideoJsApi
 }
 
-/** Shared attach options and controller types. */
 export type { AttachBitSubOptions, BitSubController, BitSubSourceOptions, BitSubRenderer } from './shared'
-/** Attach or construct a libbitsub controller. */
 export { attachBitSub, createBitSubRenderer } from './shared'

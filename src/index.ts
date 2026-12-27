@@ -7,7 +7,6 @@
  * @module
  */
 
-// High-level video-integrated renderers (compatible with old libpgs-js API)
 export {
   PgsRenderer,
   DvbRenderer,
@@ -18,10 +17,8 @@ export {
   type SubtitleRendererStats
 } from './wrapper'
 
-// Low-level parsers for programmatic use
 export { PgsParser, DvbParser, VobSubParserLowLevel, UnifiedSubtitleParser, openSubtitles } from './wrapper'
 
-// Utility exports
 export {
   initWasm,
   isWasmInitialized,
@@ -89,8 +86,6 @@ export {
   type SubtitleSynchronizationMode
 } from './wrapper'
 
-// WASM types
 export type { RenderResult, SubtitleFrame, VobSubFrame } from './wrapper'
 
-// Legacy aliases
 export { PGSRenderer, VobsubRenderer, UnifiedSubtitleRenderer } from './wrapper'

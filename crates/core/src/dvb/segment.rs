@@ -1,5 +1,3 @@
-//! DVB subtitle segment headers and types.
-
 pub const SYNC_BYTE: u8 = 0x0F;
 pub const PAGE_COMPOSITION: u8 = 0x10;
 pub const REGION_COMPOSITION: u8 = 0x11;
@@ -249,9 +247,9 @@ mod tests {
     #[test]
     fn parse_page_composition() {
         let data = [
-            0x05, // timeout 5s
-            0x18, // version 1, state mode-change (2)
-            0x01, 0x00, 0x00, 0x10, 0x00, 0x20, // region 1 at (16, 32)
+            0x05,
+            0x18,
+            0x01, 0x00, 0x00, 0x10, 0x00, 0x20,
         ];
         let page = PageComposition::parse(&data).unwrap();
         assert_eq!(page.timeout_seconds, 5);

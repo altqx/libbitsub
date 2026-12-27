@@ -46,10 +46,6 @@ export function supportsFrameAwareSync(video: VideoFrameSource, enabled = true):
   return enabled && typeof video.requestVideoFrameCallback === 'function'
 }
 
-/**
- * Schedule one callback per presented video frame when possible, with an
- * animation-frame/currentTime compatibility fallback.
- */
 export class VideoFrameScheduler {
   private animationFrameHandle: number | null = null
   private videoFrameHandle: number | null = null
@@ -76,7 +72,6 @@ export class VideoFrameScheduler {
       if (this.useVideoFrames) this.scheduleWatchdog(generation)
       return
     }
-    // Re-arm watchdog on play/playing if RVFC is active and watchdog was disarmed while healthy.
     if (this.useVideoFrames && this.watchdogHandle === null) {
       this.resetWatchdogEvidence()
       this.scheduleWatchdog(this.generation)
@@ -266,7 +261,6 @@ export class VideoFrameScheduler {
             if (generation !== this.generation || !this.useVideoFrames || !this.running || this.suspended) return
             this.videoFrameHandle = null
             if (this.hasPlaybackEvents) {
-              // RVFC is confirmed healthy; disarm periodic watchdog until next play/seeked.
               this.clearWatchdog()
               this.progressingSince = null
             } else {

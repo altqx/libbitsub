@@ -70,7 +70,6 @@ test('slow worker startup: concurrent warmup/ready share one init', async () => 
   expect(viaGet).toBeInstanceOf(SlowMockWorker)
   expect(isWorkerReady()).toBe(true)
   expect(elapsed).toBeGreaterThanOrEqual(100)
-  // Only one init message should have been issued for the slow start.
   expect(SlowMockWorker.initStartedAt.length).toBe(1)
 })
 
@@ -98,7 +97,6 @@ test('slow worker startup: init failure does not publish ready worker', async ()
   expect(isWorkerReady()).toBe(false)
   expect(SlowMockWorker.instances.at(-1)?.terminated).toBe(true)
 
-  // Restore healthy worker for any later tests in the same process.
   beginSlowCase()
   SlowMockWorker.initDelayMs = 10
   await warmup()

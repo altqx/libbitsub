@@ -1,7 +1,3 @@
-/**
- * Type definitions for libbitsub TypeScript wrapper.
- */
-
 import type {
   SubtitleRenderer as WasmSubtitleRenderer,
   PgsParser as WasmPgsParser,
@@ -12,7 +8,6 @@ import type {
   VobSubFrame
 } from '../../pkg/libbitsub'
 
-// Re-export WASM types
 export type {
   WasmSubtitleRenderer,
   WasmPgsParser,
@@ -89,10 +84,6 @@ export interface LiveSubtitleRenderer {
   /** Clear all stream/parser state while keeping the renderer ready for new input. */
   reset(): Promise<void>
 }
-
-// =============================================================================
-// Subtitle Data Types
-// =============================================================================
 
 /** Subtitle data output format compatible with the original JS implementation. */
 export interface SubtitleData {
@@ -234,10 +225,6 @@ export interface OpenedSubtitles {
   /** Dispose parser resources. */
   dispose(): void
 }
-
-// =============================================================================
-// Video Renderer Options
-// =============================================================================
 
 /** Options for video subtitle renderers. */
 export interface VideoSubtitleOptions {
@@ -419,11 +406,6 @@ export interface SubtitleRendererStatsSnapshot {
   syncMode: SubtitleSynchronizationMode
 }
 
-// =============================================================================
-// Worker Types
-// =============================================================================
-
-/** Legacy alias for a composed image plane. */
 export interface CompositionData {
   rgba: Uint8Array
   x: number
@@ -432,16 +414,13 @@ export interface CompositionData {
   height: number
 }
 
-/** Legacy alias for a composed subtitle frame. */
 export interface FrameData {
   width: number
   height: number
   compositions: CompositionData[]
-  /** True when WASM already cropped transparent margins from every composition. */
   preTrimmed?: boolean
 }
 
-/** Metadata describing a worker OffscreenCanvas session. */
 export interface WorkerSessionMetadata {
   format: SubtitleFormatName
   cueCount: number
@@ -452,7 +431,6 @@ export interface WorkerSessionMetadata {
   hasIdxMetadata?: boolean
 }
 
-/** Display settings forwarded to the worker compositor. */
 export interface WorkerOffscreenDisplaySettings {
   scale: number
   aspectMode: SubtitleAspectMode
@@ -464,7 +442,6 @@ export interface WorkerOffscreenDisplaySettings {
   opacity: number
 }
 
-/** Request posted to the libbitsub worker. */
 export type WorkerRequest =
   | { type: 'init'; wasmUrl: string; glueUrl?: string }
   | { type: 'loadPgs'; sessionId: string; data: ArrayBuffer }
@@ -525,10 +502,8 @@ export type WorkerRequest =
       displaySettings: WorkerOffscreenDisplaySettings
     }
 
-/** Present status reported by the worker compositor. */
 export type WorkerOffscreenPresentStatus = 'rendered' | 'cleared' | 'empty' | 'failed'
 
-/** Response posted from the libbitsub worker. */
 export type WorkerResponse =
   | { type: 'initComplete'; success: boolean; error?: string }
   | { type: 'pgsLoaded'; count: number; byteLength: number; metadata: WorkerSessionMetadata; timestamps: Float64Array }
@@ -539,7 +514,6 @@ export type WorkerResponse =
       partial: boolean
       metadata: WorkerSessionMetadata
       timestamps: Float64Array
-      /** When set, `timestamps` holds only entries from this index onward. */
       timestampBase?: number
     }
   | {
@@ -558,7 +532,6 @@ export type WorkerResponse =
       metadata: WorkerSessionMetadata
       timestamps: Float64Array
       endTimestamps: Float64Array
-      /** When set, `timestamps` and `endTimestamps` hold only entries from this index onward. */
       timestampBase?: number
     }
   | { type: 'vobSubLoaded'; count: number; metadata: WorkerSessionMetadata; timestamps: Float64Array }
@@ -598,7 +571,6 @@ export type WorkerResponse =
   | {
       type: 'offscreenPresented'
       status: WorkerOffscreenPresentStatus
-      /** True only when the worker presentation infrastructure is unusable. */
       fatal?: boolean
       skipped?: boolean
       renderIssue?: string
@@ -609,7 +581,6 @@ export type WorkerResponse =
     }
   | { type: 'error'; message: string }
 
-/** Shared worker state for video renderers. */
 export interface WorkerRendererState {
   useWorker: boolean
   workerReady: boolean

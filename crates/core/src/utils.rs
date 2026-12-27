@@ -86,8 +86,6 @@ pub fn ycbcr_to_rgba(y: u8, cb: u8, cr: u8, a: u8) -> u32 {
     let g = ((y - 34_414 * cb - 71_414 * cr).clamp(0, 25_500_000) / 100_000) as u8;
     let b = ((y + 177_200 * cb).clamp(0, 25_500_000) / 100_000) as u8;
 
-    // Pack as RGBA (for ImageData which expects [R, G, B, A] bytes)
-    // In little-endian memory: byte order is R, G, B, A
     u32::from_le_bytes([r, g, b, a])
 }
 
@@ -175,7 +173,6 @@ pub fn scan_indexed_opaque_bounds(
         return None;
     }
 
-    // Fast exit if palette has no opaque entries at all or no transparent entries at all.
     let mut any_opaque = false;
     let mut first_transparent: Option<u8> = None;
     for (idx, &is_opaque) in opaque.iter().enumerate() {
@@ -189,7 +186,6 @@ pub fn scan_indexed_opaque_bounds(
         return None;
     }
     let Some(default_bg) = first_transparent else {
-        // Every palette index is opaque -> whole clipped rect is opaque.
         return Some((
             x0 as u16,
             y0 as u16,
@@ -198,8 +194,6 @@ pub fn scan_indexed_opaque_bounds(
         ));
     };
 
-    // Prefer the top-left pixel of the clipped region as the fast-skip background byte
-    // if it is transparent (typically index 0, or a region's bgcolor).
     let sample = indexed[y0 * width + x0];
     let bg = if !opaque[sample as usize] {
         sample
@@ -225,7 +219,6 @@ pub fn scan_indexed_opaque_bounds(
         chunks.remainder().iter().any(|&b| opaque[b as usize])
     }
 
-    // 1. Scan top-down for min_y.
     let mut min_y = y1_excl;
     for y in y0..y1_excl {
         let row = &indexed[y * width + x0..y * width + x1_excl];
@@ -238,7 +231,6 @@ pub fn scan_indexed_opaque_bounds(
         return None;
     }
 
-    // 2. Scan bottom-up for max_y.
     let mut max_y = min_y;
     for y in (min_y..y1_excl).rev() {
         let row = &indexed[y * width + x0..y * width + x1_excl];
@@ -248,13 +240,11 @@ pub fn scan_indexed_opaque_bounds(
         }
     }
 
-    // 3. Scan left-to-right (shrinking upper bound) and right-to-left (growing lower bound).
     let mut min_x = x1_excl;
     let mut max_x = x0;
     for y in min_y..=max_y {
         let row_base = y * width;
 
-        // Left scan: only need to inspect x0..min_x
         if min_x > x0 {
             let left_slice = &indexed[row_base + x0..row_base + min_x];
             let mut offset = 0usize;
@@ -302,7 +292,6 @@ pub fn scan_indexed_opaque_bounds(
             }
         }
 
-        // Right scan: only need to inspect (max_x + 1)..x1_excl in reverse
         let right_start = (max_x + 1).max(min_x);
         if right_start < x1_excl {
             let right_slice = &indexed[row_base + right_start..row_base + x1_excl];
@@ -476,13 +465,12 @@ mod tests {
 
     #[test]
     fn test_ycbcr_to_rgba() {
-        // White (Y=255, Cb=128, Cr=128) -> RGB(255, 255, 255)
         let white = ycbcr_to_rgba(255, 128, 128, 255);
         let bytes = white.to_le_bytes();
-        assert_eq!(bytes[0], 255); // R
-        assert_eq!(bytes[1], 255); // G
-        assert_eq!(bytes[2], 255); // B
-        assert_eq!(bytes[3], 255); // A
+        assert_eq!(bytes[0], 255);
+        assert_eq!(bytes[1], 255);
+        assert_eq!(bytes[2], 255);
+        assert_eq!(bytes[3], 255);
     }
 
     #[test]

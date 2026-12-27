@@ -14,7 +14,6 @@ const originalRequestAnimationFrame = globalThis.requestAnimationFrame
 const originalCancelAnimationFrame = globalThis.cancelAnimationFrame
 const originalImageData = globalThis.ImageData
 
-// Cues at 0 s, 1.2 s and 2.4 s. Cue 0 ends explicitly at 1.0 s; the others run to the next start.
 const STARTS = new Float64Array([0, 1200, 2400])
 const ENDS = new Float64Array([1000, 2400, 3400])
 
@@ -37,7 +36,6 @@ const context2d = {
 
 class FakeWorker {
   static requests: WorkerRequest[] = []
-  /** When set, renderVobSubAtIndex responses wait for `release()`. */
   static holdRenders = false
   static held: Array<() => void> = []
 
@@ -254,14 +252,12 @@ describe('VobSub synchronous cue lookup', () => {
     await settle()
     expect(ctxCalls.drawImage).toBeGreaterThan(0)
 
-    // Gap between cue 0's end (1.0 s) and cue 1's start (1.2 s).
     ctxCalls.drawImage = 0
     ctxCalls.clearRect = 0
     video.tick(1.1)
     expect(ctxCalls.clearRect).toBe(1)
     expect(ctxCalls.drawImage).toBe(0)
 
-    // Show cue 0 again, then cross into cue 1 while its bitmap is still decoding.
     video.tick(0.5)
     await settle()
     FakeWorker.holdRenders = true
@@ -271,7 +267,6 @@ describe('VobSub synchronous cue lookup', () => {
     expect(ctxCalls.clearRect).toBe(1)
     expect(ctxCalls.drawImage).toBe(0)
 
-    // The replacement is painted immediately once it is ready, without waiting for another tick.
     FakeWorker.holdRenders = false
     FakeWorker.releaseHeld()
     await settle()
@@ -303,25 +298,23 @@ describe('renderAtMediaTime', () => {
     video.paused = false
     const renderer = await createRenderer(video)
 
-    // Warm the cache for cue 1, then show cue 0.
     video.tick(1.3)
     await settle()
     video.tick(0.5)
     await settle()
 
     ctxCalls.drawImage = 0
-    renderer.timeOffset = 1 // a host commits a new offset inside its own frame callback
-    expect(ctxCalls.drawImage).toBe(0) // the setter alone cannot repaint while playing
-    renderer.renderAtMediaTime(0.3) // 0.3 + 1 = 1.3 s -> cue 1, cached
+    renderer.timeOffset = 1
+    expect(ctxCalls.drawImage).toBe(0)
+    renderer.renderAtMediaTime(0.3)
     expect(ctxCalls.drawImage).toBe(1)
     expect(renderer.getCurrentCueMetadata()?.index).toBe(1)
 
-    // Shifting timeOffset into a gap while playing clears on the next renderAtMediaTime.
     ctxCalls.clearRect = 0
     ctxCalls.drawImage = 0
     renderer.timeOffset = 0.6
     expect(renderer.getStats().currentIndex).toBe(-1)
-    renderer.renderAtMediaTime(0.5) // 0.5 + 0.6 = 1.1 s -> gap between cue 0 and cue 1
+    renderer.renderAtMediaTime(0.5)
     expect(ctxCalls.clearRect).toBe(1)
     expect(ctxCalls.drawImage).toBe(0)
     expect(renderer.getCurrentCueMetadata()).toBeNull()
@@ -347,7 +340,6 @@ describe('renderAtMediaTime', () => {
     await settle()
     expect(renderer.getCurrentCueMetadata()?.index).toBe(0)
 
-    // Seek while paused into the gap between cue 0 (ends 1.0s) and cue 1 (starts 1.2s).
     ctxCalls.clearRect = 0
     ctxCalls.drawImage = 0
     video.currentTime = 1.1
@@ -358,7 +350,6 @@ describe('renderAtMediaTime', () => {
     expect(renderer.getStats().currentIndex).toBe(-1)
     expect(cueChanges.at(-1)).toBeNull()
 
-    // Return to cue 0 while paused, then push it into the same gap via timeOffset.
     video.currentTime = 0.5
     video.fire('seeked')
     await settle()
@@ -366,7 +357,7 @@ describe('renderAtMediaTime', () => {
 
     ctxCalls.clearRect = 0
     ctxCalls.drawImage = 0
-    renderer.timeOffset = 0.6 // 0.5 + 0.6 = 1.1s (gap)
+    renderer.timeOffset = 0.6
     expect(ctxCalls.clearRect).toBe(1)
     expect(ctxCalls.drawImage).toBe(0)
     expect(renderer.getCurrentCueMetadata()).toBeNull()

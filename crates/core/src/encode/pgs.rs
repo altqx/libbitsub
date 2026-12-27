@@ -38,26 +38,16 @@ const SEQ_FLAG_LAST: u8 = 0x40;
 const MAX_FIRST_ODS_RLE: usize = 0xFFE4;
 /// BD-ROM M2TS PES-safe max RLE payload in continuation ODS segments (`0xFFEF - 4`).
 const MAX_CONT_ODS_RLE: usize = 0xFFEB;
-/// Maximum 24-bit `object_data_length` (`4 + rle.len()`).
 const MAX_ODS_DATA_LEN: usize = 0x00FF_FFFF;
-/// BD-ROM coded object buffer ceiling (`1 MiB - 144 B`).
 const BDROM_MAX_CODED_OBJECT_BYTES: usize = (1 << 20) - 16 * 9;
 /// Maximum PGS palette entries emitted (`0` = transparent, `1..=254` visible; `255` left omitted).
 const MAX_PGS_PALETTE_ENTRIES: usize = 255;
-/// Maximum bitmap pixels accepted by `libbitsub` PGS decoder.
 const MAX_PGS_BITMAP_PIXELS: usize = 16_777_216;
-/// Maximum run length representable by a single 14-bit PGS RLE command.
 const MAX_RLE_RUN: usize = 16_383;
-/// Maximum 90 kHz timestamp representable in milliseconds without 32-bit overflow.
 const MAX_PTS_MS: u32 = u32::MAX / 90;
-/// Maximum simultaneous non-overlapping windows/objects allowed by strict BD-ROM PGS spec.
 const MAX_BLURAY_WINDOWS: usize = 2;
-/// Maximum cached encoded cues retained in `PgsEncoder`'s bounded dedup cache.
 const PGS_CACHE_MAX_ENTRIES: usize = 64;
-/// Maximum total memory (source pixels + palette + RLE) retained by `PgsEncoder`'s dedup cache.
 const PGS_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum consecutive Normal palette-only updates before emitting a fresh EpochStart
-/// to keep random-access seek latency bounded.
 const MAX_NORMAL_UPDATES_PER_EPOCH: u8 = 24;
 
 /// Blu-ray PGS video descriptor frame rate byte (`PCS` offset 4).
@@ -161,7 +151,6 @@ impl PgsEncodeOptions {
     }
 }
 
-/// Prepared indexed bitmap for a single PGS object/window inside a cue.
 #[derive(Clone, PartialEq, Eq)]
 struct PreparedObject {
     object_id: u16,
@@ -173,7 +162,6 @@ struct PreparedObject {
     rle: Vec<u8>,
 }
 
-/// Prepared cue ready for binary serialization.
 struct PreparedCue {
     start_ms: u32,
     end_ms: u32,
@@ -183,7 +171,6 @@ struct PreparedCue {
     objects: Vec<PreparedObject>,
 }
 
-/// Snapshot of the currently active epoch when emitting contiguous Display Sets in `finish()`.
 struct ActiveEpochState {
     objects: Vec<PreparedObject>,
     forced: bool,
@@ -219,9 +206,6 @@ struct PgsCacheEntry {
     last_used: u64,
 }
 
-/// Bounded, collision-proof LRU cache mapping `(dither, region pixel contents)` to encoded
-/// `(palette, per-region RLE)` outputs. Position `(x, y)` is excluded from the key so moved or
-/// repeated bitmaps reuse quantized palettes and RLE directly.
 #[derive(Debug, Clone, Default)]
 struct PgsRegionCache {
     entries: Vec<PgsCacheEntry>,
@@ -231,7 +215,6 @@ struct PgsRegionCache {
 
 impl PgsRegionCache {
     fn hash_regions(regions: &[&EncodeRegion], dither: DitherMode) -> u64 {
-        // Fast 64-bit FNV-1a over geometry, dither mode, and raw pixel/palette bytes.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix_u64 = |h: &mut u64, v: u64| {
             *h ^= v;
@@ -323,12 +306,10 @@ impl PgsRegionCache {
             byte_size = byte_size.saturating_add(src_bytes);
         }
 
-        // Skip caching single entries that would consume more than half the cache budget.
         if byte_size > PGS_CACHE_MAX_BYTES / 2 {
             return;
         }
 
-        // Evict least-recently-used entries until within entry-count and byte budgets.
         while self.entries.len() >= PGS_CACHE_MAX_ENTRIES
             || self.total_bytes.saturating_add(byte_size) > PGS_CACHE_MAX_BYTES
         {
@@ -610,9 +591,6 @@ impl PgsEncoder {
             .fade
             .filter(|f| f.fade_in_ms > 0 || f.fade_out_ms > 0);
 
-        // Check if we can emit a BD-ROM compliant Normal palette-only (PDS) update instead of
-        // re-transmitting identical ODS bitmaps & WDS windows in a new EpochStart.
-        // Preconditions guarantee identical windows, positions, RLE bitmaps, and bounded seek distance.
         if active_fade.is_none() {
             if let Some(epoch) = epoch_state.as_mut() {
                 let can_reuse_epoch = epoch.normal_updates < MAX_NORMAL_UPDATES_PER_EPOCH
@@ -668,7 +646,6 @@ impl PgsEncoder {
         let mut last_palette = scale_palette_alpha(&cue.palette, initial_scale);
         let mut palette_version: u8 = 0;
 
-        // 1. Initial Epoch Start Display Set: PCS -> WDS -> PDS -> ODS... -> END
         let comp_num = self.next_composition_number();
         write_pcs(
             out,
@@ -688,7 +665,6 @@ impl PgsEncoder {
         }
         write_end(out, start_pts);
 
-        // 2. Optional lightweight palette-only fade updates (palette_update_flag = 0x80)
         if let Some(fade) = active_fade {
             let fade_fps = self
                 .options
@@ -708,8 +684,6 @@ impl PgsEncoder {
                 let step_pts = ms_to_pts90k(step_ms)?;
                 let fade_comp_num = self.next_composition_number();
 
-                // Palette-only update: Normal PCS with palette_update_flag = 0x80,
-                // identical composition objects, NO WDS/ODS, updated PDS, END.
                 write_pcs(
                     out,
                     step_pts,
@@ -728,7 +702,6 @@ impl PgsEncoder {
             }
         }
 
-        // 3. Trailing Normal empty-PCS clear Display Set at end_ms (unless seamlessly replaced)
         if emit_clear {
             let clear_comp_num = self.next_composition_number();
             write_pcs(
@@ -761,16 +734,6 @@ impl PgsEncoder {
     }
 }
 
-/// Smart greedy reduction of `visible_regions` to at most `MAX_BLURAY_WINDOWS` (2) strictly
-/// non-overlapping BD-ROM windows while preserving exact composited z-order.
-///
-/// 1. Any initially overlapping regions are first merged into disjoint bounding-box groups.
-/// 2. While more than 2 groups remain, greedily merge the pair `(i, j)` (plus any third group
-///    overlapped by their union bounding box, iteratively to fixed point) that adds the minimum
-///    extra transparent area (`union_area - sum(member_bbox_areas)`), with deterministic
-///    tie-breaking `(extra_area, union_area, i, j)`.
-/// 3. Each resulting group is composited in exact ascending original z-order (or taken untouched
-///    if it contains a single region).
 fn merge_regions_to_bluray_windows<'a>(
     visible_regions: &[&'a EncodeRegion],
     screen_width: u16,
@@ -818,7 +781,6 @@ fn merge_regions_to_bluray_windows<'a>(
         })
         .collect();
 
-    // Phase 1: merge all overlapping bounding boxes to a strictly disjoint fixed point.
     let mut changed = true;
     while changed {
         changed = false;
@@ -842,8 +804,6 @@ fn merge_regions_to_bluray_windows<'a>(
         }
     }
 
-    // Phase 2: while >2 disjoint groups remain, greedily merge the pair (+ forced overlap closure)
-    // adding minimum extra transparent area.
     while groups.len() > MAX_BLURAY_WINDOWS {
         let n = groups.len();
         let mut best_key: Option<(u64, u64, usize, usize)> = None;
@@ -863,7 +823,6 @@ fn merge_regions_to_bluray_windows<'a>(
                 let mut uy2 = groups[i].y2.max(groups[j].y2);
                 let mut member_area = groups[i].area() + groups[j].area();
 
-                // Absorb any additional group whose bounding box overlaps the merged union bbox.
                 loop {
                     let mut expanded = false;
                     for k in 0..n {
@@ -894,7 +853,6 @@ fn merge_regions_to_bluray_windows<'a>(
             }
         }
 
-        // Commit the winning closure into its lowest-indexed group.
         let base = best_absorbed
             .iter()
             .position(|&a| a)
@@ -992,7 +950,6 @@ pub fn encode_pgs_rle(indexed: &[u8], width: u16, height: u16) -> Vec<u8> {
             }
         }
 
-        // End of line marker after exact `width` pixels.
         out.push(0x00);
         out.push(0x00);
     }
@@ -1043,13 +1000,10 @@ fn ms_to_pts90k(ms: u32) -> Result<u32, EncodeError> {
     Ok(ms * 90)
 }
 
-/// Build a shared PGS palette (index 0 = transparent `[0, 0, 0, 0]`, max 254 visible colors at
-/// `1..=254`, index `0xFF` omitted) and per-region indexed pixel buffers.
 fn build_pgs_palette_and_indices<'a>(
     regions: &[&'a EncodeRegion],
     dither: DitherMode,
 ) -> (Vec<[u8; 4]>, Vec<Cow<'a, [u8]>>) {
-    // Fast lossless path for a single pre-indexed region.
     if regions.len() == 1 {
         match &regions[0].pixels {
             PixelBuffer::Indexed { indices, palette } => {
@@ -1079,8 +1033,6 @@ fn build_pgs_palette_and_indices<'a>(
         }
     }
 
-    // Multi-region lossless path if all regions are pre-indexed and combined unique visible
-    // colors fit within 254 slots.
     if regions
         .iter()
         .all(|r| matches!(r.pixels, PixelBuffer::Indexed { .. }))
@@ -1090,16 +1042,11 @@ fn build_pgs_palette_and_indices<'a>(
         }
     }
 
-    // General multi-region path: quantize a shared <=255-color palette from all regions' RGBA
-    // pixels. When `dither == DitherMode::None`, `quantize_rgba` already produces the exact
-    // point-mapped indices for every pixel, so we slice `shared.indices` directly instead of
-    // running a redundant `map_rgba_to_palette` pass.
     let total_pixels: usize = regions
         .iter()
         .map(|r| r.width as usize * r.height as usize)
         .sum();
 
-    // Pack into a 2D strip of width <= 4096 padded with transparent pixels (ignored by quantizer).
     let strip_w: usize = total_pixels.clamp(1, 4096);
     let strip_h: usize = total_pixels.div_ceil(strip_w);
     let mut combined = Vec::with_capacity(strip_w * strip_h * 4);
@@ -1128,8 +1075,6 @@ fn build_pgs_palette_and_indices<'a>(
         return (shared.palette, mapped);
     }
 
-    // Dithering enabled: map each region independently so error diffusion never bleeds across
-    // distinct regions.
     let mapped: Vec<Cow<'a, [u8]>> = regions
         .iter()
         .map(|r| {
@@ -1147,19 +1092,10 @@ fn build_pgs_palette_and_indices<'a>(
     (shared.palette, mapped)
 }
 
-/// Losslessly normalize a single `PixelBuffer::Indexed` region to PGS palette rules:
-/// - index `0` is transparent `[0, 0, 0, 0]`
-/// - all transparent pixels map to `0`
-/// - visible colors live in `1..=254` (index `0xFF` never used)
-///
-/// Returns `None` if more than 254 distinct visible colors are actually referenced, signaling
-/// the caller to fall back to RGBA quantization.
 fn try_remap_single_indexed<'a>(
     indices: &'a [u8],
     palette: &[[u8; 4]],
 ) -> Option<(Vec<[u8; 4]>, Cow<'a, [u8]>)> {
-    // Check if the caller's palette already satisfies PGS layout (palette.len() <= 255 and
-    // index 0 is transparent) so we can preserve original visible indices directly.
     let direct_compatible = palette.len() <= MAX_PGS_PALETTE_ENTRIES
         && palette.first().is_some_and(|c| c[3] == 0);
 
@@ -1177,7 +1113,6 @@ fn try_remap_single_indexed<'a>(
             }
         }
         if identity && palette.len() == MAX_PGS_PALETTE_ENTRIES {
-            // Only safe to borrow directly if no pixel >= palette.len() exists.
             if indices.iter().all(|&i| (i as usize) < palette.len()) {
                 return Some((out_pal, Cow::Borrowed(indices)));
             }
@@ -1188,7 +1123,6 @@ fn try_remap_single_indexed<'a>(
         return Some((out_pal, Cow::Owned(out_indices)));
     }
 
-    // General lossless compaction: assign unique used visible colors to slots 1..=254.
     let mut out_pal = vec![[0u8; 4]];
     let mut color_to_slot: HashMap<[u8; 4], u8> = HashMap::new();
     let mut remap = [0u8; 256];
@@ -1277,8 +1211,6 @@ fn scale_palette_alpha(palette: &[[u8; 4]], scale: f64) -> Vec<[u8; 4]> {
         .collect()
 }
 
-/// Compute strictly increasing `(relative_ms, alpha_scale)` pairs for intermediate palette-only
-/// fade updates strictly inside `(0, duration_ms)`.
 fn compute_fade_steps(duration_ms: u32, fade: FadeSpec, fade_fps: f64) -> Vec<(u32, f64)> {
     if duration_ms <= 1 {
         return Vec::new();
@@ -1305,7 +1237,6 @@ fn compute_fade_steps(duration_ms: u32, fade: FadeSpec, fade_fps: f64) -> Vec<(u
 
     let mut timestamps = Vec::new();
 
-    // Fade-in ramp: step from 0 up to fade_in (inclusive if < duration_ms).
     if fade_in > 0 {
         let mut k = 1u64;
         loop {
@@ -1321,7 +1252,6 @@ fn compute_fade_steps(duration_ms: u32, fade: FadeSpec, fade_fps: f64) -> Vec<(u
         }
     }
 
-    // Fade-out ramp: step from fade_out_start up to duration_ms (exclusive).
     if fade_out > 0 {
         let mut k = 1u64;
         loop {
@@ -1439,7 +1369,7 @@ fn write_ods_segments(out: &mut Vec<u8>, pts_90k: u32, obj: &PreparedObject) {
     let first_payload_len = (11 + first_chunk_len) as u16;
     write_segment_header(out, pts_90k, 0, SEG_ODS, first_payload_len);
     out.extend_from_slice(&obj.object_id.to_be_bytes());
-    out.push(0); // object_version
+    out.push(0);
     out.push(first_seq_flag);
     out.push(((total_data_len >> 16) & 0xFF) as u8);
     out.push(((total_data_len >> 8) & 0xFF) as u8);
@@ -1465,7 +1395,7 @@ fn write_ods_segments(out: &mut Vec<u8>, pts_90k: u32, obj: &PreparedObject) {
         let payload_len = (4 + chunk.len()) as u16;
         write_segment_header(out, pts_90k, 0, SEG_ODS, payload_len);
         out.extend_from_slice(&obj.object_id.to_be_bytes());
-        out.push(0); // object_version
+        out.push(0);
         out.push(seq_flag);
         out.extend_from_slice(chunk);
     }
@@ -1523,13 +1453,10 @@ mod tests {
 
     #[test]
     fn rle_round_trip_edge_cases() {
-        // Test short/long zero runs, literal 1/2 runs, short/long non-zero runs,
-        // and runs > 16383 (split across commands).
         let width: u16 = 20_000;
         let height: u16 = 3;
         let mut indexed = vec![0u8; width as usize * height as usize];
 
-        // Row 0: 17000 zeros + 1 literal + 2 literals + 5 color-7 + 100 color-9 + rest zeros
         let r0 = &mut indexed[0..width as usize];
         r0[17_000] = 3;
         r0[17_001] = 4;
@@ -1541,12 +1468,10 @@ mod tests {
             *px = 9;
         }
 
-        // Row 1: entire 20,000-pixel solid non-zero run (> 16383 split)
         for px in &mut indexed[width as usize..2 * width as usize] {
             *px = 42;
         }
 
-        // Row 2: alternating 0, 1, 2, 0, ...
         for x in 0..width as usize {
             indexed[2 * width as usize + x] = (x % 3) as u8;
         }
@@ -1557,8 +1482,6 @@ mod tests {
         assert_eq!(count, indexed.len());
         assert_eq!(decoded, indexed);
 
-        // Verify literal optimization: non-zero run of 1 or 2 encodes directly as bytes,
-        // never using 0x00 0x81 CC or 0x00 0x82 CC.
         let small = encode_pgs_rle(&[5, 6, 6, 0, 7, 7, 7], 7, 1);
         assert_eq!(small, vec![5, 6, 6, 0x00, 0x01, 0x00, 0x83, 7, 0x00, 0x00]);
     }
@@ -1566,7 +1489,7 @@ mod tests {
     #[test]
     fn single_and_multi_cue_round_trip_and_clear_ds_timing() {
         let mut opts = PgsEncodeOptions::new(1920, 1080);
-        opts.color_matrix = ColorMatrix::Bt601Full; // exact match for libbitsub decoder
+        opts.color_matrix = ColorMatrix::Bt601Full;
 
         let cue1 = EncodeCue::new(
             1000,
@@ -1579,7 +1502,6 @@ mod tests {
                 make_solid_rgba(16, 8, [255, 255, 255, 255]),
             )],
         );
-        // Cue 2 starts after a gap (3000 > 2500) -> cue1 MUST emit a clear DS at 2500ms.
         let cue2 = EncodeCue::new(
             3000,
             4000,
@@ -1591,7 +1513,6 @@ mod tests {
                 make_solid_rgba(12, 10, [255, 0, 0, 255]),
             )],
         );
-        // Cue 3 starts at EXACT cue2.end_ms (4000) -> NO duplicate-timestamp clear DS between 2 & 3!
         let cue3 = EncodeCue::new(
             4000,
             5500,
@@ -1607,17 +1528,10 @@ mod tests {
         let sup = encode_pgs(&[cue1, cue2, cue3], opts).expect("encode_pgs should succeed");
         let dsets = parse_all_display_sets(&sup);
 
-        // Expected Display Sets:
-        // 0: cue1 @ 1000ms (EpochStart)
-        // 1: clear @ 2500ms (Normal, 0 objs)
-        // 2: cue2 @ 3000ms (EpochStart)
-        // 3: cue3 @ 4000ms (EpochStart — seamlessly replaces cue2!)
-        // 4: clear @ 5500ms (Normal, 0 objs)
         assert_eq!(dsets.len(), 5);
         let pts_list: Vec<u32> = dsets.iter().map(|ds| ds.pts_ms()).collect();
         assert_eq!(pts_list, vec![1000, 2500, 3000, 4000, 5500]);
 
-        // Composition numbers strictly increment 0, 1, 2, 3, 4.
         for (i, ds) in dsets.iter().enumerate() {
             let pcs = ds.composition.as_ref().unwrap();
             assert_eq!(pcs.composition_number, i as u16);
@@ -1626,7 +1540,6 @@ mod tests {
             assert_eq!(pcs.frame_rate, 0x10);
         }
 
-        // Verify via PgsParser round-trip.
         let mut parser = PgsParser::new();
         assert_eq!(parser.parse(&sup), 5);
         assert_eq!(parser.screen_width(), 1920);
@@ -1644,15 +1557,12 @@ mod tests {
         assert_eq!(f0.compositions[0].y, 900);
         assert_eq!(f0.compositions[0].width, 16);
         assert_eq!(f0.compositions[0].height, 8);
-        // White pixel round-trip (allow <= 2 rounding delta from YCbCr conversion).
         let px0 = &f0.compositions[0].rgba[0..4];
         assert!(px0[0] >= 253 && px0[1] >= 253 && px0[2] >= 253 && px0[3] == 255);
 
-        // Clear DS returns None.
         assert!(parser.render_at_index(1).is_none());
         assert!(parser.render_at_index(4).is_none());
 
-        // Cue 3 alpha round-trip.
         let f3 = parser.render_at_index(3).expect("cue 3 renders");
         assert_eq!(f3.compositions[0].rgba[3], 200);
     }
@@ -1662,11 +1572,10 @@ mod tests {
         let mut opts = PgsEncodeOptions::new(720, 480);
         opts.color_matrix = ColorMatrix::Bt601Full;
 
-        // Deliberately put an opaque color at index 0 AND index 255, and a transparent entry at 5.
         let mut palette = vec![[0, 0, 0, 0]; 256];
-        palette[0] = [255, 0, 0, 255]; // opaque red at index 0 (must move off 0)
-        palette[5] = [10, 20, 30, 0]; // transparent at 5 (must remap to 0)
-        palette[255] = [0, 0, 255, 255]; // opaque blue at 255 (must NOT stay at 0xFF)
+        palette[0] = [255, 0, 0, 255];
+        palette[5] = [10, 20, 30, 0];
+        palette[255] = [0, 0, 255, 255];
 
         let indices = vec![0, 5, 255, 0, 255, 5, 0, 255];
         let cue = EncodeCue::new(
@@ -1679,7 +1588,6 @@ mod tests {
         let dsets = parse_all_display_sets(&sup);
         assert_eq!(dsets.len(), 2);
 
-        // Verify raw PDS has no entry 0xFF and entry 0 is transparent.
         let pds = &dsets[0].palettes[0];
         assert_eq!(pds.rgba[0] >> 24, 0);
         assert_eq!(pds.rgba[255] >> 24, 0);
@@ -1689,18 +1597,13 @@ mod tests {
         let frame = parser.render_at_index(0).expect("should render");
         let rgba = &frame.compositions[0].rgba;
 
-        // Pixel 0: opaque red
         assert!(rgba[0] >= 250 && rgba[1] <= 5 && rgba[2] <= 5 && rgba[3] == 255);
-        // Pixel 1: transparent
         assert_eq!(rgba[7], 0);
-        // Pixel 2: opaque blue
         assert!(rgba[8] <= 5 && rgba[9] <= 5 && rgba[10] >= 250 && rgba[11] == 255);
     }
 
     #[test]
     fn multi_ods_fragmentation_over_70kb() {
-        // Create a noisy 400x400 indexed bitmap whose RLE exceeds 140 KB (3 ODS fragments:
-        // 0x80 -> 0x00 -> 0x40) to test both 2-fragment and 3+-fragment paths.
         let width: u16 = 400;
         let height: u16 = 400;
         let mut palette = vec![[0, 0, 0, 0]];
@@ -1708,7 +1611,6 @@ mod tests {
             palette.push([i, i.wrapping_mul(3), i.wrapping_mul(7), 255]);
         }
 
-        // Pseudo-random non-repeating neighbor pattern so RLE emits literals (~160 KB > 2 * 65 KB).
         let mut indices = Vec::with_capacity(width as usize * height as usize);
         let mut state: u32 = 0x1234_5678;
         let mut prev = 0u8;
@@ -1754,7 +1656,6 @@ mod tests {
         assert_eq!(ods_list[0].data.len(), MAX_FIRST_ODS_RLE);
         assert_eq!(ods_list[1].data.len(), MAX_CONT_ODS_RLE);
 
-        // Verify full assembly & render through PgsParser!
         let mut parser = PgsParser::new();
         assert_eq!(parser.parse(&sup), 2);
         let frame = parser.render_at_index(0).expect("multi-ODS frame should render");
@@ -1784,7 +1685,6 @@ mod tests {
             make_solid_rgba(40, 20, [0, 255, 255, 255]),
         );
 
-        // Case 1: 2 non-overlapping regions -> 2 separate windows + 2 objects, shared palette.
         let cue_non_overlap = EncodeCue::new(1000, 3000, vec![top.clone(), bottom.clone()]);
         let sup1 = encode_pgs(&[cue_non_overlap], PgsEncodeOptions::new(1920, 1080))
             .expect("2 non-overlapping regions should encode");
@@ -1804,7 +1704,6 @@ mod tests {
         assert_eq!(frame1.compositions[0].y, 50);
         assert_eq!(frame1.compositions[1].y, 900);
 
-        // Case 2: 2 overlapping regions with strict_bluray=true -> auto-composited into 1 window/object.
         let overlap_a = EncodeRegion::from_rgba(
             100,
             100,
@@ -1832,8 +1731,6 @@ mod tests {
         assert_eq!(ds2[0].windows[0].windows[0].width, 60);
         assert_eq!(ds2[0].windows[0].windows[0].height, 30);
 
-        // Case 3: 3 non-overlapping regions with strict_bluray=true -> smart greedy 2-window merge
-        // reduces to 2 compact non-overlapping BD-ROM windows (top stays separate, mid+bottom merge).
         let mid = EncodeRegion::from_rgba(
             100,
             500,
@@ -1856,7 +1753,7 @@ mod tests {
     #[test]
     fn palette_only_fades_emit_0x80_updates_without_reencoding_ods() {
         let mut opts = PgsEncodeOptions::new(1920, 1080);
-        opts.palette_fade_fps = Some(10.0); // 100ms step
+        opts.palette_fade_fps = Some(10.0);
 
         let mut cue = EncodeCue::new(
             1000,
@@ -1877,10 +1774,8 @@ mod tests {
         let sup = encode_pgs(&[cue], opts).expect("fade encode should succeed");
         let dsets = parse_all_display_sets(&sup);
 
-        // EpochStart (1000) + 5 fade-in steps (1100..=1500) + 4 fade-out steps (2600..=2900) + clear (3000) = 11 DS
         assert_eq!(dsets.len(), 11);
 
-        // DS 0: EpochStart with WDS + PDS v0 + ODS
         assert_eq!(dsets[0].pts_ms(), 1000);
         assert!(dsets[0].composition.as_ref().unwrap().is_epoch_start());
         assert!(!dsets[0].composition.as_ref().unwrap().is_palette_update_only());
@@ -1888,7 +1783,6 @@ mod tests {
         assert_eq!(dsets[0].windows.len(), 1);
         assert_eq!(dsets[0].palettes[0].version, 0);
 
-        // Intermediate DS 1..=9: Normal PCS with palette_update_flag = 0x80, NO WDS, NO ODS, incrementing palette_version.
         for (idx, ds) in dsets[1..=9].iter().enumerate() {
             let pcs = ds.composition.as_ref().unwrap();
             assert_eq!(pcs.composition_state, 0x00);
@@ -1900,7 +1794,6 @@ mod tests {
             assert_eq!(ds.palettes[0].version, (idx + 1) as u8);
         }
 
-        // Verify alpha ramps up during fade-in, peaks at 255 at 1500ms, and ramps down during fade-out.
         let mut parser = PgsParser::new();
         assert_eq!(parser.parse(&sup), 11);
         let alphas: Vec<u8> = (0..=9)
@@ -1909,10 +1802,10 @@ mod tests {
         assert_eq!(alphas[0], 0);
         assert!(alphas[1] > 0 && alphas[1] < alphas[2]);
         assert!(alphas[2] < alphas[3] && alphas[3] < alphas[4]);
-        assert_eq!(alphas[5], 255); // full opacity at t = 500ms (1500ms)
+        assert_eq!(alphas[5], 255);
         assert!(alphas[6] < 255 && alphas[6] > alphas[7]);
         assert!(alphas[7] > alphas[8] && alphas[8] > alphas[9] && alphas[9] > 0);
-        assert!(parser.render_at_index(10).is_none()); // clear DS at 3000ms
+        assert!(parser.render_at_index(10).is_none());
     }
 
     #[test]
@@ -1954,21 +1847,17 @@ mod tests {
         let dsets = parse_all_display_sets(&combined);
         assert_eq!(dsets.len(), 4);
 
-        // Verify composition_number incremented continuously across incremental calls: 0, 1, 2, 3.
         for (i, ds) in dsets.iter().enumerate() {
             assert_eq!(ds.composition.as_ref().unwrap().composition_number, i as u16);
         }
 
-        // Forced flag set on cue1 (0x40), cropped bit (0x80) NEVER set.
         let obj1 = dsets[0].composition.as_ref().unwrap().composition_objects[0];
         assert_eq!(obj1.cropped_flag, 0x40);
         assert!(!obj1.has_cropping());
 
-        // Forced flag clear on cue2 (0x00).
         let obj2 = dsets[2].composition.as_ref().unwrap().composition_objects[0];
         assert_eq!(obj2.cropped_flag, 0x00);
 
-        // Incremental feed into PgsParser works cleanly.
         let mut parser = PgsParser::new();
         assert_eq!(parser.feed(&b1), 2);
         assert_eq!(parser.feed(&b2), 2);
@@ -2000,7 +1889,6 @@ mod tests {
             Err(EncodeError::InvalidConfig(_))
         ));
 
-        // PTS overflow check (> u32::MAX / 90 ms)
         let overflow_cue = EncodeCue::new(
             MAX_PTS_MS,
             MAX_PTS_MS + 100,
@@ -2017,7 +1905,6 @@ mod tests {
             Err(EncodeError::InvalidTiming(_))
         ));
 
-        // Overlapping cues: RejectOverlaps vs FlattenOverlaps
         let c1 = EncodeCue::new(
             1000,
             3000,
@@ -2051,7 +1938,6 @@ mod tests {
         let flattened_sup =
             encode_pgs(&[c1, c2], PgsEncodeOptions::new(1920, 1080)).expect("flatten works");
         let dsets = parse_all_display_sets(&flattened_sup);
-        // [1000..2000) -> [2000..3000) (2 objects!) -> [3000..4000) -> clear @ 4000
         assert_eq!(dsets.len(), 4);
         assert_eq!(dsets[0].pts_ms(), 1000);
         assert_eq!(dsets[0].composition.as_ref().unwrap().composition_objects.len(), 1);
@@ -2065,8 +1951,6 @@ mod tests {
 
     #[test]
     fn color_matrix_auto_and_pre_indexed_requantization() {
-        // Pure green [0, 255, 0, 255] differs measurably between BT.709 limited (Y=173)
-        // and BT.601 limited (Y=145).
         let cue = EncodeCue::new(
             1000,
             2000,
@@ -2082,16 +1966,13 @@ mod tests {
         let sup_hd = encode_pgs(&[cue.clone()], PgsEncodeOptions::new(1920, 1080)).unwrap();
         let sup_sd = encode_pgs(&[cue], PgsEncodeOptions::new(720, 576)).unwrap();
 
-        // Locate PDS segment bytes (type 0x14) and inspect entry 1's Y byte.
         let find_pds_entry1_y = |sup: &[u8]| -> u8 {
             let mut off = 0;
             while off + 13 <= sup.len() {
                 let seg_type = sup[off + 10];
                 let seg_len = u16::from_be_bytes([sup[off + 11], sup[off + 12]]) as usize;
                 if seg_type == SEG_PDS {
-                    // payload: [pal_id, pal_ver, (id, Y, Cr, Cb, A)...]
                     let payload = &sup[off + 13..off + 13 + seg_len];
-                    // entry 0 is at payload[2..7], entry 1 is at payload[7..12]
                     assert_eq!(payload[7], 1);
                     return payload[8];
                 }
@@ -2100,11 +1981,9 @@ mod tests {
             panic!("PDS not found");
         };
 
-        assert_eq!(find_pds_entry1_y(&sup_hd), 173); // BT.709 limited green Y
-        assert_eq!(find_pds_entry1_y(&sup_sd), 145); // BT.601 limited green Y
+        assert_eq!(find_pds_entry1_y(&sup_hd), 173);
+        assert_eq!(find_pds_entry1_y(&sup_sd), 145);
 
-        // Pre-indexed image with 256 distinct opaque colors (>254 visible) falls back cleanly
-        // to RGBA quantization and omits index 0xFF.
         let mut pal256 = Vec::with_capacity(256);
         let mut idx256 = Vec::with_capacity(256);
         for i in 0u16..256 {
@@ -2128,7 +2007,6 @@ mod tests {
     fn ffmpeg_ffprobe_verifies_encoded_sup() {
         use std::process::Command;
 
-        // Check if ffprobe is available; skip gracefully if absent.
         let probe_check = Command::new("ffprobe").arg("-version").output();
         if probe_check.is_err() {
             return;
@@ -2183,8 +2061,6 @@ mod tests {
             .output()
             .expect("ffprobe invocation failed");
 
-        // Exercise FFmpeg's full supdec + pgssubdec decoder by overlaying the PGS stream
-        // onto a synthetic black frame stream into the null sink.
         let ffmpeg_res = Command::new("ffmpeg")
             .args([
                 "-v",
@@ -2223,8 +2099,6 @@ mod tests {
 
     #[test]
     fn strict_bluray_smart_two_window_merge_and_roundtrip() {
-        // 2 close top signs + 1 distant bottom dialogue -> merges only the 2 close top signs,
-        // keeping 2 compact non-overlapping BD-ROM windows instead of 1 giant 1080p canvas.
         let sign1 = EncodeRegion::from_rgba(
             660,
             20,
@@ -2254,34 +2128,25 @@ mod tests {
         let dsets = parse_all_display_sets(&sup);
         let wds = &dsets[0].windows[0].windows;
         assert_eq!(wds.len(), 2, "must emit 2 compact BD-ROM windows");
-        // Window 0: merged top signs (660, 20, 200x70)
         assert_eq!((wds[0].x, wds[0].y, wds[0].width, wds[0].height), (660, 20, 200, 70));
-        // Window 1: untouched bottom dialogue (460, 960, 800x50)
         assert_eq!((wds[1].x, wds[1].y, wds[1].width, wds[1].height), (460, 960, 800, 50));
 
-        // Round-trip through PgsParser and verify decoded pixels in all 3 regions.
         let mut parser = PgsParser::new();
         assert_eq!(parser.parse(&sup), 2);
         let frame = parser.render_at_index(0).expect("renders");
         assert_eq!(frame.compositions.len(), 2);
-        // Top sign 1 pixel at (0, 0) of window 0 is yellow
         let p_top1 = &frame.compositions[0].rgba[0..4];
         assert!(p_top1[0] > 245 && p_top1[1] > 245 && p_top1[2] < 10 && p_top1[3] == 255);
-        // Gap row y=35 of window 0 is transparent
         let p_gap = &frame.compositions[0].rgba[(35 * 200) * 4..(35 * 200) * 4 + 4];
         assert_eq!(p_gap[3], 0);
-        // Top sign 2 pixel at (0, 45) of window 0 is cyan
         let p_top2 = &frame.compositions[0].rgba[(45 * 200) * 4..(45 * 200) * 4 + 4];
         assert!(p_top2[0] < 10 && p_top2[1] > 245 && p_top2[2] > 245 && p_top2[3] == 255);
-        // Bottom dialogue pixel in window 1 is white
         let p_bot = &frame.compositions[1].rgba[0..4];
         assert!(p_bot[0] > 250 && p_bot[1] > 250 && p_bot[2] > 250 && p_bot[3] == 255);
     }
 
     #[test]
     fn strict_bluray_cascading_overlap_merge_guarantees_disjoint_windows() {
-        // Bad condition: 3 disjoint regions where a tall bar sits between left and right,
-        // PLUS a 4th region overlapping the left region. Merging left+right would overlap the bar!
         let left = EncodeRegion::from_rgba(100, 100, 40, 40, make_solid_rgba(40, 40, [255, 0, 0, 255]));
         let bar = EncodeRegion::from_rgba(145, 90, 10, 120, make_solid_rgba(10, 120, [0, 255, 0, 255]));
         let right = EncodeRegion::from_rgba(160, 160, 40, 40, make_solid_rgba(40, 40, [0, 0, 255, 255]));
@@ -2312,7 +2177,6 @@ mod tests {
 
     #[test]
     fn build_pgs_palette_and_indices_no_dither_matches_map_rgba_exact() {
-        // Construct 2 regions whose combined unique RGBA colors exceed 254 (triggers median-cut).
         let make_gradient = |offset: u8| -> Vec<u8> {
             let mut out = Vec::with_capacity(32 * 16 * 4);
             for y in 0..16u8 {
@@ -2339,7 +2203,6 @@ mod tests {
         assert_eq!(mapped.len(), 2);
         assert!(palette.len() <= MAX_PGS_PALETTE_ENTRIES);
 
-        // Independently map each region via map_rgba_to_palette and verify bit-for-bit equality.
         let ref1 = map_rgba_to_palette(&r1.pixels.to_rgba(), 32, 16, &palette, DitherMode::None);
         let ref2 = map_rgba_to_palette(&r2.pixels.to_rgba(), 32, 16, &palette, DitherMode::None);
         assert_eq!(mapped[0].as_ref(), ref1.as_slice());
@@ -2348,7 +2211,6 @@ mod tests {
 
     #[test]
     fn pgs_region_cache_hits_eviction_and_hash_collision_safety() {
-        // 1. Repeated \move bitmap hits cache and produces exact identical bytes to fresh encoders.
         let bmp = make_solid_rgba(48, 24, [240, 180, 40, 255]);
         let cues: Vec<EncodeCue> = (0..10u32)
             .map(|i| {
@@ -2375,7 +2237,6 @@ mod tests {
             assert_eq!(f.compositions[0].y, (20 + i * 10) as u16);
         }
 
-        // 2. Bounded eviction: inserting > PGS_CACHE_MAX_ENTRIES keeps both entry & byte counts bounded.
         let mut cache = PgsRegionCache::default();
         for i in 0..(PGS_CACHE_MAX_ENTRIES + 30) {
             let reg = EncodeRegion::from_rgba(
@@ -2392,7 +2253,6 @@ mod tests {
             assert!(cache.total_bytes <= PGS_CACHE_MAX_BYTES);
         }
 
-        // 3. Hash collision safety: forced identical hash with different pixels must NEVER false-hit.
         let r_a = EncodeRegion::from_rgba(0, 0, 8, 8, make_solid_rgba(8, 8, [255, 0, 0, 255]));
         let r_b = EncodeRegion::from_rgba(0, 0, 8, 8, make_solid_rgba(8, 8, [0, 0, 255, 255]));
         let mut collision_cache = PgsRegionCache::default();
@@ -2412,9 +2272,6 @@ mod tests {
 
     #[test]
     fn contiguous_identical_bitmap_palette_change_emits_normal_pds_update() {
-        // 30 contiguous pre-indexed cues with identical geometry & bitmap, changing alpha/color.
-        // Should emit Normal palette-only (0x80) updates without repeating ODS/WDS, and insert a
-        // fresh EpochStart after MAX_NORMAL_UPDATES_PER_EPOCH to keep seeks bounded.
         let indices = vec![1u8; 32 * 16];
         let mut cues = Vec::new();
         for i in 0..30u32 {
@@ -2438,15 +2295,12 @@ mod tests {
         opts.color_matrix = ColorMatrix::Bt601Full;
         let sup = encode_pgs(&cues, opts).expect("encode contiguous palette-only updates");
         let dsets = parse_all_display_sets(&sup);
-        // 30 cues + 1 trailing clear DS = 31 display sets
         assert_eq!(dsets.len(), 31);
 
-        // DS 0 is EpochStart with ODS+WDS.
         assert!(dsets[0].composition.as_ref().unwrap().is_epoch_start());
         assert_eq!(dsets[0].objects.len(), 1);
         assert_eq!(dsets[0].windows.len(), 1);
 
-        // DS 1..=24 are Normal palette-only updates (NO ODS, NO WDS!).
         for ds in &dsets[1..=MAX_NORMAL_UPDATES_PER_EPOCH as usize] {
             let pcs = ds.composition.as_ref().unwrap();
             assert_eq!(pcs.composition_state, COMP_STATE_NORMAL);
@@ -2456,7 +2310,6 @@ mod tests {
             assert_eq!(ds.palettes.len(), 1);
         }
 
-        // DS 25 starts a fresh EpochStart so seek distance stays bounded!
         assert!(
             dsets[MAX_NORMAL_UPDATES_PER_EPOCH as usize + 1]
                 .composition
@@ -2465,7 +2318,6 @@ mod tests {
                 .is_epoch_start()
         );
 
-        // Round-trip through PgsParser including reverse/random-access seeks!
         let mut parser = PgsParser::new();
         assert_eq!(parser.parse(&sup), 31);
         for i in [0usize, 12, 24, 25, 29, 5, 28, 1] {

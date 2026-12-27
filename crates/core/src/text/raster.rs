@@ -27,10 +27,6 @@ use crate::encode::{
 };
 use crate::text::ir::*;
 
-// ---------------------------------------------------------------------------
-// Public API Types
-// ---------------------------------------------------------------------------
-
 /// Configuration for rendering text subtitles into positioned RGBA bitmaps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextRenderOptions {
@@ -160,10 +156,6 @@ pub fn plain_cues_to_document(
     }
 }
 
-// ---------------------------------------------------------------------------
-// BiDi Data Source (powered by swash's built-in Unicode tables, zero extra data)
-// ---------------------------------------------------------------------------
-
 struct SwashBidiDataSource;
 
 impl BidiDataSource for SwashBidiDataSource {
@@ -197,10 +189,6 @@ impl BidiDataSource for SwashBidiDataSource {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Font Registry & Fallback Resolution
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum FontKey {
     Engine(FontId),
@@ -229,9 +217,7 @@ struct LoadedFace {
     hb_font: HbFont,
     cache_key: CacheKey,
     metrics: CachedFaceMetrics,
-    /// Bitset for ASCII codepoints `0..128` indicating whether this face maps the char.
     ascii_coverage: [u64; 2],
-    /// Memoized charmap coverage for non-ASCII codepoints.
     non_ascii_coverage: HashMap<char, bool>,
 }
 
@@ -624,7 +610,6 @@ impl<'a> FontResolver<'a> {
         }
     }
 
-    /// Fast coverage check when the face is already loaded in `engine_cache`/`embedded_cache`.
     #[inline]
     fn cached_face_has_char(&mut self, key: FontKey, ch: char) -> Option<bool> {
         match key {
@@ -633,10 +618,6 @@ impl<'a> FontResolver<'a> {
         }
     }
 
-    /// Zero-allocation cmap membership probe: checks already-cached faces (via ASCII bitset +
-    /// memoized non-ASCII map) or transient `db.with_face_data` without copying font files or
-    /// constructing `HbFont`. Lazily records a 40-byte Unicode 256-codepoint page bitmask per
-    /// probed engine face so subsequent characters in uncovered scripts skip file open/mmap in O(1).
     fn face_has_char(&mut self, key: FontKey, ch: char) -> bool {
         match key {
             FontKey::Engine(id) => {
@@ -758,29 +739,24 @@ impl<'a> FontResolver<'a> {
         italic: bool,
         fallbacks: &[String],
     ) -> Option<MatchedFace> {
-        // 1. Exact (case-insensitive) requested family
         if let Some(m) = self.match_family_lower(requested_lower, weight, italic) {
             return Some(m);
         }
-        // 2. Metric-compatible aliases for requested family
         for &alias in metric_compatible_aliases(requested) {
             if let Some(m) = self.match_family(alias, weight, italic) {
                 return Some(m);
             }
         }
-        // 3. Caller-provided fallback families
         for fb in fallbacks {
             if let Some(m) = self.match_family(fb, weight, italic) {
                 return Some(m);
             }
         }
-        // 4. Generic sans-serif aliases
         for &alias in metric_compatible_aliases("sans-serif") {
             if let Some(m) = self.match_family(alias, weight, italic) {
                 return Some(m);
             }
         }
-        // 5. Any loaded face matching weight/italic closest (embedded first, then engine)
         let mut best: Option<(FontKey, u32, u16, bool)> = None;
         for (entries, is_emb) in [
             (&self.embedded_family_index.all_faces, true),
@@ -822,7 +798,6 @@ impl<'a> FontResolver<'a> {
         italic: bool,
         fallbacks: &[String],
     ) -> MatchedFace {
-        // Keep control/format chars on preferred font
         if ch.is_control()
             || matches!(
                 ch,
@@ -831,8 +806,6 @@ impl<'a> FontResolver<'a> {
         {
             return preferred;
         }
-        // Fast path: if `preferred` is already loaded in cache, check its O(1) ASCII bitset /
-        // memoized coverage map directly before touching the fallback HashMap.
         let cached_pref_has = self.cached_face_has_char(preferred.key, ch);
         if cached_pref_has == Some(true) {
             return preferred;
@@ -850,7 +823,6 @@ impl<'a> FontResolver<'a> {
             preferred
         } else {
             let mut found = None;
-            // Try caller fallback families
             for fb in fallbacks {
                 if let Some(cand) = self.match_family(fb, weight, italic) {
                     if self.face_has_char(cand.key, ch) {
@@ -860,11 +832,6 @@ impl<'a> FontResolver<'a> {
                 }
             }
             if found.is_none() {
-                // Lazily build and stably sort candidates by ascending `(score, original_index)`
-                // for `(weight, italic)`. Because `sort_by_key` is stable and `score` depends
-                // solely on `(emb_pen, face.italic, face.weight)`, the FIRST face containing `ch`
-                // is guaranteed to be the exact global minimum-score match — stopping immediately
-                // without loading or scanning the remaining faces.
                 if !self.sorted_fallback_cache.contains_key(&(weight, italic)) {
                     let mut sorted = Vec::with_capacity(
                         self.embedded_family_index.all_faces.len()
@@ -920,20 +887,23 @@ impl<'a> FontResolver<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bounded LRU Glyph Alpha-Mask Cache & Reusable Blur Scratch
-// ---------------------------------------------------------------------------
-
 const GLYPH_CACHE_DEFAULT_MAX_ENTRIES: usize = 4096;
-const GLYPH_CACHE_DEFAULT_MAX_BYTES: usize = 24 * 1024 * 1024; // 24 MiB cap
-const GLYPH_CACHE_MAX_SINGLE_ENTRY_BYTES: usize = 1024 * 1024; // 1 MiB max per glyph
+const GLYPH_CACHE_DEFAULT_MAX_BYTES: usize = 24 * 1024 * 1024;
+const GLYPH_CACHE_MAX_SINGLE_ENTRY_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+struct GlyphMaskFlags {
+    faux_bold: bool,
+    faux_italic: bool,
+    is_stroke: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct GlyphMaskKey {
     face_cache_key: CacheKey,
     glyph_id: u16,
     size_q: u32,
-    flags: u8, // bit 0: faux_bold, bit 1: faux_italic, bit 2: is_stroke
+    flags: GlyphMaskFlags,
     scale_x_q: u32,
     scale_y_q: u32,
     bord_x_q: u32,
@@ -1138,9 +1108,8 @@ struct BlurScratch {
 }
 
 impl BlurScratch {
-    /// Keep reusable buffers bounded so a one-off gigantic mask does not pin huge RAM forever.
     fn trim_if_excessive(&mut self) {
-        const MAX_KEEP_FLOATS: usize = 4 * 1024 * 1024; // 16 MiB per buffer
+        const MAX_KEEP_FLOATS: usize = 4 * 1024 * 1024;
         if self.buf_a.capacity() > MAX_KEEP_FLOATS {
             self.buf_a = Vec::new();
         }
@@ -1152,10 +1121,6 @@ impl BlurScratch {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// TextSubtitleEngine
-// ---------------------------------------------------------------------------
 
 struct FontStore {
     db: Database,
@@ -1169,8 +1134,6 @@ struct FontStore {
     empty_embedded_family_index: FamilyIndex,
     empty_embedded_cache: HashMap<FontId, LoadedFace>,
     embedded_fonts_cache: Option<CachedEmbeddedFonts>,
-    /// Persisted caches keyed to `last_fallbacks` and `has_embedded` so repeated
-    /// `render_document` / `render_event_at_time` calls skip fallback re-sorting & re-probing.
     last_fallbacks: Vec<String>,
     last_has_embedded: bool,
     sorted_fallback_cache: HashMap<(u16, bool), Vec<FallbackCandidate>>,
@@ -1379,7 +1342,7 @@ impl TextSubtitleEngine {
             &active,
             time_ms,
             options,
-            true,
+            SimpleFadeApplication::Apply,
             &mut resolver,
             &mut self.scale_ctx,
             &mut self.zeno_scratch,
@@ -1418,8 +1381,6 @@ impl TextSubtitleEngine {
             return Ok(Vec::new());
         }
 
-        // Sort events once by `(start_ms, doc_idx)` for O(N log N) sweep-line traversal
-        // and O(N) overlap detection for simple-fade optimization.
         sorted_events.sort_by_key(|&(idx, ev)| (ev.start_ms, idx));
 
         let mut has_overlap = vec![false; sorted_events.len()];
@@ -1438,8 +1399,6 @@ impl TextSubtitleEngine {
             .make_resolver(&doc.embedded_fonts, &options.fallback_font_families);
         let fps = options.animation_fps.unwrap_or(23.976);
 
-        // Collect all exact discrete timeline boundaries plus continuous ramp boundaries
-        // (when sampling `fps > 0.0`) so constant plateaus collapse into single frames.
         let mut boundaries = BTreeSet::new();
         for (sorted_i, &(_, ev)) in sorted_events.iter().enumerate() {
             boundaries.insert(ev.start_ms);
@@ -1557,7 +1516,6 @@ impl TextSubtitleEngine {
                 continue;
             }
 
-            // Sweep-line update: drop expired events and admit events starting at or before `seg_start`.
             active.retain(|&(_, ev)| ev.end_ms > seg_start);
             let mut pushed = false;
             while next_ev < sorted_events.len() && sorted_events[next_ev].1.start_ms <= seg_start {
@@ -1578,8 +1536,6 @@ impl TextSubtitleEngine {
             }
             let any_forced = active.iter().any(|&(_, ev)| ev.forced);
 
-            // Fast-path: single active event whose ONLY continuous animation is simple `\fad(t1, t2)`
-            // spanning the full segment, with `optimize_simple_fade == true`.
             if options.optimize_simple_fade && active.len() == 1 {
                 let (_, ev) = active[0];
                 if ev.start_ms == seg_start
@@ -1598,7 +1554,7 @@ impl TextSubtitleEngine {
                                 &active,
                                 sample_t,
                                 options,
-                                false, // keep full opacity; PGS applies palette fade!
+                                SimpleFadeApplication::Defer,
                                 &mut resolver,
                                 &mut self.scale_ctx,
                                 &mut self.zeno_scratch,
@@ -1623,7 +1579,6 @@ impl TextSubtitleEngine {
                 }
             }
 
-            // Check if any active event is actually varying inside `(seg_start, seg_end)`.
             let needs_sampling = if fps <= 0.0 {
                 active.iter().any(|&(_, ev)| {
                     event_has_non_simple_fade_continuous_anim(ev)
@@ -1651,7 +1606,7 @@ impl TextSubtitleEngine {
                     seg_end,
                     sample_t,
                     options,
-                    true,
+                    SimpleFadeApplication::Apply,
                     &mut doc_cache,
                     &mut resolver,
                     &mut self.scale_ctx,
@@ -1672,7 +1627,6 @@ impl TextSubtitleEngine {
                     );
                 }
             } else if fps <= 0.0 {
-                // Static midpoint snapshot mode.
                 let mid_t = seg_start + (seg_end - seg_start) / 2;
                 let regions = render_frame_cached(
                     doc,
@@ -1682,7 +1636,7 @@ impl TextSubtitleEngine {
                     seg_end,
                     mid_t,
                     options,
-                    true,
+                    SimpleFadeApplication::Apply,
                     &mut doc_cache,
                     &mut resolver,
                     &mut self.scale_ctx,
@@ -1703,7 +1657,6 @@ impl TextSubtitleEngine {
                     );
                 }
             } else {
-                // Sample continuous animation at `fps`.
                 let dt_ms = 1000.0 / (fps as f64);
                 let dur = (seg_end - seg_start) as f64;
                 let num_steps = ((dur / dt_ms).ceil() as usize).max(1);
@@ -1726,7 +1679,7 @@ impl TextSubtitleEngine {
                         seg_end,
                         sample_t,
                         options,
-                        true,
+                        SimpleFadeApplication::Apply,
                         &mut doc_cache,
                         &mut resolver,
                         &mut self.scale_ctx,
@@ -2003,8 +1956,6 @@ fn classify_event(ev: &TimedTextEvent) -> EventAnimKind {
     }
 
     if has_fade {
-        // Vector clip + fade multiplies in `(a * fade) * cov / 255` order; fall back to Dynamic
-        // to preserve exact 0-LSB rounding parity.
         if event_has_static_vector_clip(ev) {
             return EventAnimKind::Dynamic;
         }
@@ -2061,10 +2012,6 @@ fn push_or_merge_cue(out: &mut Vec<EncodeCue>, cue: EncodeCue) {
     }
     out.push(cue);
 }
-
-// ---------------------------------------------------------------------------
-// Style Resolution & Time Interpolation (`\t`, `\fad`, `\fade`, `\move`)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 struct ResolvedSpanStyle {
@@ -2416,11 +2363,22 @@ fn resolve_event_base_style<'a>(
         .unwrap_or(&options.default_style)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SimpleFadeApplication {
+    Apply,
+    Defer,
+}
+
+#[inline]
+fn ass_alpha_to_opacity(alpha: u8) -> f32 {
+    (255.0 - alpha as f32) / 255.0
+}
+
 fn compute_fade_alpha(
     fade: Option<FadeEffect>,
     rel_ms: f32,
     dur_ms: f32,
-    apply_simple_fade: bool,
+    simple_fade: SimpleFadeApplication,
 ) -> f32 {
     match fade {
         None => 1.0,
@@ -2428,7 +2386,7 @@ fn compute_fade_alpha(
             fade_in_ms,
             fade_out_ms,
         }) => {
-            if !apply_simple_fade {
+            if simple_fade == SimpleFadeApplication::Defer {
                 return 1.0;
             }
             let mut alpha = 1.0f32;
@@ -2456,10 +2414,9 @@ fn compute_fade_alpha(
             t3,
             t4,
         }) => {
-            // Complex fade alphas are ASS inverted (`0` = opaque, `255` = transparent).
-            let op1 = (255.0 - a1 as f32) / 255.0;
-            let op2 = (255.0 - a2 as f32) / 255.0;
-            let op3 = (255.0 - a3 as f32) / 255.0;
+            let op1 = ass_alpha_to_opacity(a1);
+            let op2 = ass_alpha_to_opacity(a2);
+            let op3 = ass_alpha_to_opacity(a3);
             let t = rel_ms;
             let f1 = t1 as f32;
             let f2 = t2 as f32;
@@ -2480,10 +2437,6 @@ fn compute_fade_alpha(
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Scaling & Coordinate Helpers
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
 struct RenderScales {
@@ -2541,10 +2494,6 @@ impl RenderScales {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Path Construction, ASS `\p` Drawing (incl. Cubic B-Splines), & 3D Projection
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Default)]
 struct VectorPath {
@@ -2659,14 +2608,11 @@ impl VectorPath {
                 dy = ny;
             }
             if has_rot {
-                // Rz
                 let x1 = dx * cz - dy * sz;
                 let y1 = dx * sz + dy * cz;
-                // Ry
                 let x2 = x1 * cy;
                 let y2 = y1;
                 let z2 = -x1 * sy;
-                // Rx
                 let x3 = x2;
                 let y3 = y2 * cx - z2 * sx;
                 let z3 = y2 * sx + z2 * cx;
@@ -2680,8 +2626,6 @@ impl VectorPath {
     }
 }
 
-/// Convert ASS `\p` drawing commands (including uniform cubic B-splines `s`/`p`/`c`)
-/// into a `VectorPath` scaled by `(sx, sy)`.
 fn build_drawing_path(commands: &[DrawingCommand], scale: u8, sx: f32, sy: f32) -> VectorPath {
     let shift = scale.saturating_sub(1).min(20);
     let inv_scale = 1.0 / ((1u32 << shift) as f32);
@@ -2711,10 +2655,8 @@ fn build_drawing_path(commands: &[DrawingCommand], scale: u8, sx: f32, sy: f32) 
             pts.clear();
             return;
         }
-        // Uniform cubic B-spline to cubic Bézier conversion (matches libass/ass_drawing.c).
         if closed {
             let n = pts.len();
-            // Move/line to exact evaluation point matching segment i = 0 (`p0=pts[n-1], p1=pts[0], p2=pts[1]`).
             let p_start = bspline_eval(pts[n - 1], pts[0], pts[1]);
             path.line_to(p_start.x, p_start.y);
             for i in 0..n {
@@ -2727,7 +2669,6 @@ fn build_drawing_path(commands: &[DrawingCommand], scale: u8, sx: f32, sy: f32) 
             }
             path.close();
         } else {
-            // Open spline: triple endpoint multiplicity anchors curve exactly at P0 and Pn.
             let mut ext = Vec::with_capacity(pts.len() + 4);
             ext.push(pts[0]);
             ext.push(pts[0]);
@@ -2832,10 +2773,6 @@ fn bspline_segment_to_bezier(p1: Point, p2: Point, p3: Point) -> (Point, Point, 
     (c1, c2, end)
 }
 
-// ---------------------------------------------------------------------------
-// Rasterization & Blur Filters (`\blur`, `\be`)
-// ---------------------------------------------------------------------------
-
 struct AlphaMask {
     left: i32,
     top: i32,
@@ -2873,7 +2810,6 @@ fn rasterize_fill(path: &VectorPath, scratch: &mut Scratch) -> AlphaMask {
     }
 }
 
-/// Rasterize an outline stroke with isotropic OR anisotropic `(bord_x, bord_y)` radii.
 fn rasterize_stroke(
     path: &VectorPath,
     bord_x: f32,
@@ -2906,7 +2842,6 @@ fn rasterize_stroke(
         };
     }
 
-    // Anisotropic border: scale points by (1/bx, 1/by), stroke width 2.0, then scale back by (bx, by).
     let bx = bord_x.max(0.05);
     let by = bord_y.max(0.05);
     let inv_bx = 1.0 / bx;
@@ -2932,9 +2867,11 @@ fn rasterize_stroke(
     }
 }
 
-/// Apply `\be<n>` (3x3 binomial kernel `[1,2,1]/4` horizontal + vertical, `n` passes, clamped to 127)
-/// and `\blur<r>` (exact row-SIMD separable Gaussian for small radii, O(1)-per-pixel 3-pass
-/// fractional-edge sliding box blur for `sigma >= 1.2`) using reusable scratch buffers.
+#[inline]
+fn large_blur_edges_to_sigma(be: u32) -> f32 {
+    (0.5 * be as f32).sqrt()
+}
+
 fn apply_blur_and_be(
     mask: AlphaMask,
     blur_sigma: f32,
@@ -2951,10 +2888,9 @@ fn apply_blur_and_be(
         return mask;
     }
 
-    // For large `\be` (> 6 passes), fold its exact binomial variance (`0.5 * be`) into the
-    // O(1) Gaussian approximation; for small `\be <= 6`, execute exact `[1,2,1]/4` passes.
     let (eff_sigma, exact_be) = if be > 6 {
-        ((sigma * sigma + 0.5 * be as f32).sqrt().min(128.0), 0usize)
+        let be_sigma = large_blur_edges_to_sigma(be as u32);
+        (sigma.hypot(be_sigma).min(128.0), 0usize)
     } else {
         (sigma, be)
     };
@@ -3028,8 +2964,6 @@ fn apply_blur_and_be(
     }
 }
 
-/// Exact row-contiguous separable Gaussian blur (`buf_a` -> `buf_b` -> `buf_a`).
-/// Used for small `sigma < 1.2` where radius <= 4 (at most 9 taps).
 fn separable_gaussian_simd(
     buf_a: &mut [f32],
     buf_b: &mut [f32],
@@ -3058,7 +2992,6 @@ fn separable_gaussian_simd(
         *v *= inv_sum;
     }
 
-    // Horizontal pass: buf_a -> buf_b (split edge vs branchless interior).
     let left_end = radius.min(w);
     let right_start = w.saturating_sub(radius).max(left_end);
     for y in 0..h {
@@ -3097,7 +3030,6 @@ fn separable_gaussian_simd(
         }
     }
 
-    // Vertical pass: buf_b -> buf_a in row-contiguous `(y, k, x)` order (auto-vectorizable SIMD).
     for y in 0..h {
         let k_start = radius.saturating_sub(y);
         let k_end = (radius + (h - 1 - y)).min(radius * 2);
@@ -3113,9 +3045,6 @@ fn separable_gaussian_simd(
     }
 }
 
-/// Fast O(1)-per-pixel 3-pass sliding-window fractional-edge box blur (`[alpha, 1, ..., 1, alpha]`),
-/// matching exact continuous Gaussian variance `sigma^2` with zero quantization steps and
-/// 100% row-contiguous SIMD vertical passes.
 fn trapezoid_box_blur_3pass(
     buf_a: &mut [f32],
     buf_b: &mut [f32],
@@ -3130,7 +3059,6 @@ fn trapezoid_box_blur_3pass(
     let sigma = sigma.clamp(0.0, 128.0);
     let sigma2 = sigma * sigma;
     let v_target = sigma2 / 3.0;
-    // Choose integer core radius `r` such that `r*(r+1) <= sigma^2 < (r+1)*(r+2)`.
     let r = ((((1.0 + 4.0 * sigma2).sqrt() - 1.0) * 0.5).floor().max(0.0) as usize).min(128);
     let rf = r as f32;
     let den0 = 2.0 * rf + 1.0;
@@ -3169,7 +3097,6 @@ fn trapezoid_horiz_pass(
     let init_end = (r + 1).min(w);
 
     if has_interior {
-        // Process 4 rows concurrently to expose 4-way ILP across independent running sums.
         let mut y = 0usize;
         while y + 4 <= h {
             let s0 = &src[y * w..(y + 1) * w];
@@ -3327,7 +3254,6 @@ fn trapezoid_vert_pass(
         let has_sub = y >= r;
 
         if has_top_f && has_bot_f && has_sub {
-            // Fast interior path: single pass over all 5 contiguous slices (auto-vectorizes to SIMD).
             let top_f = &src[(y - rp1) * w..(y - r) * w];
             let sub_r = &src[(y - r) * w..(y - r + 1) * w];
             let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
@@ -3382,13 +3308,11 @@ fn trapezoid_vert_pass(
     }
 }
 
-/// Row-contiguous `[1, 2, 1] / 4` binomial filter passes (`buf_a` -> `buf_b` -> `buf_a`).
 fn apply_binomial_be_passes(buf_a: &mut [f32], buf_b: &mut [f32], w: usize, h: usize, passes: usize) {
     if w == 0 || h == 0 {
         return;
     }
     for _ in 0..passes {
-        // Horizontal [1, 2, 1] / 4
         for y in 0..h {
             let srow = &buf_a[y * w..(y + 1) * w];
             let drow = &mut buf_b[y * w..(y + 1) * w];
@@ -3402,7 +3326,6 @@ fn apply_binomial_be_passes(buf_a: &mut [f32], buf_b: &mut [f32], w: usize, h: u
                 drow[w - 1] = (srow[w - 2] + 2.0 * srow[w - 1]) * 0.25;
             }
         }
-        // Vertical [1, 2, 1] / 4 (row-contiguous)
         if h == 1 {
             for x in 0..w {
                 buf_a[x] = buf_b[x] * 0.5;
@@ -3437,10 +3360,6 @@ fn apply_binomial_be_passes(buf_a: &mut [f32], buf_b: &mut [f32], w: usize, h: u
     }
 }
 
-// ---------------------------------------------------------------------------
-// Paragraph Construction, BiDi, HarfRust Shaping, & ASS WrapStyle 0/1/2/3
-// ---------------------------------------------------------------------------
-
 struct PreparedSpan {
     style: ResolvedSpanStyle,
     karaoke: Option<KaraokeTiming>,
@@ -3454,11 +3373,8 @@ struct PreparedDrawing {
 }
 
 struct Paragraph {
-    /// Logical text where inline drawings are represented by U+FFFC (`\u{FFFC}`).
     text: String,
-    /// Per-byte mapping into `event_spans`.
     byte_to_span: Vec<usize>,
-    /// Per-byte optional mapping into `drawings` (only set for U+FFFC bytes).
     byte_to_drawing: Vec<Option<usize>>,
     drawings: Vec<PreparedDrawing>,
 }
@@ -3499,7 +3415,6 @@ fn shape_line_range(
     resolver: &mut FontResolver<'_>,
 ) -> Result<ShapedLine, EncodeError> {
     let mut trimmed = byte_range.clone();
-    // Trim trailing ASCII spaces on wrapped lines so alignment is centered properly.
     while trimmed.end > trimmed.start && para.text.as_bytes()[trimmed.end - 1] == b' ' {
         trimmed.end -= 1;
     }
@@ -3529,7 +3444,6 @@ fn shape_line_range(
         }
         let is_rtl = levels[run.start].is_rtl();
 
-        // Split the BiDi run into uniform (span_idx, is_drawing / MatchedFace) sub-runs.
         enum SubRunKind {
             Text(MatchedFace),
             Drawing(usize),
@@ -3541,7 +3455,6 @@ fn shape_line_range(
         }
 
         let mut sub_runs: Vec<SubRun> = Vec::new();
-        // Hoist `resolve_primary` out of the per-character loop: only resolve when `span_idx` changes.
         let mut cached_span_primary: Option<(usize, MatchedFace)> = None;
         for (rel_i, ch) in para.text[run.clone()].char_indices() {
             let abs_i = run.start + rel_i;
@@ -3593,7 +3506,6 @@ fn shape_line_range(
             }
         }
 
-        // For an RTL run, visual order of sub-runs is reversed (rightmost logical sub-run first visually).
         if is_rtl {
             sub_runs.reverse();
         }
@@ -3701,7 +3613,6 @@ fn shape_line_range(
     })
 }
 
-/// Wrap a single paragraph according to ASS `WrapStyle` (`0`, `1`, `2`, `3`) using UAX #14 breaks.
 #[allow(clippy::too_many_arguments)]
 fn wrap_paragraph(
     para_idx: usize,
@@ -3748,12 +3659,10 @@ fn wrap_paragraph(
         resolver,
     )?;
 
-    // WrapStyle 2 = no automatic wrapping; or single line already fits.
     if wrap_style == 2 || full_line.width <= max_width + 0.5 {
         return Ok(vec![full_line]);
     }
 
-    // Collect UAX #14 break opportunities.
     let mut break_offsets: Vec<usize> = vec![0];
     for (offset, opp) in linebreaks(&para.text) {
         if offset > 0
@@ -3773,7 +3682,6 @@ fn wrap_paragraph(
         return Ok(vec![full_line]);
     }
 
-    // Measure individual tokens + trailing-trimmed width for fast wrap decisions.
     let mut token_widths = Vec::with_capacity(num_tokens);
     let mut token_trimmed_widths = Vec::with_capacity(num_tokens);
     for i in 0..num_tokens {
@@ -3798,29 +3706,11 @@ fn wrap_paragraph(
             0.0
         };
         let full_w = if end > trim_end {
-            // Add width of trailing space(s)
             let space_count = end - trim_end;
-            let sp_w = shape_line_range(
-                para_idx,
-                para,
-                &bidi_info,
-                &bidi_para,
-                trim_end..end,
-                spans,
-                scales,
-                fallbacks,
-                resolver,
-            )
-            .map(|l| l.width)
-            .unwrap_or(0.0);
-            // shape_line_range trims trailing spaces, so estimate space width via non-space sandwich if 0.
-            let actual_sp = if sp_w > 0.0 {
-                sp_w
-            } else {
-                let st = &spans[para.byte_to_span[trim_end]].style;
-                (st.font_size * scales.scale_y * 0.28 * (st.scale_x / 100.0)) * (space_count as f32)
-            };
-            trimmed_w + actual_sp
+            let st = &spans[para.byte_to_span[trim_end]].style;
+            let space_w = (st.font_size * scales.scale_y * 0.28 * (st.scale_x / 100.0))
+                * (space_count as f32);
+            trimmed_w + space_w
         } else {
             trimmed_w
         };
@@ -3828,8 +3718,6 @@ fn wrap_paragraph(
         token_trimmed_widths.push(trimmed_w);
     }
 
-    // Prefix sums of full token widths for O(1) range width estimate:
-    // width(i..j) = (prefix[j-1] - prefix[i]) + token_trimmed_widths[j-1].
     let mut prefix = vec![0.0f32; num_tokens + 1];
     for i in 0..num_tokens {
         prefix[i + 1] = prefix[i] + token_widths[i];
@@ -3841,7 +3729,6 @@ fn wrap_paragraph(
         (prefix[j - 1] - prefix[i]) + token_trimmed_widths[j - 1]
     };
 
-    // Step 1: Greedy EOL wrap (used directly for WrapStyle 1, and to find min line count K for 0/3).
     let mut greedy_ranges: Vec<(usize, usize)> = Vec::new();
     let mut cur_start = 0usize;
     while cur_start < num_tokens {
@@ -3860,26 +3747,19 @@ fn wrap_paragraph(
     let chosen_ranges = if wrap_style == 1 || greedy_ranges.len() <= 1 || num_tokens > 128 {
         greedy_ranges
     } else {
-        // Smart balanced wrapping (WrapStyle 0 = top-wider, WrapStyle 3 = bottom-wider)
-        // Find partition of 0..num_tokens into `k = greedy_ranges.len()` lines that
-        // keeps every line <= max_width (when possible) and minimizes imbalance with
-        // directional tie-breaking.
         let k = greedy_ranges.len();
         let total_w = range_width(0, num_tokens);
         let ideal_w = total_w / (k as f32);
         let top_wider = wrap_style == 0;
 
-        // dp[lines][end_tok] = (best_cost, prev_tok)
         let inf = f32::INFINITY;
         let mut dp = vec![vec![(inf, 0usize); num_tokens + 1]; k + 1];
         dp[0][0] = (0.0, 0);
 
         for l in 1..=k {
             let line_bias_weight = if top_wider {
-                // Favor wider lines near the top (smaller l -> lower penalty for being wider than ideal)
                 0.02 * ((k - l) as f32)
             } else {
-                // WrapStyle 3: favor wider lines near the bottom
                 0.02 * ((l - 1) as f32)
             };
             for end in l..=num_tokens {
@@ -3895,12 +3775,9 @@ fn wrap_paragraph(
                         0.0
                     };
                     let diff = w - ideal_w;
-                    // Quadratic balance cost + directional preference for top-wider vs bottom-wider
                     let dir_bias = if top_wider {
-                        // Slightly reward wider top lines (`w > ideal_w` on early lines)
                         -w * line_bias_weight
                     } else {
-                        // Slightly reward wider bottom lines (`w > ideal_w` on later lines)
                         -w * line_bias_weight
                     };
                     let cost = prev_cost + overflow_pen + diff * diff + dir_bias;
@@ -3929,7 +3806,6 @@ fn wrap_paragraph(
     for (tok_s, tok_e) in chosen_ranges {
         let mut b_start = break_offsets[tok_s];
         let b_end = break_offsets[tok_e];
-        // Trim leading spaces introduced at wrap points
         while b_start < b_end && para.text.as_bytes()[b_start] == b' ' {
             b_start += 1;
         }
@@ -3949,10 +3825,6 @@ fn wrap_paragraph(
 
     Ok(lines)
 }
-
-// ---------------------------------------------------------------------------
-// Event Layout, Collision Avoidance, & Layer Compositing
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
 struct CollisionBox {
@@ -4002,6 +3874,19 @@ impl<'a> LaidOutEvent<'a> {
             extra_pad_y: self.extra_pad_y,
             is_auto_positioned: self.is_auto_positioned,
         }
+    }
+}
+
+#[inline]
+fn snap_moving_anchor_to_pixel_grid(
+    event: &TimedTextEvent,
+    anchor_x: f32,
+    anchor_y: f32,
+) -> (f32, f32) {
+    if event.move_effect.is_some() || event.effect != EventEffect::None {
+        (anchor_x.round(), anchor_y.round())
+    } else {
+        (anchor_x, anchor_y)
     }
 }
 
@@ -4090,14 +3975,7 @@ fn apply_motion_to_anchor(
         }
     }
 
-    // Snap moving anchor coordinates to integer pixels so moving bitmaps translate
-    // rigidly without subpixel shimmer and remain bit-identical to PureMove caching.
-    if event.move_effect.is_some() || event.effect != EventEffect::None {
-        anchor_x = anchor_x.round();
-        anchor_y = anchor_y.round();
-    }
-
-    (anchor_x, anchor_y)
+    snap_moving_anchor_to_pixel_grid(event, anchor_x, anchor_y)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4108,7 +3986,7 @@ fn layout_event<'a>(
     time_ms: u32,
     options: &TextRenderOptions,
     scales: RenderScales,
-    apply_simple_fade: bool,
+    simple_fade: SimpleFadeApplication,
     force_full_alpha: bool,
     resolver: &mut FontResolver<'_>,
 ) -> Result<Option<LaidOutEvent<'a>>, EncodeError> {
@@ -4117,7 +3995,7 @@ fn layout_event<'a>(
     let fade_alpha = if force_full_alpha {
         1.0
     } else {
-        compute_fade_alpha(event.fade, rel_ms, dur_ms, apply_simple_fade)
+        compute_fade_alpha(event.fade, rel_ms, dur_ms, simple_fade)
     };
     if fade_alpha <= 0.001 {
         return Ok(None);
@@ -4131,7 +4009,6 @@ fn layout_event<'a>(
     let mut effective_clip = event.clip.clone();
     let mut prepared_spans: Vec<PreparedSpan> = Vec::with_capacity(event.spans.len());
 
-    // Build paragraphs while resolving each span's style (self-contained per span, honoring Reset).
     let mut paragraphs: Vec<Paragraph> = vec![Paragraph {
         text: String::new(),
         byte_to_span: Vec::new(),
@@ -4139,7 +4016,6 @@ fn layout_event<'a>(
         drawings: Vec::new(),
     }];
 
-    // Track whether we have seen any text requiring fonts
     let mut has_any_visible_content = false;
 
     for span in &event.spans {
@@ -4232,8 +4108,6 @@ fn layout_event<'a>(
                     has_any_visible_content = true;
                     let (min_x, min_y, max_x, max_y) =
                         path.bounds().unwrap_or((0.0, 0.0, 0.0, 0.0));
-                    // Shift drawing horizontally to start at 0 relative to pen_x,
-                    // and vertically apply `\pbo` baseline offset.
                     let width = (max_x - min_x).max(0.0);
                     let pbo_px = st.pbo * scales.scale_y;
                     path.translate(-min_x, -min_y - (max_y - min_y) + pbo_px);
@@ -4292,7 +4166,6 @@ fn layout_event<'a>(
         (scales.screen_w - ml - mr).max(1.0)
     };
 
-    // Effective wrap style: Banner scrolls horizontally on a single line.
     let eff_wrap_style = if matches!(event.effect, EventEffect::Banner { .. }) {
         2
     } else {
@@ -4331,8 +4204,6 @@ fn layout_event<'a>(
         let ax = scales.screen_w * pos_frac.clamp(0.0, 1.0);
         let ay = match vtt.line_fraction {
             Some(lf) => {
-                // Map WebVTT line percentage `0%..100%` cleanly onto `[0, screen_h - block_h]`,
-                // then convert back to alignment anchor `ay` so `block_y` stays exact.
                 let target_top = lf.clamp(0.0, 1.0) * (scales.screen_h - block_h).max(0.0);
                 match v_align {
                     0 => target_top + block_h,
@@ -4438,13 +4309,12 @@ fn compute_collision_dys(
         }
     });
 
-    // Track placed bounding boxes: (x1, y1, x2, y2).
     let mut placed: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(order.len());
     let gap = 4.0f32;
 
     for idx in order {
         let bx = boxes[idx];
-        let v_align = (bx.alignment - 1) / 3; // 0 = bottom, 1 = middle, 2 = top
+        let v_align = (bx.alignment - 1) / 3;
         let pad = bx.extra_pad_y;
         let x1 = bx.block_x;
         let x2 = bx.block_x + bx.block_w.max(1.0);
@@ -4452,9 +4322,8 @@ fn compute_collision_dys(
         let mut y2 = bx.block_y + bx.block_h + pad;
         let h = y2 - y1;
 
-        let push_up = v_align == 0; // bottom-aligned stacks upward; top/mid stack downward
+        let push_up = v_align == 0;
 
-        // Shift until no overlap with any already-placed box
         let mut guard = 0;
         while guard < 64 {
             guard += 1;
@@ -4500,7 +4369,6 @@ fn compute_collision_dys(
     dys
 }
 
-/// Resolve vertical stacking for simultaneous non-`\pos` events sharing alignment zones.
 fn resolve_collisions(events: &mut [LaidOutEvent<'_>], collisions_reverse: bool, screen_h: f32) {
     let boxes: Vec<CollisionBox> = events.iter().map(|e| e.collision_box()).collect();
     let dys = compute_collision_dys(&boxes, collisions_reverse, screen_h);
@@ -4580,7 +4448,6 @@ impl PlacedMask {
     }
 }
 
-/// Composite per-glyph / per-piece masks into one tight `AlphaMask` using `max()` blending.
 fn compose_placed_masks(mut pieces: Vec<PlacedMask>) -> AlphaMask {
     if pieces.is_empty() {
         return AlphaMask {
@@ -4673,7 +4540,6 @@ struct SpanMasks {
 struct ColorPiece {
     mask: AlphaMask,
     color: [u8; 4],
-    /// Optional horizontal karaoke wipe: `(split_x_screen, secondary_rgba)`.
     karaoke_wipe: Option<(f32, [u8; 4])>,
 }
 
@@ -4801,7 +4667,6 @@ fn build_event_pieces(
         None => (ev.anchor_x, ev.anchor_y),
     };
 
-    // Precompute per-span outline & transform flags so we only rasterize strokes when needed.
     let span_plans: Vec<SpanRasterPlan> = ev
         .spans
         .iter()
@@ -4832,10 +4697,28 @@ fn build_event_pieces(
         })
         .collect();
 
-    // Collect per-glyph / per-piece rasterized masks grouped per span (avoiding whole-line zeno blowup).
+    #[derive(Clone, Copy)]
+    struct LineBox {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        first_span_idx: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ActiveDecorationSpan {
+        span_idx: usize,
+        x1: f32,
+        x2: f32,
+        underline_offset: f32,
+        strikeout_offset: f32,
+        thickness: f32,
+    }
+
     let mut span_masks: Vec<SpanMasks> = Vec::new();
     let mut span_mask_map: HashMap<usize, usize> = HashMap::new();
-    let mut line_boxes: Vec<(f32, f32, f32, f32, usize)> = Vec::new(); // (x1, y1, x2, y2, sample_span_idx)
+    let mut line_boxes: Vec<LineBox> = Vec::new();
 
     let mut cur_y = ev.block_y;
     for line in &ev.lines {
@@ -4847,40 +4730,39 @@ fn build_event_pieces(
         let baseline_y = cur_y + line.ascent;
 
         if let Some(first_g) = line.glyphs.first() {
-            line_boxes.push((
-                line_x,
-                cur_y,
-                line_x + line.width,
-                cur_y + line.line_height,
-                first_g.span_idx,
-            ));
+            line_boxes.push(LineBox {
+                x1: line_x,
+                y1: cur_y,
+                x2: line_x + line.width,
+                y2: cur_y + line.line_height,
+                first_span_idx: first_g.span_idx,
+            });
         }
 
-        // Track underline/strikeout horizontal spans on this line.
-        let mut deco_span_start: Option<(usize, f32, f32, f32, f32, f32)> = None; // (span_idx, x1, x2, ul_off, so_off, thick)
+        let mut active_deco: Option<ActiveDecorationSpan> = None;
 
-        let flush_deco = |deco: &mut Option<(usize, f32, f32, f32, f32, f32)>,
+        let flush_deco = |deco: &mut Option<ActiveDecorationSpan>,
                           spans: &[PreparedSpan],
                           span_plans: &[SpanRasterPlan],
                           span_masks: &mut Vec<SpanMasks>,
                           span_mask_map: &mut HashMap<usize, usize>,
                           scratch: &mut Scratch| {
-            let Some((s_idx, x1, x2, ul_off, so_off, thick)) = deco.take() else {
+            let Some(deco) = deco.take() else {
                 return;
             };
-            if x2 <= x1 {
+            if deco.x2 <= deco.x1 {
                 return;
             }
-            let st = &spans[s_idx].style;
-            let plan = &span_plans[s_idx];
+            let st = &spans[deco.span_idx].style;
+            let plan = &span_plans[deco.span_idx];
             let mut raw = VectorPath::default();
             if st.underline {
-                let uy = baseline_y - ul_off;
-                raw.push_rect(x1, uy, x2 - x1, thick);
+                let uy = baseline_y - deco.underline_offset;
+                raw.push_rect(deco.x1, uy, deco.x2 - deco.x1, deco.thickness);
             }
             if st.strikeout {
-                let sy = baseline_y - so_off;
-                raw.push_rect(x1, sy, x2 - x1, thick);
+                let sy = baseline_y - deco.strikeout_offset;
+                raw.push_rect(deco.x1, sy, deco.x2 - deco.x1, deco.thickness);
             }
             if !raw.is_empty() {
                 let path = if plan.has_3d_transform {
@@ -4900,10 +4782,10 @@ fn build_event_pieces(
                 } else {
                     raw
                 };
-                let g_idx = *span_mask_map.entry(s_idx).or_insert_with(|| {
+                let g_idx = *span_mask_map.entry(deco.span_idx).or_insert_with(|| {
                     let i = span_masks.len();
                     span_masks.push(SpanMasks {
-                        span_idx: s_idx,
+                        span_idx: deco.span_idx,
                         fill_masks: Vec::new(),
                         stroke_masks: Vec::new(),
                         min_x: f32::INFINITY,
@@ -4930,35 +4812,34 @@ fn build_event_pieces(
             let gx = line_x + glyph.x + glyph.x_offset;
             let gy = baseline_y - glyph.y_offset;
 
-            // Update underline/strikeout tracking
             if st.underline || st.strikeout {
                 let g_end = line_x + glyph.x + glyph.advance;
-                match &mut deco_span_start {
-                    Some((prev_s, _, end_x, _, _, _)) if *prev_s == glyph.span_idx => {
-                        *end_x = g_end;
+                match &mut active_deco {
+                    Some(prev) if prev.span_idx == glyph.span_idx => {
+                        prev.x2 = g_end;
                     }
                     _ => {
                         flush_deco(
-                            &mut deco_span_start,
+                            &mut active_deco,
                             &ev.spans,
                             &span_plans,
                             &mut span_masks,
                             &mut span_mask_map,
                             scratch,
                         );
-                        deco_span_start = Some((
-                            glyph.span_idx,
-                            line_x + glyph.x,
-                            g_end,
-                            glyph.underline_offset,
-                            glyph.strikeout_offset,
-                            glyph.stroke_size,
-                        ));
+                        active_deco = Some(ActiveDecorationSpan {
+                            span_idx: glyph.span_idx,
+                            x1: line_x + glyph.x,
+                            x2: g_end,
+                            underline_offset: glyph.underline_offset,
+                            strikeout_offset: glyph.strikeout_offset,
+                            thickness: glyph.stroke_size,
+                        });
                     }
                 }
             } else {
                 flush_deco(
-                    &mut deco_span_start,
+                    &mut active_deco,
                     &ev.spans,
                     &span_plans,
                     &mut span_masks,
@@ -4988,7 +4869,6 @@ fn build_event_pieces(
             }
 
             if let Some((p_idx, d_idx)) = glyph.drawing_idx {
-                // Keep `\p` vector drawings on the exact full-drawing vector path.
                 if let Some(dr) = ev
                     .paragraphs
                     .get(p_idx)
@@ -5034,7 +4914,6 @@ fn build_event_pieces(
                 let sy_pct = st.scale_y / 100.0;
 
                 if !plan.has_3d_transform {
-                    // Standard horizontal text: per-glyph rasterization + bounded LRU alpha-mask cache!
                     let qx = (gx * 4.0).round() as i32;
                     let qy = (gy * 4.0).round() as i32;
                     let ix = qx.div_euclid(4);
@@ -5043,8 +4922,11 @@ fn build_event_pieces(
                     let subpx_y = qy.rem_euclid(4) as u8;
 
                     if let Some(loaded) = resolver.get_face(glyph.face.key) {
-                        let base_flags = (glyph.face.faux_bold as u8)
-                            | ((glyph.face.faux_italic as u8) << 1);
+                        let fill_flags = GlyphMaskFlags {
+                            faux_bold: glyph.face.faux_bold,
+                            faux_italic: glyph.face.faux_italic,
+                            is_stroke: false,
+                        };
                         let size_q = (glyph.em_size_px * 16.0).round() as u32;
                         let scale_x_q = (st.scale_x * 10.0).round() as u32;
                         let scale_y_q = (st.scale_y * 10.0).round() as u32;
@@ -5053,7 +4935,7 @@ fn build_event_pieces(
                             face_cache_key: loaded.cache_key,
                             glyph_id: gid,
                             size_q,
-                            flags: base_flags,
+                            flags: fill_flags,
                             scale_x_q,
                             scale_y_q,
                             bord_x_q: 0,
@@ -5063,7 +4945,10 @@ fn build_event_pieces(
                         };
                         let stroke_key = if plan.want_outline {
                             Some(GlyphMaskKey {
-                                flags: base_flags | 0x04,
+                                flags: GlyphMaskFlags {
+                                    is_stroke: true,
+                                    ..fill_flags
+                                },
                                 bord_x_q: plan.bx_q,
                                 bord_y_q: plan.by_q,
                                 ..fill_key
@@ -5132,8 +5017,6 @@ fn build_event_pieces(
                         }
                     }
                 } else if let Some(loaded) = resolver.get_face(glyph.face.key) {
-                    // Rotated / 3D-projected / sheared text: still rasterize PER GLYPH to avoid
-                    // whole-line zeno scanline blowup while preserving exact ASS 3D transforms!
                     let raw_path = build_glyph_outline_path(
                         loaded,
                         gid,
@@ -5177,7 +5060,7 @@ fn build_event_pieces(
         }
 
         flush_deco(
-            &mut deco_span_start,
+            &mut active_deco,
             &ev.spans,
             &span_plans,
             &mut span_masks,
@@ -5187,12 +5070,10 @@ fn build_event_pieces(
         cur_y += line.line_height;
     }
 
-    // Build per-layer rasterized pieces and compute tight bounding box on screen.
     let mut shadow_pieces: Vec<ColorPiece> = Vec::new();
     let mut outline_pieces: Vec<ColorPiece> = Vec::new();
     let mut fill_pieces: Vec<ColorPiece> = Vec::new();
 
-    // Check if event uses BorderStyle::OpaqueBox / OpaqueBoxNoShadow.
     let first_border_style = ev
         .spans
         .first()
@@ -5204,7 +5085,7 @@ fn build_event_pieces(
         BorderStyle::OpaqueBox | BorderStyle::OpaqueBoxNoShadow
     ) && !line_boxes.is_empty()
     {
-        let st = &ev.spans[line_boxes[0].4].style;
+        let st = &ev.spans[line_boxes[0].first_span_idx].style;
         let bx = st.outline_x * scales.border_scale_x;
         let by = st.outline_y * scales.border_scale_y;
         let sx = st.shadow_x * scales.border_scale_x;
@@ -5213,16 +5094,15 @@ fn build_event_pieces(
 
         let mut box_path = VectorPath::default();
         if first_border_style == BorderStyle::OpaqueBoxNoShadow {
-            // Single box behind the entire event.
-            let min_x = line_boxes.iter().map(|b| b.0).fold(f32::INFINITY, f32::min);
-            let min_y = line_boxes.iter().map(|b| b.1).fold(f32::INFINITY, f32::min);
+            let min_x = line_boxes.iter().map(|b| b.x1).fold(f32::INFINITY, f32::min);
+            let min_y = line_boxes.iter().map(|b| b.y1).fold(f32::INFINITY, f32::min);
             let max_x = line_boxes
                 .iter()
-                .map(|b| b.2)
+                .map(|b| b.x2)
                 .fold(f32::NEG_INFINITY, f32::max);
             let max_y = line_boxes
                 .iter()
-                .map(|b| b.3)
+                .map(|b| b.y2)
                 .fold(f32::NEG_INFINITY, f32::max);
             box_path.push_rect(
                 min_x - bx,
@@ -5231,9 +5111,13 @@ fn build_event_pieces(
                 (max_y - min_y) + 2.0 * by,
             );
         } else {
-            // Per-line opaque box padded by outline.
-            for &(x1, y1, x2, y2, _) in &line_boxes {
-                box_path.push_rect(x1 - bx, y1 - by, (x2 - x1) + 2.0 * bx, (y2 - y1) + 2.0 * by);
+            for b in &line_boxes {
+                box_path.push_rect(
+                    b.x1 - bx,
+                    b.y1 - by,
+                    (b.x2 - b.x1) + 2.0 * bx,
+                    (b.y2 - b.y1) + 2.0 * by,
+                );
             }
         }
 
@@ -5289,7 +5173,6 @@ fn build_event_pieces(
         }
     }
 
-    // Compose & blur each span's fill, outline, and shadow layers.
     for sm in span_masks {
         if sm.fill_masks.is_empty() && sm.stroke_masks.is_empty() {
             continue;
@@ -5303,7 +5186,6 @@ fn build_event_pieces(
 
         let fill_raw = compose_placed_masks(sm.fill_masks);
 
-        // Evaluate karaoke state for this span at `ev.rel_ms`.
         let mut fill_rgba = f32_to_rgba(st.primary_color);
         let mut karaoke_wipe: Option<(f32, [u8; 4])> = None;
 
@@ -5317,7 +5199,6 @@ fn build_event_pieces(
                     }
                 }
                 KaraokeKind::Outline => {
-                    // Handled via `plan.want_outline`.
                 }
                 KaraokeKind::Fill => {
                     if ev.rel_ms <= ks {
@@ -5355,12 +5236,10 @@ fn build_event_pieces(
             None
         };
 
-        // Shadow layer (BorderStyle::OutlineAndShadow)
         let want_shadow = st.border_style == BorderStyle::OutlineAndShadow
             && (sx.abs() > 0.01 || sy.abs() > 0.01)
             && st.back_color[3] > 0.5;
         if want_shadow {
-            // In libass, shadow is cast by the union of fill and outline (or just fill if no outline).
             let shad_src = match &outline_blurred {
                 Some(om) if !om.is_empty() => union_masks(&fill_blurred, om),
                 _ => AlphaMask {
@@ -5438,7 +5317,6 @@ fn rasterize_event_clamped(
         blur_scratch,
     );
 
-    // Determine screen-clamped bounding box covering all layers.
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;
@@ -5473,7 +5351,6 @@ fn rasterize_event_clamped(
     let ch = (max_y - min_y) as usize;
     let mut rgba = vec![0u8; cw * ch * 4];
 
-    // Composite strictly in libass layer order: Shadow -> Outline -> Fill.
     for piece in shadow_pieces
         .iter()
         .chain(outline_pieces.iter())
@@ -5482,7 +5359,6 @@ fn rasterize_event_clamped(
         blit_piece(&mut rgba, min_x, min_y, cw, ch, piece);
     }
 
-    // Apply global event fade alpha (`\fad` / `\fade`).
     if ev.fade_alpha < 0.999 {
         for px in rgba.chunks_exact_mut(4) {
             if px[3] != 0 {
@@ -5491,10 +5367,8 @@ fn rasterize_event_clamped(
         }
     }
 
-    // Apply `EventEffect` clip & edge fadeaway (`Banner`, `ScrollUp`, `ScrollDown`).
     apply_event_effect_mask(&mut rgba, min_x, min_y, cw, ch, ev.event.effect, scales);
 
-    // Apply rectangular or vector `\clip` / `\iclip`.
     if !skip_clip {
         if let Some(clip) = &ev.effective_clip {
             apply_clip_mask(&mut rgba, min_x, min_y, cw, ch, clip, scales, scratch);
@@ -5618,7 +5492,6 @@ fn union_masks(a: &AlphaMask, b: &AlphaMask) -> AlphaMask {
     let w = (right - left) as usize;
     let h = (bottom - top) as usize;
 
-    // Fast path when `b` (typically the larger outline mask) already matches the union bbox.
     let mut data = if b.left == left && b.top == top && b.width == w && b.height == h {
         b.data.clone()
     } else {
@@ -5699,7 +5572,6 @@ fn blit_piece(
     let mx0 = (x0 - mask.left) as usize;
 
     let Some((split_x, secondary)) = piece.karaoke_wipe else {
-        // Fast path for non-wipe pieces (99.9% of subtitle blits).
         let [pr, pg, pb, pa] = primary;
         if pa == 0 {
             return;
@@ -6155,7 +6027,6 @@ fn apply_rect_clip_and_fade_to_region(
             dst,
         ))
     } else {
-        // Inverse rectangular clip (`\iclip`)
         let mut min_x = bw;
         let mut min_y = bh;
         let mut max_x = 0usize;
@@ -6301,7 +6172,6 @@ fn eval_cached_move(
         return None;
     }
 
-    // Fast path: completely on-screen, opaque, no Banner/Scroll mask, no static clip.
     if x0 == dst_left
         && y0 == dst_top
         && x1 == dst_left + bmp.width as i32
@@ -6355,7 +6225,7 @@ fn render_frame_cached(
     seg_end: u32,
     time_ms: u32,
     options: &TextRenderOptions,
-    apply_simple_fade: bool,
+    simple_fade: SimpleFadeApplication,
     cache: &mut DocRenderCache,
     resolver: &mut FontResolver<'_>,
     scale_ctx: &mut ScaleContext,
@@ -6369,7 +6239,6 @@ fn render_frame_cached(
         .saturating_mul(4)
         .max(4096 * 4096);
 
-    // Filter to events visible at `time_ms` (fade_alpha > 0.001) and track effective caching kind.
     struct ActiveItem<'a> {
         idx: usize,
         ev: &'a TimedTextEvent,
@@ -6386,7 +6255,7 @@ fn render_frame_cached(
     for &(idx, ev) in active {
         let rel_ms = time_ms.saturating_sub(ev.start_ms) as f32;
         let dur_ms = ev.end_ms.saturating_sub(ev.start_ms).max(1) as f32;
-        let fade_alpha = compute_fade_alpha(ev.fade, rel_ms, dur_ms, apply_simple_fade);
+        let fade_alpha = compute_fade_alpha(ev.fade, rel_ms, dur_ms, simple_fade);
         if fade_alpha <= 0.001 {
             continue;
         }
@@ -6413,8 +6282,6 @@ fn render_frame_cached(
         return Ok(Vec::new());
     }
 
-    // Step 1: If >= 2 auto-positioned events are simultaneously visible, resolve exact collision
-    // vertical shifts `dy` using the same `compute_collision_dys` solver as `render_frame_internal`.
     let mut dynamic_layouts: Vec<Option<LaidOutEvent<'_>>> =
         (0..visible.len()).map(|_| None).collect();
     let mut resolved_dys: Vec<f32> = vec![0.0; visible.len()];
@@ -6442,7 +6309,7 @@ fn render_frame_cached(
                             time_ms,
                             options,
                             scales,
-                            false,
+                            SimpleFadeApplication::Defer,
                             true,
                             resolver,
                         )? {
@@ -6500,7 +6367,7 @@ fn render_frame_cached(
                             time_ms,
                             options,
                             scales,
-                            apply_simple_fade,
+                            simple_fade,
                             false,
                             resolver,
                         )? {
@@ -6552,7 +6419,7 @@ fn render_frame_cached(
                         time_ms,
                         options,
                         scales,
-                        apply_simple_fade,
+                        simple_fade,
                         false,
                         resolver,
                     )? {
@@ -6573,7 +6440,6 @@ fn render_frame_cached(
         }
     }
 
-    // Step 2: Emit each visible event's region in exact layer/document order using its cache tier.
     let mut regions: Vec<EncodeRegion> = Vec::with_capacity(visible.len());
     for (vi, item) in visible.iter().enumerate() {
         let dy = resolved_dys[vi];
@@ -6591,7 +6457,7 @@ fn render_frame_cached(
                         time_ms,
                         options,
                         scales,
-                        false,
+                        SimpleFadeApplication::Defer,
                         true,
                         resolver,
                     )? {
@@ -6670,7 +6536,7 @@ fn render_frame_cached(
                         time_ms,
                         options,
                         scales,
-                        false,
+                        SimpleFadeApplication::Defer,
                         true,
                         resolver,
                     )? {
@@ -6767,7 +6633,7 @@ fn render_frame_cached(
                         time_ms,
                         options,
                         scales,
-                        apply_simple_fade,
+                        simple_fade,
                         false,
                         resolver,
                     )? {
@@ -6807,7 +6673,7 @@ fn render_frame_cached(
                         time_ms,
                         options,
                         scales,
-                        apply_simple_fade,
+                        simple_fade,
                         false,
                         resolver,
                     )? {
@@ -6865,7 +6731,7 @@ fn render_frame_cached(
                         time_ms,
                         options,
                         scales,
-                        apply_simple_fade,
+                        simple_fade,
                         false,
                         resolver,
                     )?
@@ -6900,7 +6766,7 @@ fn render_frame_with_active(
     active_events: &[(usize, &TimedTextEvent)],
     time_ms: u32,
     options: &TextRenderOptions,
-    apply_simple_fade: bool,
+    simple_fade: SimpleFadeApplication,
     resolver: &mut FontResolver<'_>,
     scale_ctx: &mut ScaleContext,
     scratch: &mut Scratch,
@@ -6913,7 +6779,6 @@ fn render_frame_with_active(
 
     let scales = RenderScales::from_doc(doc, options);
 
-    // Sort active events by ASS `layer` ascending (then doc order).
     let mut sorted_active: Vec<(usize, &TimedTextEvent)> = active_events.to_vec();
     if sorted_active.len() > 1 {
         sorted_active.sort_by_key(|&(idx, ev)| (ev.layer, idx));
@@ -6928,7 +6793,7 @@ fn render_frame_with_active(
             time_ms,
             options,
             scales,
-            apply_simple_fade,
+            simple_fade,
             false,
             resolver,
         )? {
@@ -6964,16 +6829,11 @@ fn render_frame_with_active(
     Ok(regions)
 }
 
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
-    /// Discover a native Linux TTF font for text tests, if available.
     fn find_system_ttf() -> Option<Vec<u8>> {
         let candidates = [
             "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
@@ -7066,7 +6926,7 @@ mod tests {
             margin_r: 0.0,
             margin_v: 0.0,
             effect: EventEffect::None,
-            alignment_override: Some(7), // top-left
+            alignment_override: Some(7),
             pos: Some((100.0, 100.0)),
             move_effect: None,
             origin: None,
@@ -7103,7 +6963,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Text without fonts returns TextError.
         let text_cues = vec![PlainTextCue {
             start_ms: 0,
             end_ms: 1000,
@@ -7114,7 +6973,6 @@ mod tests {
         let err = engine.render_plain_cues(&text_cues, &opts).unwrap_err();
         assert!(matches!(err, EncodeError::TextError(_)));
 
-        // Vector `\p1` drawing renders cleanly with zero fonts!
         let mut style = TextStyle::default();
         style.outline_x = 0.0;
         style.outline_y = 0.0;
@@ -7151,14 +7009,13 @@ mod tests {
         };
         let mut style = TextStyle::default();
         style.outline_x = 4.0;
-        style.outline_y = 2.0; // anisotropic border!
+        style.outline_y = 2.0;
         style.shadow_x = 5.0;
         style.shadow_y = 5.0;
         style.primary_color = AssColor::rgba(255, 0, 0, 255);
         style.outline_color = AssColor::rgba(0, 255, 0, 255);
         style.back_color = AssColor::rgba(0, 0, 255, 200);
 
-        // Closed B-spline diamond + blur + 2D/3D rotations (\frz, \frx).
         let spline_cmds = vec![
             DrawingCommand::MoveTo(50.0, 0.0),
             DrawingCommand::SplineStart(100.0, 50.0),
@@ -7191,7 +7048,6 @@ mod tests {
         assert_eq!(regions.len(), 1);
         let r = &regions[0];
         assert!(r.width > 40 && r.height > 40);
-        // Verify red fill, green outline, and blue shadow all rendered.
         assert!(count_color_pixels(r, |p| p[3] > 50 && p[0] > 180 && p[1] < 80) > 100);
         assert!(count_color_pixels(r, |p| p[3] > 30 && p[1] > 100 && p[0] < 100) > 20);
         assert!(count_color_pixels(r, |p| p[3] > 20 && p[2] > 100 && p[0] < 80) > 20);
@@ -7211,7 +7067,6 @@ mod tests {
         style.shadow_x = 0.0;
         style.shadow_y = 0.0;
 
-        // 100x100 square at (100, 100) -> occupies x=[100..200], y=[100..200].
         let mut ev_rect_clip = make_drawing_event(0, 1000, square_commands(100.0));
         ev_rect_clip.clip = Some(ClipSpec {
             inverse: false,
@@ -7239,7 +7094,6 @@ mod tests {
         assert!((regs[0].width as i32 - 40).abs() <= 1, "clipped width {}", regs[0].width);
         assert!((regs[0].height as i32 - 100).abs() <= 1);
 
-        // Vector \iclip punching a 40x40 hole out of the center of the 100x100 square.
         let mut ev_vec_iclip = make_drawing_event(0, 1000, square_commands(100.0));
         ev_vec_iclip.clip = Some(ClipSpec {
             inverse: true,
@@ -7267,7 +7121,6 @@ mod tests {
         let regs2 = engine.render_event_at_time(&doc2, 100, &opts).unwrap();
         assert_eq!(regs2.len(), 1);
         let filled = count_opaque_pixels(&regs2[0]);
-        // 100*100 - 40*40 = 8400
         assert!(
             (filled as i32 - 8400).abs() < 300,
             "expected ~8400 pixels after iclip hole, got {filled}"
@@ -7300,7 +7153,6 @@ mod tests {
             embedded_fonts: Vec::new(),
         };
 
-        // optimize_simple_fade = true -> single full-opacity cue with FadeSpec hint.
         let opts_opt = TextRenderOptions {
             screen_width: 640,
             screen_height: 360,
@@ -7318,7 +7170,6 @@ mod tests {
         );
         assert!(mean_alpha(&cues_opt[0].regions[0]) > 250.0);
 
-        // optimize_simple_fade = false -> sampled frames with varying alpha.
         let opts_sample = TextRenderOptions {
             screen_width: 640,
             screen_height: 360,
@@ -7385,13 +7236,11 @@ mod tests {
         assert!(r0.x < r500.x && r500.x < r990.x, "x progression: {}, {}, {}", r0.x, r500.x, r990.x);
         assert!(r0.y < r500.y && r500.y < r990.y, "y progression: {}, {}, {}", r0.y, r500.y, r990.y);
 
-        // Color transitions from red -> purple -> blue
         let blue_at_0 = count_color_pixels(r0, |p| p[3] > 200 && p[2] > 180);
         let blue_at_end = count_color_pixels(r990, |p| p[3] > 200 && p[2] > 180);
         assert_eq!(blue_at_0, 0);
         assert!(blue_at_end > 1000);
 
-        // Static midpoint snapshot mode (`animation_fps = Some(0.0)`) emits 1 cue.
         let opts_static = TextRenderOptions {
             animation_fps: Some(0.0),
             ..opts
@@ -7408,10 +7257,9 @@ mod tests {
         style.outline_y = 0.0;
         style.shadow_x = 0.0;
         style.shadow_y = 0.0;
-        style.primary_color = AssColor::rgba(255, 255, 0, 255); // yellow active
-        style.secondary_color = AssColor::rgba(0, 0, 255, 255); // blue inactive
+        style.primary_color = AssColor::rgba(255, 255, 0, 255);
+        style.secondary_color = AssColor::rgba(0, 0, 255, 255);
 
-        // Test \k exact discrete step boundary.
         let mut ev_k = make_drawing_event(0, 1000, square_commands(40.0));
         ev_k.spans[0].karaoke = Some(KaraokeTiming {
             kind: KaraokeKind::Instant,
@@ -7441,7 +7289,6 @@ mod tests {
         assert!(count_color_pixels(&cues_k[0].regions[0], |p| p[3] > 200 && p[2] > 200) > 1000);
         assert!(count_color_pixels(&cues_k[1].regions[0], |p| p[3] > 200 && p[0] > 200 && p[1] > 200) > 1000);
 
-        // Test \kf horizontal wipe at midpoint -> roughly half yellow, half blue!
         let mut ev_kf = make_drawing_event(0, 1000, square_commands(100.0));
         ev_kf.spans[0].karaoke = Some(KaraokeTiming {
             kind: KaraokeKind::Fill,
@@ -7473,17 +7320,17 @@ mod tests {
         style.outline_y = 0.0;
         style.shadow_x = 0.0;
         style.shadow_y = 0.0;
-        style.alignment = 2; // bottom-center
+        style.alignment = 2;
 
         let mut ev1 = make_drawing_event(0, 2000, square_commands(50.0));
         ev1.pos = None;
         ev1.alignment_override = Some(2);
-        ev1.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 0, 0])]; // red = event 1
+        ev1.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 0, 0])];
 
         let mut ev2 = make_drawing_event(500, 2000, square_commands(50.0));
         ev2.pos = None;
         ev2.alignment_override = Some(2);
-        ev2.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 255, 0])]; // green = event 2
+        ev2.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 255, 0])];
 
         let opts = TextRenderOptions {
             screen_width: 640,
@@ -7491,7 +7338,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Normal: ev1 stays at bottom, ev2 stacks ABOVE ev1 (`ev2.y < ev1.y`), no overlap.
         let doc_normal = ParsedTextDocument {
             format: TextFormat::Ass,
             script_info: ScriptInfo {
@@ -7509,7 +7355,6 @@ mod tests {
         assert!(!regs_norm[0].overlaps(&regs_norm[1]));
         assert!(regs_norm[1].y < regs_norm[0].y, "normal: ev2 above ev1 ({} vs {})", regs_norm[1].y, regs_norm[0].y);
 
-        // Reverse: ev2 takes bottom, ev1 stacks ABOVE ev2 (`ev1.y < ev2.y`).
         let doc_rev = ParsedTextDocument {
             format: TextFormat::Ass,
             script_info: ScriptInfo {
@@ -7531,7 +7376,7 @@ mod tests {
     #[test]
     fn text_rasterization_bold_italic_outline_shadow_and_wrap_styles() {
         let Some(ttf) = find_system_ttf() else {
-            return; // skip if running in minimal container without system fonts
+            return;
         };
         let mut engine = TextSubtitleEngine::new();
         let loaded = engine.add_font_data(ttf);
@@ -7544,7 +7389,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Plain text rasterization
         let cues = engine
             .render_plain_cues(
                 &[PlainTextCue {
@@ -7564,7 +7408,6 @@ mod tests {
         assert!(r.width > 50 && r.height > 40);
         assert!(count_opaque_pixels(r) > 500);
 
-        // 2. Bold + italic + outline + shadow + blur + underline
         let mut styled_ev = TimedTextEvent {
             layer: 0,
             start_ms: 0,
@@ -7615,7 +7458,6 @@ mod tests {
         assert!(count_color_pixels(sr, |p| p[3] > 100 && p[0] > 180 && p[1] > 180) > 100);
         assert!(count_color_pixels(sr, |p| p[3] > 80 && p[0] > 150 && p[1] < 80) > 50);
 
-        // 3. WrapStyle 0, 1, 2, 3 comparison on a narrow canvas
         let long_text = "Alpha Beta Gamma Delta Epsilon Zeta";
         let mut widths_and_heights = Vec::new();
         for ws in 0u8..=3u8 {
@@ -7640,7 +7482,6 @@ mod tests {
             let reg = &engine.render_event_at_time(&ws_doc, 200, &opts).unwrap()[0];
             widths_and_heights.push((ws, reg.width, reg.height));
         }
-        // WrapStyle 2 (no auto-wrap) must be significantly shorter in height and wider than WrapStyle 0/1/3!
         let (_, w0, h0) = widths_and_heights[0];
         let (_, w1, h1) = widths_and_heights[1];
         let (_, w2, h2) = widths_and_heights[2];
@@ -7666,7 +7507,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Mixed BiDi: Latin + Hebrew / Arabic
         let cues = engine
             .render_plain_cues(
                 &[PlainTextCue {
@@ -7688,7 +7528,6 @@ mod tests {
     fn semi_transparent_fill_prevents_outline_bleed_through() {
         let mut engine = TextSubtitleEngine::new();
         let mut style = TextStyle::default();
-        // Semi-transparent red primary fill (alpha=128) + bright opaque green outline.
         style.primary_color = AssColor::rgba(255, 0, 0, 128);
         style.outline_color = AssColor::rgba(0, 255, 0, 255);
         style.outline_x = 6.0;
@@ -7718,7 +7557,6 @@ mod tests {
         let PixelBuffer::Rgba(buf) = &r.pixels else {
             panic!("expected RGBA");
         };
-        // Center pixel of the square should be pure semi-transparent red (NO green bleed!).
         let cx = r.width as usize / 2;
         let cy = r.height as usize / 2;
         let off = (cy * r.width as usize + cx) * 4;
@@ -7726,7 +7564,6 @@ mod tests {
         assert_eq!(center[0], 255, "center should be red: {center:?}");
         assert_eq!(center[1], 0, "outline green must not bleed under semi-transparent fill: {center:?}");
         assert!((center[3] as i32 - 128).abs() <= 2, "center alpha should stay ~128: {center:?}");
-        // Border pixels should still be bright green!
         assert!(count_color_pixels(r, |p| p[3] > 200 && p[1] > 200 && p[0] < 30) > 400);
     }
 
@@ -7739,7 +7576,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. BorderStyle::OpaqueBox + OpaqueBoxNoShadow
         for bstyle in [BorderStyle::OpaqueBox, BorderStyle::OpaqueBoxNoShadow] {
             let mut st = TextStyle::default();
             st.border_style = bstyle;
@@ -7760,11 +7596,9 @@ mod tests {
                 embedded_fonts: Vec::new(),
             };
             let r = &engine.render_event_at_time(&doc, 100, &opts).unwrap()[0];
-            // Box padded by 10px on all sides => at least 60x60!
             assert!(r.width >= 58 && r.height >= 58, "{bstyle:?} got {}x{}", r.width, r.height);
         }
 
-        // 2. KaraokeKind::Outline (\ko): no outline before 500ms, green outline after 500ms.
         let mut ko_st = TextStyle::default();
         ko_st.outline_x = 6.0;
         ko_st.outline_y = 6.0;
@@ -7793,7 +7627,6 @@ mod tests {
         assert_eq!(count_color_pixels(&cues_ko[0].regions[0], |p| p[3] > 150 && p[1] > 200 && p[0] < 50), 0);
         assert!(count_color_pixels(&cues_ko[1].regions[0], |p| p[3] > 150 && p[1] > 200 && p[0] < 50) > 200);
 
-        // 3. Complex \fade(255, 0, 255, 0, 400, 600, 1000) (ASS inverted alpha: transparent -> opaque -> transparent)
         let mut f_st = TextStyle::default();
         f_st.outline_x = 0.0;
         f_st.outline_y = 0.0;
@@ -7841,11 +7674,10 @@ mod tests {
         st.shadow_x = 0.0;
         st.shadow_y = 0.0;
 
-        // 1. Banner scrolling right-to-left moves left as time advances.
         let mut ev_banner = make_drawing_event(0, 2000, square_commands(40.0));
         ev_banner.pos = None;
         ev_banner.effect = EventEffect::Banner {
-            delay: 4.0, // 0.25 px/ms
+            delay: 4.0,
             left_to_right: false,
             fadeaway_width: 20.0,
         };
@@ -7864,7 +7696,6 @@ mod tests {
         let b2 = &engine.render_event_at_time(&doc_b, 1200, &opts).unwrap()[0];
         assert!(b2.x < b1.x, "banner R->L should move left: {} -> {}", b1.x, b2.x);
 
-        // 2. ScrollUp moves upward and clips inside [y1, y2].
         let mut ev_scroll = make_drawing_event(0, 2000, square_commands(40.0));
         ev_scroll.pos = None;
         ev_scroll.effect = EventEffect::ScrollUp {
@@ -7888,7 +7719,6 @@ mod tests {
         let s2 = &engine.render_event_at_time(&doc_s, 800, &opts).unwrap()[0];
         assert!(s2.y < s1.y, "scroll up should move upward: {} -> {}", s1.y, s2.y);
 
-        // 3. WebVTT VttBoxLayout (line:10%, position:25%) + reveal_offset_ms discrete boundary!
         let mut ev_vtt = make_drawing_event(0, 1000, square_commands(30.0));
         ev_vtt.pos = None;
         ev_vtt.alignment_override = Some(2);
@@ -7919,7 +7749,6 @@ mod tests {
         assert!(vtt_cues[0].regions[0].y < 80, "line:10% should be near top, got y={}", vtt_cues[0].regions[0].y);
         assert!(vtt_cues[1].regions[0].width > vtt_cues[0].regions[0].width + 15);
 
-        // 4. ASS layer ascending sort order (layer 1 before layer 5 even if reversed in doc.events).
         let mut ev_top = make_drawing_event(0, 1000, square_commands(30.0));
         ev_top.layer = 5;
         ev_top.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 0, 255])];
@@ -7939,7 +7768,6 @@ mod tests {
         };
         let layer_regs = engine.render_event_at_time(&doc_layers, 100, &opts).unwrap();
         assert_eq!(layer_regs.len(), 2);
-        // First region must be layer 1 (red), second must be layer 5 (blue).
         assert!(count_color_pixels(&layer_regs[0], |p| p[3] > 200 && p[0] > 200 && p[2] < 50) > 500);
         assert!(count_color_pixels(&layer_regs[1], |p| p[3] > 200 && p[2] > 200 && p[0] < 50) > 500);
     }
@@ -7953,9 +7781,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. ScaledBorderAndShadow: PlayRes 320x180 -> 4x screen scale.
-        //    With scaled=true, bord=5 => 20px border (+40px width).
-        //    With scaled=false (no LayoutRes), bord=5 => 5px border (+10px width).
         let mut st = TextStyle::default();
         st.outline_x = 5.0;
         st.outline_y = 5.0;
@@ -7995,7 +7820,6 @@ mod tests {
             r_unscaled.width
         );
 
-        // 2. \t animated rect clip smoothly shrinks visible region over time.
         let mut st_no_bord = TextStyle::default();
         st_no_bord.outline_x = 0.0;
         st_no_bord.outline_y = 0.0;
@@ -8046,7 +7870,6 @@ mod tests {
         let c1000 = &engine.render_event_at_time(&doc_aclip, 999, &opts_640).unwrap()[0];
         assert!(c0.width > c500.width && c500.width > c1000.width);
 
-        // 3. Embedded font renders text even when `engine.font_count() == 0`!
         if let Some(ttf) = find_system_ttf() {
             assert_eq!(engine.font_count(), 0);
             let mut doc_emb = plain_cues_to_document(
@@ -8144,7 +7967,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. \fad(500,500) over 4000ms: plateau [500,3500) collapses to 1 frame -> 25 cues total.
         let mut ev_fad = make_drawing_event(0, 4000, square_commands(60.0));
         ev_fad.fade = Some(FadeEffect::Simple {
             fade_in_ms: 500,
@@ -8164,7 +7986,6 @@ mod tests {
         let cues_fad = assert_document_matches_point_in_time(&mut engine, &doc_fad, &opts, 0);
         assert_eq!(cues_fad.len(), 25, "expected 12 + 1 plateau + 12 = 25 cues");
 
-        // 2. Clamped \fad(500,500) over 600ms (fade_in + fade_out > duration).
         let mut ev_clamped = make_drawing_event(0, 600, square_commands(60.0));
         ev_clamped.fade = Some(FadeEffect::Simple {
             fade_in_ms: 500,
@@ -8185,7 +8006,6 @@ mod tests {
             assert_document_matches_point_in_time(&mut engine, &doc_clamped, &opts, 0);
         assert!(cues_clamped.len() >= 10);
 
-        // 3. Complex \fade(255, 0, 255, 0, 500, 3500, 4000) with hold plateau [500, 3500).
         let mut ev_complex = make_drawing_event(0, 4000, square_commands(60.0));
         ev_complex.fade = Some(FadeEffect::Complex {
             a1: 255,
@@ -8229,7 +8049,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Partial offscreen \move with \blur2 + \frz25 starting at x=-80, crossing 0..640, exiting at x=720.
         let mut ev_move = make_drawing_event(0, 2000, square_commands(100.0));
         ev_move.pos = None;
         ev_move.alignment_override = Some(5);
@@ -8254,15 +8073,12 @@ mod tests {
             events: vec![ev_move],
             embedded_fonts: Vec::new(),
         };
-        // \frz25 + \blur2 may differ by at most 1 LSB (f32 ULP rounding of `org_x + rotated_dx`).
         let cues_move = assert_document_matches_point_in_time(&mut engine, &doc_move, &opts, 1);
-        // Verify it actually entered from left (x==0), moved across, and clipped on right.
         assert!(cues_move.iter().any(|c| c.regions[0].x == 0));
         assert!(cues_move
             .iter()
             .any(|c| c.regions[0].x + c.regions[0].width == 640));
 
-        // 2. \move with fixed screen \org -> must classify as Dynamic and match 0-delta.
         let mut ev_org_move = make_drawing_event(0, 1000, square_commands(50.0));
         ev_org_move.pos = None;
         ev_org_move.origin = Some((320.0, 180.0));
@@ -8289,7 +8105,6 @@ mod tests {
         };
         assert_document_matches_point_in_time(&mut engine, &doc_org, &opts, 0);
 
-        // 3. Banner with fadeaway_width + ScrollUp with fadeaway_height.
         let mut ev_banner = make_drawing_event(0, 1500, square_commands(60.0));
         ev_banner.pos = None;
         ev_banner.effect = EventEffect::Banner {
@@ -8343,7 +8158,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. \t(\clip) and \t(\iclip) with hold plateau [1000, 2000).
         let mut ev_clip = make_drawing_event(0, 2000, square_commands(120.0));
         ev_clip.clip = Some(ClipSpec {
             inverse: false,
@@ -8409,12 +8223,8 @@ mod tests {
             embedded_fonts: Vec::new(),
         };
         let cues_clips = assert_document_matches_point_in_time(&mut engine, &doc_clips, &opts, 0);
-        // [0, 1000) at 12fps = 12 frames, [1000, 2000) plateau = 1 frame => 13 cues!
         assert_eq!(cues_clips.len(), 13);
 
-        // 2. Simultaneous multi-cue bad condition:
-        //    Static auto-positioned top sign + fading bottom cue + colliding second bottom cue
-        //    + moving cue + \kf karaoke sweep cue!
         let mut ev_top = make_drawing_event(0, 2000, square_commands(30.0));
         ev_top.layer = 0;
         ev_top.pos = None;
@@ -8482,7 +8292,6 @@ mod tests {
             return;
         };
 
-        // 1. Embedded font reuse across repeated `render_event_at_time` avoids re-cloning.
         let mut engine = TextSubtitleEngine::new();
         let opts = TextRenderOptions {
             screen_width: 640,
@@ -8509,7 +8318,6 @@ mod tests {
         let ptr2 = Arc::as_ptr(&engine.font_store.embedded_fonts_cache.as_ref().unwrap().sources[0].1);
         assert_eq!(ptr1, ptr2, "embedded font Arc should be reused without re-cloning");
 
-        // 2. Embedded face beats engine face on identical style/weight during fallback resolution.
         engine.add_font_data(ttf);
         {
             let mut resolver = engine.font_store.make_resolver(&doc.embedded_fonts, &[]);
@@ -8526,8 +8334,6 @@ mod tests {
             );
         }
 
-        // 3. System-font fallback OOM regression guard: probing fallback chars must NOT load
-        //    every system face into `face_cache`!
         #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
         {
             let mut sys_engine = TextSubtitleEngine::new();
@@ -8553,8 +8359,6 @@ mod tests {
                     "fallback loaded {loaded_faces}/{total_faces} faces; must only load winning faces!"
                 );
 
-                // 4. `.ttc` / multi-face file deduplication: loading two faces from the same
-                //    `FontSource::File(path)` must share a single `Arc` buffer (`Arc::ptr_eq`).
                 let mut by_path: HashMap<std::path::PathBuf, Vec<FontId>> = HashMap::new();
                 for face in sys_engine.font_store.db.faces() {
                     if let FontSource::File(path) = &face.source {
@@ -8577,8 +8381,6 @@ mod tests {
                     );
                 }
 
-                // 5. Fallback style/weight priority: requesting italic or bold must prefer a
-                //    matching italic/bold face over a mismatched weight/style face.
                 {
                     let mut resolver = sys_engine.font_store.make_resolver(&[], &[]);
                     let dummy_pref = MatchedFace {
@@ -8618,7 +8420,7 @@ mod tests {
             face_cache_key: CacheKey::new(),
             glyph_id: gid,
             size_q: 864,
-            flags: 0,
+            flags: GlyphMaskFlags::default(),
             scale_x_q: 1000,
             scale_y_q: 1000,
             bord_x_q: 0,
@@ -8645,12 +8447,10 @@ mod tests {
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.current_bytes(), 240);
 
-        // Touch k1 so k2 becomes LRU.
         let got1 = cache.get(&k1).expect("k1 hit");
         assert_eq!(got1.data[0], 11);
         assert_eq!(cache.hits, 1);
 
-        // Inserting k4 (80 bytes) exceeds both max_entries=3 and max_bytes=250 -> evicts k2!
         cache.insert(k4, mk_val(80, 44));
         assert!(cache.len() <= 3);
         assert!(cache.current_bytes() <= 250);
@@ -8659,13 +8459,11 @@ mod tests {
         assert!(cache.get(&k1).is_some(), "MRU entry k1 must remain");
         assert!(cache.get(&k4).is_some(), "new entry k4 must be present");
 
-        // Oversized single entry (> max_bytes) is safely skipped without corrupting cache.
         let k_huge = mk_key(99);
         cache.insert(k_huge, mk_val(500, 99));
         assert!(cache.get(&k_huge).is_none());
         assert!(cache.current_bytes() <= 250);
 
-        // Engine-level cache hit verification across repeated cues.
         if let Some(ttf) = find_system_ttf() {
             let mut engine = TextSubtitleEngine::new();
             engine.add_font_data(ttf);
@@ -8711,14 +8509,12 @@ mod tests {
         let fallbacks = vec!["Arial".to_string()];
         let mut resolver = engine.font_store.make_resolver(&[], &fallbacks);
 
-        // Missing family resolves via alias/fallback and caches deterministically.
         let first = resolver.resolve_primary("NonExistentFontFamilyXYZ", 400, false, &fallbacks);
         let second = resolver.resolve_primary("  nonexistentfontfamilyxyz ", 400, false, &fallbacks);
         assert!(first.is_some());
         assert_eq!(first, second);
         assert!(resolver.primary_cache.len() == 1);
 
-        // Character fallback cache handles both covered ASCII and uncovered exotic codepoints cleanly.
         let pref = first.unwrap();
         let a1 = resolver.resolve_for_char('A', pref, 400, false, &fallbacks);
         let a2 = resolver.resolve_for_char('A', pref, 400, false, &fallbacks);
@@ -8742,7 +8538,6 @@ mod tests {
         st.shadow_x = 0.0;
         st.shadow_y = 0.0;
 
-        // Deliberately unsorted events with overlaps, shared timestamps, layers, and a zero-duration event.
         let mut e1 = make_drawing_event(1000, 3000, square_commands(40.0));
         e1.pos = Some((40.0, 40.0));
         e1.layer = 2;
@@ -8758,10 +8553,8 @@ mod tests {
         e3.layer = 0;
         e3.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 0, 255])];
 
-        // Zero-duration event should be ignored by sweep-line.
         let e_zero = make_drawing_event(1500, 1500, square_commands(40.0));
 
-        // Discrete karaoke event overlapping e1 and e3.
         let mut e4 = make_drawing_event(1500, 2500, square_commands(40.0));
         e4.pos = Some((280.0, 40.0));
         e4.layer = 3;
@@ -8786,7 +8579,6 @@ mod tests {
         let cues = engine.render_document(&doc, &opts).unwrap();
         assert!(!cues.is_empty());
 
-        // Verify non-overlapping, strictly increasing timeline and exact pixel parity with render_event_at_time.
         let mut prev_end = 0u32;
         for cue in &cues {
             assert!(cue.start_ms >= prev_end, "cues must be ordered and non-overlapping");
@@ -8823,13 +8615,10 @@ mod tests {
 
         let src_sum: f64 = make_impulse(32).data.iter().map(|&v| v as f64).sum();
 
-        // Test small sigma (< 1.2 -> exact separable SIMD), medium sigma (2.5 -> 3-pass trapezoid),
-        // large sigma (6.5 -> 3-pass trapezoid), exact \be3, and large folded \be12.
         for &(sigma, be) in &[(0.8f32, 0u8), (2.5, 0), (6.5, 0), (0.0, 3), (0.0, 12)] {
             let blurred = apply_blur_and_be(make_impulse(32), sigma, be, &mut scratch);
             assert!(blurred.width > 32 && blurred.height > 32);
 
-            // Total alpha mass must be conserved within small quantization error (< 3%).
             let dst_sum: f64 = blurred.data.iter().map(|&v| v as f64).sum();
             let rel_err = (dst_sum - src_sum).abs() / src_sum;
             assert!(
@@ -8837,7 +8626,6 @@ mod tests {
                 "sigma={sigma}, be={be}: mass error {rel_err:.4} (src={src_sum}, dst={dst_sum})"
             );
 
-            // Output must remain symmetric across X and Y axes.
             let w = blurred.width;
             let h = blurred.height;
             let mut max_asym = 0u8;
@@ -8865,19 +8653,16 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Multi-contour \p1 vector drawing with opposite-winding cutout hole stays exact.
         let mut st = TextStyle::default();
         st.outline_x = 2.0;
         st.outline_y = 2.0;
         st.shadow_x = 0.0;
         st.shadow_y = 0.0;
         let hole_cmds = vec![
-            // Outer 100x100 CW
             DrawingCommand::MoveTo(0.0, 0.0),
             DrawingCommand::LineTo(100.0, 0.0),
             DrawingCommand::LineTo(100.0, 100.0),
             DrawingCommand::LineTo(0.0, 100.0),
-            // Inner 40x40 CCW cutout hole
             DrawingCommand::MoveTo(30.0, 30.0),
             DrawingCommand::LineTo(30.0, 70.0),
             DrawingCommand::LineTo(70.0, 70.0),
@@ -8898,12 +8683,10 @@ mod tests {
         let PixelBuffer::Rgba(buf) = &r_hole.pixels else {
             panic!("expected RGBA");
         };
-        // Center pixel inside the hole must remain fully transparent!
         let cx = r_hole.width as usize / 2;
         let cy = r_hole.height as usize / 2;
         assert_eq!(buf[(cy * r_hole.width as usize + cx) * 4 + 3], 0);
 
-        // 2. Rotated + sheared multi-glyph text (\frz15\frx20\fax0.2) renders per-glyph without clipping or collapsing.
         if let Some(ttf) = find_system_ttf() {
             engine.add_font_data(ttf);
             let mut ev_rot = TimedTextEvent {
@@ -8952,7 +8735,6 @@ mod tests {
             assert!(r_rot.width > 120 && r_rot.height > 60, "rotated bbox {}x{}", r_rot.width, r_rot.height);
             assert!(count_opaque_pixels(r_rot) > 1500);
 
-            // Compare against unrotated: rotated text must be significantly taller due to \frz15 tilt.
             ev_rot.spans[0].overrides = vec![OverrideOp::Border(3.0)];
             let doc_flat = ParsedTextDocument {
                 format: TextFormat::Ass,
@@ -9022,20 +8804,17 @@ mod tests {
             forced: false,
         }];
 
-        // Step 1: Render before second font is loaded -> falls back to Sans and populates caches.
         let before = engine.render_plain_cues(&cue, &opts).unwrap();
         assert_eq!(before.len(), 1);
         assert!(engine.glyph_cache.len() > 0);
         let r_before = &before[0].regions[0];
 
-        // Step 2: Dynamically add the requested second font after rendering!
         assert!(engine.add_font_data(second_bytes) >= 1);
         assert!(engine.font_store.family_index_dirty);
         assert!(engine.font_store.primary_cache.is_empty());
         assert!(engine.font_store.sorted_fallback_cache.is_empty());
         assert!(engine.font_store.char_fallback_cache.is_empty());
 
-        // Step 3: Render the exact same cue -> FamilyIndex must rebuild and immediately use new font!
         let after = engine.render_plain_cues(&cue, &opts).unwrap();
         assert_eq!(after.len(), 1);
         assert!(!engine.font_store.family_index_dirty);
@@ -9060,9 +8839,6 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Strongly overlapping glyphs (\fsp-8, italic, heavy \bord8) with semi-transparent fill
-        //    (\1a=128) and semi-transparent outline (\3a=128), zero shadow:
-        //    Per-glyph max() compositing into a unified span mask must NEVER double-darken overlaps!
         let mut st = TextStyle::default();
         st.font_size = 64.0;
         st.primary_color = AssColor::rgba(255, 0, 0, 128);
@@ -9112,18 +8888,14 @@ mod tests {
         let PixelBuffer::Rgba(buf) = &r.pixels else {
             panic!("expected RGBA");
         };
-        // Both fill (red) and outline (green) must be present.
         assert!(count_color_pixels(r, |p| p[3] >= 100 && p[0] > 200 && p[1] < 30) > 200);
         assert!(count_color_pixels(r, |p| p[3] >= 100 && p[1] > 200 && p[0] < 30) > 200);
-        // CRITICAL: Since outline is subtracted under semi-transparent fill and overlapping strokes
-        // are merged via max() BEFORE alpha blitting, NO pixel may exceed ~128 alpha (double-darkening would hit ~192!).
         let max_alpha = buf.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
         assert!(
             max_alpha <= 132,
             "overlapping semi-transparent glyphs/borders must never double-darken (max_alpha={max_alpha})"
         );
 
-        // 2. Also verify negative \fsp + \bord6 + \shad3 + \blur1.5 + \be2 + underline/strikeout renders cleanly.
         let mut ev2 = doc.events[0].clone();
         ev2.spans[0].overrides = vec![
             OverrideOp::Spacing(-6.0),
@@ -9152,7 +8924,6 @@ mod tests {
         st.shadow_x = 0.0;
         st.shadow_y = 0.0;
 
-        // Identical start_ms=1000 with different layers AND out-of-order placement in doc.events.
         let mut same_start_hi = make_drawing_event(1000, 2000, square_commands(40.0));
         same_start_hi.pos = Some((100.0, 100.0));
         same_start_hi.layer = 5;
@@ -9163,17 +8934,14 @@ mod tests {
         same_start_lo.layer = 1;
         same_start_lo.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 0, 0])];
 
-        // Same start_ms=1000, same layer=1 -> document order tie-breaker preserved!
         let mut same_start_lo_second = make_drawing_event(1000, 1500, square_commands(40.0));
         same_start_lo_second.pos = Some((200.0, 100.0));
         same_start_lo_second.layer = 1;
         same_start_lo_second.spans[0].overrides = vec![OverrideOp::PrimaryColor([0, 255, 0])];
 
-        // Zero-duration & reversed-timestamp events (must be cleanly skipped).
         let zero_dur = make_drawing_event(1200, 1200, square_commands(30.0));
         let reversed_dur = make_drawing_event(1800, 1200, square_commands(30.0));
 
-        // Animated \move + \t + \kf + \fad overlapping event.
         let mut anim = make_drawing_event(2500, 3500, square_commands(50.0));
         anim.pos = None;
         anim.move_effect = Some(MoveEffect {
@@ -9200,7 +8968,6 @@ mod tests {
             ops: vec![OverrideOp::PrimaryColor([255, 255, 0])],
         });
 
-        // Standalone \fad event for optimize_simple_fade fast-path.
         let mut fad_only = make_drawing_event(4000, 5000, square_commands(40.0));
         fad_only.fade = Some(FadeEffect::Simple {
             fade_in_ms: 250,
@@ -9238,7 +9005,6 @@ mod tests {
         let cues = engine.render_document(&doc, &opts).unwrap();
         assert!(!cues.is_empty());
 
-        // Check exact layer & doc-order parity against render_event_at_time for every non-fade-hint cue.
         let mut prev_end = 0u32;
         let mut saw_fad_hint = false;
         for cue in &cues {
@@ -9260,7 +9026,6 @@ mod tests {
         }
         assert!(saw_fad_hint, "standalone \\fad event should preserve FadeSpec hint");
 
-        // Specifically verify z-ordering at t=1200ms: layer 1 red, then layer 1 green (doc order), then layer 5 blue!
         let regs_1200 = engine.render_event_at_time(&doc, 1200, &opts).unwrap();
         assert_eq!(regs_1200.len(), 3);
         assert!(count_color_pixels(&regs_1200[0], |p| p[3] > 200 && p[0] > 200 && p[1] < 50) > 1000);
@@ -9272,7 +9037,6 @@ mod tests {
     fn blur_edge_cases_continuity_tiny_huge_1x1_and_scratch_bounds() {
         let mut scratch = BlurScratch::default();
 
-        // 1. 1x1 mask across zero, tiny, threshold, large, huge, NaN, and Infinity sigmas + \be.
         let one_by_one = || AlphaMask {
             left: 10,
             top: 20,
@@ -9287,8 +9051,8 @@ mod tests {
             (1.19, 0),
             (1.2, 0),
             (1.21, 0),
-            (25.5, 0),  // \blur30
-            (250.0, 0), // beyond 128 clamp
+            (25.5, 0),
+            (250.0, 0),
             (f32::NAN, 0),
             (f32::INFINITY, 0),
             (0.0, 1),
@@ -9302,7 +9066,6 @@ mod tests {
             assert!(out.data.iter().any(|&v| v > 0) || sigma > 20.0);
         }
 
-        // 2. Smooth continuity across the sigma = 1.2 dispatch boundary (exact SIMD -> 3-pass trapezoid).
         let make_block = || {
             let size = 40usize;
             let mut data = vec![0u8; size * size];
@@ -9347,8 +9110,6 @@ mod tests {
             "sigma 1.20 -> 1.21 must be continuous: max_diff={max_diff_120_121}"
         );
 
-        // 3. Smooth continuity across \be 6 -> 7 fold boundary (exact binomial -> variance-folded Gaussian)
-        //    AND direct accuracy check of folded \be7 against exact 7-pass binomial filter!
         let be6 = apply_blur_and_be(make_block(), 0.0, 6, &mut scratch);
         let be7 = apply_blur_and_be(make_block(), 0.0, 7, &mut scratch);
         assert_eq!((be6.width, be6.height), (be7.width, be7.height));
@@ -9363,7 +9124,6 @@ mod tests {
             max_be_diff <= 10,
             "\\be6 -> \\be7 transition must be smooth: max_diff={max_be_diff}"
         );
-        // Compare folded \be7 directly against exact 7-pass binomial on the same padded canvas.
         let mut ref_a = vec![0.0f32; be7.width * be7.height];
         let mut ref_b = vec![0.0f32; be7.width * be7.height];
         let pad = (be7.width - 40) / 2;
@@ -9385,7 +9145,6 @@ mod tests {
             "folded \\be7 must match exact 7-pass binomial closely: max_fold_err={max_fold_err}"
         );
 
-        // 4. BlurScratch trims oversized capacities cleanly.
         scratch.buf_a = Vec::with_capacity(5 * 1024 * 1024);
         scratch.buf_b = Vec::with_capacity(5 * 1024 * 1024);
         scratch.col_sum = Vec::with_capacity(100_000);

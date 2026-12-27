@@ -1,8 +1,3 @@
-/**
- * Minimal ImageData polyfill for Bun/Node unit tests.
- * Browser environments already provide ImageData.
- */
-
 export function ensureImageDataPolyfill(): void {
   if (typeof globalThis.ImageData !== 'undefined') return
 

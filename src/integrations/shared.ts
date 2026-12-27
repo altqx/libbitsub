@@ -1,8 +1,3 @@
-/**
- * Shared player-integration helpers for libbitsub.
- * Optional adapters build on this surface so the core package stays dependency-free.
- */
-
 import {
   createAutoSubtitleRenderer,
   type AutoVideoSubtitleOptions,
@@ -60,20 +55,33 @@ function assertVideo(video: HTMLVideoElement | null | undefined): HTMLVideoEleme
 }
 
 /**
- * Attach a disposable controller to a video element.
- * Call {@link BitSubController.load} to start a track, or pass source fields to auto-load.
+ * Attach a disposable controller to a video element, or pass `null` to defer binding until {@link BitSubController.setVideo}.
+ * Call {@link BitSubController.load} to start a track, or pass source fields to auto-load once a video is bound.
  */
-export function attachBitSub(video: HTMLVideoElement, options: AttachBitSubOptions = {}): BitSubController {
+export function attachBitSub(
+  video: HTMLVideoElement | null,
+  options: AttachBitSubOptions = {}
+): BitSubController {
   const { autoLoad = true, ...initialSource } = options
   let disposed = false
   let boundVideo: HTMLVideoElement | null = video
   let renderer: BitSubRenderer | null = null
-  let lastSource: BitSubSourceOptions | null = hasSubtitleSource(initialSource) ? { ...initialSource } : null
+  let activeSource: BitSubSourceOptions | null =
+    autoLoad && hasSubtitleSource(initialSource) ? { ...initialSource } : null
 
   const clearRenderer = (): void => {
     if (!renderer) return
     renderer.dispose()
     renderer = null
+  }
+
+  const materializeRenderer = (targetVideo: HTMLVideoElement, source: BitSubSourceOptions): BitSubRenderer => {
+    clearRenderer()
+    renderer = createAutoSubtitleRenderer({
+      ...source,
+      video: targetVideo
+    })
+    return renderer
   }
 
   const controller: BitSubController = {
@@ -95,24 +103,19 @@ export function attachBitSub(video: HTMLVideoElement, options: AttachBitSubOptio
         throw new Error('BitSubController.load requires subUrl, subContent, or a detectable fileName')
       }
 
-      clearRenderer()
-      lastSource = { ...source }
-      renderer = createAutoSubtitleRenderer({
-        ...source,
-        video: activeVideo
-      })
-      return renderer
+      activeSource = { ...source }
+      return materializeRenderer(activeVideo, activeSource)
     },
     clear(): void {
       if (disposed) return
       clearRenderer()
-      lastSource = null
+      activeSource = null
     },
     dispose(): void {
       if (disposed) return
       disposed = true
       clearRenderer()
-      lastSource = null
+      activeSource = null
       boundVideo = null
     },
     getDisplaySettings(): SubtitleDisplaySettings | null {
@@ -133,32 +136,20 @@ export function attachBitSub(video: HTMLVideoElement, options: AttachBitSubOptio
       }
 
       if (nextVideo === boundVideo) {
-        // Same element: still materialize a pending source (e.g. delayed autoLoad).
-        if (nextVideo && !renderer && lastSource) {
-          renderer = createAutoSubtitleRenderer({
-            ...lastSource,
-            video: nextVideo
-          })
-        }
         return
       }
 
-      const previousSource = lastSource
       clearRenderer()
       boundVideo = nextVideo
 
-      if (nextVideo && previousSource) {
-        lastSource = previousSource
-        renderer = createAutoSubtitleRenderer({
-          ...previousSource,
-          video: nextVideo
-        })
+      if (nextVideo && activeSource) {
+        materializeRenderer(nextVideo, activeSource)
       }
     }
   }
 
-  if (autoLoad && lastSource) {
-    controller.load(lastSource)
+  if (boundVideo && activeSource) {
+    materializeRenderer(boundVideo, activeSource)
   }
 
   return controller

@@ -62,24 +62,19 @@ export interface RangeProbeResult {
   confirmedPartial?: boolean
 }
 
-/** Options for fetching a single HTTP byte range on demand. */
 export interface ByteRangeFetchOptions {
   signal?: AbortSignal
   headers?: HeadersInit
-  /** Expected ETag from the initial probe; mismatch triggers fallback. */
   expectedEtag?: string | null
-  /** Transient retry count for network errors or 5xx/429 responses (default 2). */
   retries?: number
-  /** Base retry delay in milliseconds (default 50). */
   retryDelayMs?: number
 }
 
-/** Outcome of fetching a single HTTP byte range on demand. */
 export type ByteRangeFetchResult =
   { kind: 'ok'; start: number; data: Uint8Array; etag: string | null } | { kind: 'fallback'; reason: string }
 
 const DEFAULT_RANGE_CHUNK_THRESHOLD = 2 * 1024 * 1024
-const DEFAULT_COALESCE_CHUNK_BYTES = 256 * 1024
+export const DEFAULT_COALESCE_CHUNK_BYTES = 256 * 1024
 const DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 const DEFAULT_MAX_RETRIES = 3
 const DEFAULT_RETRY_BASE_DELAY_MS = 100
@@ -167,11 +162,6 @@ function retryDelayMs(attempt: number, baseMs: number): number {
   return Math.min(MAX_RETRY_DELAY_MS, baseMs * Math.pow(2, Math.max(0, attempt - 1)))
 }
 
-/**
- * Exact-allocation byte accumulator that avoids geometric buffer doubling.
- * - With a known `sizeHint`, allocates once up front.
- * - With an unknown size, stores chunk references and performs a single exact-size copy at EOF.
- */
 class ChunkAccumulator {
   private exact: Uint8Array | null
   private chunks: Uint8Array[] = []
@@ -227,10 +217,6 @@ class ChunkAccumulator {
   }
 }
 
-/**
- * Coalesces small ReadableStream chunks into larger batches before worker IPC,
- * while always flushing the very first chunk immediately so TTFC stays minimal.
- */
 class ChunkCoalescer {
   private pending: Uint8Array[] = []
   private pendingBytes = 0
@@ -244,7 +230,6 @@ class ChunkCoalescer {
   async push(chunk: Uint8Array, progress: AssetFetchProgress): Promise<void> {
     if (chunk.byteLength === 0) return
 
-    // Flush the first chunk immediately for fast Time-to-First-Cue.
     if (!this.flushedFirst || this.targetBytes <= 0) {
       this.flushedFirst = true
       await this.invoke(chunk, progress)
@@ -359,9 +344,7 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
         parseContentLength(response.headers.get('content-length'))
       try {
         await response.body?.cancel()
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       return {
         supportsRange: true,
         size,
@@ -376,9 +359,7 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
       const size = parseContentLength(response.headers.get('content-length'))
       try {
         await response.body?.cancel()
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       return {
         supportsRange: Boolean(accept && accept.toLowerCase() !== 'none'),
         size,
@@ -391,7 +372,6 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
     if (options.signal?.aborted) {
       return { supportsRange: false, size: null, acceptRanges: null, etag: null, confirmedPartial: false }
     }
-    /* try HEAD */
   }
 
   try {
@@ -416,11 +396,6 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
   }
 }
 
-/**
- * Fetch an inclusive HTTP byte range `[start, end]` with transient retry,
- * AbortSignal support, ETag consistency check, and clean fallback signaling
- * when a server stops honoring Range requests.
- */
 export async function fetchByteRange(
   url: string,
   start: number,
@@ -451,27 +426,21 @@ export async function fetchByteRange(
       if (response.status === 200) {
         try {
           await response.body?.cancel()
-        } catch {
-          /* ignore */
-        }
+        } catch {}
         return { kind: 'fallback', reason: 'Server ignored Range header (200 OK)' }
       }
 
       if (response.status === 416) {
         try {
           await response.body?.cancel()
-        } catch {
-          /* ignore */
-        }
+        } catch {}
         return { kind: 'fallback', reason: 'Range Not Satisfiable (416)' }
       }
 
       if (response.status !== 206) {
         try {
           await response.body?.cancel()
-        } catch {
-          /* ignore */
-        }
+        } catch {}
         lastReason = `Unexpected range status ${response.status}`
         if (isRetryableStatus(response.status) && attempt < maxRetries) {
           await sleepWithSignal(baseDelay * (attempt + 1), options.signal)
@@ -484,9 +453,7 @@ export async function fetchByteRange(
       if (options.expectedEtag && responseEtag && responseEtag !== options.expectedEtag) {
         try {
           await response.body?.cancel()
-        } catch {
-          /* ignore */
-        }
+        } catch {}
         return { kind: 'fallback', reason: 'ETag changed during on-demand range loading' }
       }
 
@@ -517,7 +484,6 @@ export async function fetchByteRange(
   return { kind: 'fallback', reason: lastReason }
 }
 
-/** Read a range response body, keeping at most `limit` bytes. */
 async function readRangeBody(response: Response, limit: number): Promise<Uint8Array> {
   if (!response.body || typeof response.body.getReader !== 'function') {
     const buffer = new Uint8Array(await response.arrayBuffer())
@@ -538,9 +504,7 @@ async function readRangeBody(response: Response, limit: number): Promise<Uint8Ar
   if (loaded >= limit) {
     try {
       await reader.cancel()
-    } catch {
-      /* ignore */
-    }
+    } catch {}
   }
   return loaded === limit ? output : output.subarray(0, loaded)
 }
@@ -578,7 +542,6 @@ async function fetchStreamingWithResume(
 
   const emitProgressOnce = (progress: AssetFetchProgress, force = false): void => {
     if (!options.onProgress) return
-    // Guarantee monotonic progress even across a restart-from-0 recovery.
     if (progress.loaded < maxReportedLoaded) return
     if (!force && progress.loaded === maxReportedLoaded) return
     maxReportedLoaded = progress.loaded
@@ -636,9 +599,7 @@ async function fetchStreamingWithResume(
     if (response.status === 416) {
       try {
         await response.body?.cancel()
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       if (expectedTotal != null && loaded >= expectedTotal) {
         break
       }
@@ -657,9 +618,7 @@ async function fetchStreamingWithResume(
     if (response.status === 412 && loaded > 0) {
       try {
         await response.body?.cancel()
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       try {
         await restartFromZero('Subtitle asset changed on server during resume (HTTP 412)')
       } catch (error) {
@@ -673,9 +632,7 @@ async function fetchStreamingWithResume(
       const status = response.status
       try {
         await response.body?.cancel()
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       if (isRetryableStatus(status) && retriesUsed < maxRetries) {
         retriesUsed += 1
         await sleepWithSignal(retryDelayMs(retriesUsed, retryBaseDelayMs), options.signal)
@@ -704,9 +661,7 @@ async function fetchStreamingWithResume(
     ) {
       try {
         await response.body?.cancel()
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       try {
         await restartFromZero('Subtitle asset changed on server during resume (validator mismatch)')
       } catch (error) {
@@ -724,9 +679,7 @@ async function fetchStreamingWithResume(
         if (loaded > 0 && expectedTotal != null && parsedRange.total !== expectedTotal) {
           try {
             await response.body?.cancel()
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           try {
             await restartFromZero(
               `Subtitle asset total size changed during resume (${expectedTotal} -> ${parsedRange.total})`
@@ -748,9 +701,7 @@ async function fetchStreamingWithResume(
         if (parsedRange.start > loaded) {
           try {
             await response.body?.cancel()
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           try {
             await restartFromZero(
               `Server returned range starting at ${parsedRange.start} past current offset ${loaded}`
@@ -764,14 +715,11 @@ async function fetchStreamingWithResume(
         skipBytes = loaded - parsedRange.start
       }
     } else {
-      // Status 200 OK
       const headerTotal = parseContentLength(response.headers.get('content-length'))
       if (loaded > 0 && headerTotal != null && expectedTotal != null && headerTotal !== expectedTotal) {
         try {
           await response.body?.cancel()
-        } catch {
-          /* ignore */
-        }
+        } catch {}
         try {
           await restartFromZero(`Subtitle asset size changed on retry (${expectedTotal} -> ${headerTotal})`)
         } catch (error) {
@@ -781,7 +729,6 @@ async function fetchStreamingWithResume(
         continue
       }
       if (attemptingResume || loaded > 0) {
-        // Server ignored Range (or resume was disabled) and restarted from byte 0.
         canResume = false
         skipBytes = loaded
       }
@@ -793,9 +740,7 @@ async function fetchStreamingWithResume(
     if (expectedTotal != null && expectedTotal > maxBytes) {
       try {
         await response.body?.cancel()
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       throw assetTooLarge(expectedTotal, maxBytes)
     }
 
@@ -874,9 +819,7 @@ async function fetchStreamingWithResume(
         if (loaded + chunk.byteLength > maxBytes) {
           try {
             await reader.cancel()
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           throw assetTooLarge(loaded + chunk.byteLength, maxBytes)
         }
 
@@ -893,9 +836,7 @@ async function fetchStreamingWithResume(
     } catch (error) {
       try {
         await reader.cancel()
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       if (error instanceof ChunkConsumerError) throw error.original
       if (error instanceof NonRetryableFetchError || isAbortError(error, options.signal)) {
         throw error
@@ -912,7 +853,6 @@ async function fetchStreamingWithResume(
       continue
     }
 
-    // If a 200-fallback stream ended before reaching our previous byte offset, the asset shrank.
     if (skipBytes > 0) {
       try {
         await restartFromZero(`Retry stream ended before already-loaded offset (${skipBytes} bytes short)`)
@@ -923,7 +863,6 @@ async function fetchStreamingWithResume(
       continue
     }
 
-    // Check for silently truncated stream when Content-Length was declared and no content-encoding applies.
     if (!hasEncoding && expectedTotal != null && loaded < expectedTotal) {
       if (retriesUsed < maxRetries && (receivedThisAttempt > 0 || loaded > 0)) {
         retriesUsed += 1
@@ -986,9 +925,7 @@ async function fetchRangeSliceWithRetry(
         const status = response.status
         try {
           await response.body?.cancel()
-        } catch {
-          /* ignore */
-        }
+        } catch {}
         if (isRetryableStatus(status) && retriesUsed < maxRetries) {
           retriesUsed += 1
           await sleepWithSignal(retryDelayMs(retriesUsed, retryBaseDelayMs), signal)
@@ -1002,9 +939,7 @@ async function fetchRangeSliceWithRetry(
         if (parsedRange.total != null && parsedRange.total !== size) {
           try {
             await response.body?.cancel()
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           throw new NonRetryableFetchError(
             `Subtitle asset size changed during range fetch (${size} -> ${parsedRange.total})`
           )
@@ -1012,14 +947,11 @@ async function fetchRangeSliceWithRetry(
         if (parsedRange.start != null && parsedRange.start !== start) {
           try {
             await response.body?.cancel()
-          } catch {
-            /* ignore */
-          }
+          } catch {}
           throw new NonRetryableFetchError(`Unexpected range start for bytes=${start}-${end}: got ${parsedRange.start}`)
         }
       }
 
-      // Never buffer more than the requested range, whatever the server sends.
       const buffer = await readRangeBody(response, expectedLength)
       if (buffer.byteLength === 0) {
         throw new Error(`Empty subtitle range response for bytes=${start}-${end}`)
@@ -1123,10 +1055,6 @@ async function fetchByRangeChunks(
       if (!completed.has(nextToDeliver)) {
         await new Promise<void>((resolve) => {
           notifyReady = resolve
-          // Re-check synchronously in case a promise settled before notifyReady was assigned.
-          if (fatalError !== null || completed.has(nextToDeliver)) {
-            wake()
-          }
         })
         continue
       }
@@ -1136,7 +1064,6 @@ async function fetchByRangeChunks(
       completed.delete(idx)
       nextToDeliver += 1
 
-      // Keep the pipeline full while delivering the current chunk.
       scheduleMore()
 
       const start = idx * chunkSize
@@ -1164,10 +1091,7 @@ async function fetchByRangeChunks(
     throw error
   } finally {
     options.signal?.removeEventListener('abort', onParentAbort)
-    // Suppress unhandled rejections on any cancelled sibling requests.
-    if (inFlight.size > 0) {
-      await Promise.allSettled(inFlight.values())
-    }
+    await Promise.allSettled(inFlight.values())
   }
 }
 

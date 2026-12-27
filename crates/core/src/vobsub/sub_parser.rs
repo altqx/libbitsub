@@ -1,11 +1,9 @@
-//! VobSub SUB file parser.
-//!
-//! The SUB file contains MPEG-2 Private Stream 1 packets with DVD subtitle data.
-
 use memchr::memchr;
 use std::ops::Range;
 
 use super::{MAX_VOBSUB_IMAGE_PIXELS, VobSubPalette};
+
+pub(crate) const MAX_CUE_SCAN_BYTES: usize = 262_144;
 
 /// One horizontal `PX_CTLI` color/contrast override inside a DVD `CHG_COLCON` (`0x07`) band.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,11 +64,8 @@ pub struct SubtitlePacket {
     pub color_indices: [u8; 4],
     /// 4 alpha values (0-15, where 0 is transparent, 15 is opaque)
     pub alpha_values: [u8; 4],
-    /// Underlying subtitle packet payload.
     pub(crate) packet_data: SubtitlePacketData,
-    /// RLE-encoded pixel data range for the even field / top field.
     pub(crate) even_field_range: Range<usize>,
-    /// RLE-encoded pixel data range for the odd field / bottom field.
     pub(crate) odd_field_range: Range<usize>,
 }
 
@@ -106,8 +101,6 @@ impl SubtitlePacket {
         }
     }
 
-    /// Convert any borrowed `SharedRange` payload into an owned buffer so the
-    /// packet can outlive sparse range chunks or chunk merges/evictions.
     pub(crate) fn into_owned(mut self, source_data: &[u8]) -> Self {
         self.packet_data = match self.packet_data {
             SubtitlePacketData::SharedRange { start, end } => {
@@ -137,8 +130,6 @@ pub fn parse_subtitle_packet(
     }
 }
 
-/// Parse a subtitle packet at `start_offset`. Also returns the offset the
-/// scan stopped at, so callers indexing a whole file can resume from there.
 pub(crate) fn scan_subtitle_packet(
     data: &[u8],
     start_offset: usize,
@@ -147,8 +138,6 @@ pub(crate) fn scan_subtitle_packet(
     (packet, end)
 }
 
-/// Parse a subtitle packet at `start_offset` and report whether the packet
-/// appears truncated by the end of `data` (used for sparse byte-range backing).
 pub(crate) fn scan_subtitle_packet_checked(
     data: &[u8],
     start_offset: usize,
@@ -160,8 +149,7 @@ pub(crate) fn scan_subtitle_packet_checked(
         return (None, start_offset, true);
     }
 
-    // Safety: limit how far we scan for a single packet (256KB should be more than enough)
-    let max_scan = (start_offset + 262144).min(data_len);
+    let max_scan = start_offset.saturating_add(MAX_CUE_SCAN_BYTES).min(data_len);
 
     let mut pts: u32 = 0;
     let mut data_chunks: Vec<(usize, usize)> = Vec::new();
@@ -169,9 +157,7 @@ pub(crate) fn scan_subtitle_packet_checked(
     let mut collected_size: usize = 0;
     let mut hit_eof = false;
 
-    // Look for MPEG-2 PS headers and collect all packets
     while offset < max_scan.saturating_sub(4) {
-        // Check for start code prefix (00 00 01)
         if let Some(pos) = memchr(0x00, &data[offset..max_scan.saturating_sub(3)]) {
             let candidate = offset + pos;
 
@@ -186,13 +172,10 @@ pub(crate) fn scan_subtitle_packet_checked(
 
         let stream_id = data[offset + 3];
 
-        // Pack header (0xBA)
         if stream_id == 0xBA {
             offset += 4;
 
-            // Check MPEG-1 or MPEG-2 pack header
             if offset < data_len && (data[offset] & 0xC0) == 0x40 {
-                // MPEG-2: pack header + stuffing
                 offset += 9;
                 if offset < data_len {
                     let stuffing = (data[offset] & 0x07) as usize;
@@ -206,7 +189,6 @@ pub(crate) fn scan_subtitle_packet_checked(
                     break;
                 }
             } else {
-                // MPEG-1: 8 bytes
                 offset += 8;
                 if offset > data_len {
                     hit_eof = true;
@@ -216,7 +198,6 @@ pub(crate) fn scan_subtitle_packet_checked(
             continue;
         }
 
-        // Private Stream 1 (0xBD) - contains subtitle data
         if stream_id == 0xBD {
             offset += 4;
 
@@ -241,7 +222,6 @@ pub(crate) fn scan_subtitle_packet_checked(
                 break;
             }
 
-            // Parse PES header
             let pes_flags = data[offset + 1];
             let header_data_length = data[offset + 2] as usize;
             offset += 3;
@@ -250,24 +230,20 @@ pub(crate) fn scan_subtitle_packet_checked(
                 break;
             }
 
-            // Extract PTS if present and we don't have one yet
             if (pes_flags & 0x80) != 0 && pts == 0 && offset + 5 <= packet_end {
                 pts = extract_pts(data, offset);
             }
 
             offset += header_data_length;
 
-            // Skip stream ID byte
             if offset + 1 > packet_end {
                 break;
             }
             offset += 1;
 
-            // Calculate payload length within this PES packet
             let payload_length = packet_end.saturating_sub(offset);
 
             if payload_length > 0 {
-                // First packet - read expected subtitle size
                 if expected_size == 0 && payload_length >= 2 {
                     expected_size = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
                 }
@@ -276,7 +252,6 @@ pub(crate) fn scan_subtitle_packet_checked(
                 collected_size += payload_length;
                 offset += payload_length;
 
-                // Check if we've collected enough data
                 if expected_size > 0 && collected_size >= expected_size {
                     break;
                 }
@@ -285,7 +260,6 @@ pub(crate) fn scan_subtitle_packet_checked(
             }
         }
 
-        // Padding stream (0xBE)
         if stream_id == 0xBE {
             offset += 4;
             if offset + 2 > data_len {
@@ -301,7 +275,6 @@ pub(crate) fn scan_subtitle_packet_checked(
             continue;
         }
 
-        // Other stream types
         if stream_id >= 0xBC {
             if !data_chunks.is_empty() {
                 break;
@@ -321,7 +294,6 @@ pub(crate) fn scan_subtitle_packet_checked(
 
     let truncated = hit_eof || (expected_size > 0 && collected_size < expected_size);
 
-    // Reassemble collected data
     if data_chunks.is_empty() {
         return (None, offset, truncated);
     }
@@ -377,7 +349,6 @@ pub(crate) fn scan_subtitle_packet_checked(
     }
 }
 
-/// Extract PTS (Presentation Time Stamp) from PES header.
 fn extract_pts(data: &[u8], offset: usize) -> u32 {
     if offset + 5 > data.len() {
         return 0;
@@ -387,17 +358,11 @@ fn extract_pts(data: &[u8], offset: usize) -> u32 {
     let pts29_15 = ((data[offset + 1] as u64) << 7) | ((data[offset + 2] >> 1) as u64);
     let pts14_0 = ((data[offset + 3] as u64) << 7) | ((data[offset + 4] >> 1) as u64);
 
-    // Combine into 33-bit value
     let pts = (pts32_30 << 30) | (pts29_15 << 15) | pts14_0;
 
-    // Convert from 90kHz clock to milliseconds
     (pts / 90) as u32
 }
 
-/// Lightweight duration-only scan for a `.sub` cue at `start_offset`.
-/// Reuses `scratch` across cues when a packet spans multiple PES chunks,
-/// avoiding `SubtitlePacket` allocation and `packet_cache` bloat during bulk
-/// `get_cue_end_times()`.
 pub(crate) fn scan_subtitle_duration(
     data: &[u8],
     start_offset: usize,
@@ -405,7 +370,7 @@ pub(crate) fn scan_subtitle_duration(
 ) -> Option<u32> {
     let mut offset = start_offset;
     let data_len = data.len();
-    let max_scan = (start_offset + 262144).min(data_len);
+    let max_scan = start_offset.saturating_add(MAX_CUE_SCAN_BYTES).min(data_len);
 
     let mut first_chunk: Option<(usize, usize)> = None;
     let mut expected_size: usize = 0;
@@ -553,8 +518,6 @@ pub(crate) fn scan_subtitle_duration(
     parse_subtitle_duration_from_spu(spu)
 }
 
-/// Extract only the explicit stop-display duration from raw SPU bytes,
-/// matching `parse_subtitle_data` validation rules.
 pub(crate) fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
     if data.len() < 4 {
         return None;
@@ -648,7 +611,6 @@ pub(crate) fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
     Some(if duration > 0 { duration } else { 5000 })
 }
 
-/// Parse the subtitle control and bitmap data.
 pub(crate) fn parse_subtitle_data(
     packet_data: SubtitlePacketData,
     source_data: &[u8],
@@ -671,16 +633,11 @@ pub(crate) fn parse_subtitle_data(
     let packet_start = 0;
     let end_offset = data.len();
 
-    // First 2 bytes: total subtitle packet size
-    // let _packet_size = ((data[0] as usize) << 8) | (data[1] as usize);
-
-    // Next 2 bytes: offset to first control sequence (DCSQ offset)
     let dcsq_offset = ((data[2] as usize) << 8) | (data[3] as usize);
     if dcsq_offset < 4 || dcsq_offset > end_offset {
         return None;
     }
 
-    // Parse control sequence
     let mut x: u16 = 0;
     let mut y: u16 = 0;
     let mut width: u16 = 0;
@@ -695,15 +652,13 @@ pub(crate) fn parse_subtitle_data(
 
     let mut ctrl_offset = packet_start + dcsq_offset;
     let mut iterations = 0;
-    const MAX_ITERATIONS: usize = 1000; // Safety limit
+    const MAX_ITERATIONS: usize = 1000;
 
     while ctrl_offset < end_offset && iterations < MAX_ITERATIONS && !found_stop {
         iterations += 1;
 
-        // Remember where this block started (before reading delay/next_offset)
         let block_start = ctrl_offset;
 
-        // Each control sequence block starts with a delay value (2 bytes)
         if ctrl_offset + 4 > end_offset {
             break;
         }
@@ -711,26 +666,23 @@ pub(crate) fn parse_subtitle_data(
         let delay = ((data[ctrl_offset] as u32) << 8) | (data[ctrl_offset + 1] as u32);
         ctrl_offset += 2;
 
-        // Next 2 bytes: offset to next control block
         let next_ctrl_offset =
             ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
         ctrl_offset += 2;
 
-        // Parse commands
         while ctrl_offset < end_offset {
             let cmd = data[ctrl_offset];
             ctrl_offset += 1;
 
             match cmd {
-                0x00 => {} // Force display
-                0x01 => {} // Start display
+                0x00 => {}
+                0x01 => {}
                 0x02 => {
                     // Stop display - delay is when to stop (duration in 1024/90000 sec units)
                     duration = (delay * 1024) / 90;
                     found_stop = true;
                 }
                 0x03 if ctrl_offset + 2 <= end_offset => {
-                    // Set palette
                     color_indices[3] = (data[ctrl_offset] >> 4) & 0x0F;
                     color_indices[2] = data[ctrl_offset] & 0x0F;
                     color_indices[1] = (data[ctrl_offset + 1] >> 4) & 0x0F;
@@ -738,7 +690,6 @@ pub(crate) fn parse_subtitle_data(
                     ctrl_offset += 2;
                 }
                 0x04 if ctrl_offset + 2 <= end_offset => {
-                    // Set alpha
                     alpha_values[3] = (data[ctrl_offset] >> 4) & 0x0F;
                     alpha_values[2] = data[ctrl_offset] & 0x0F;
                     alpha_values[1] = (data[ctrl_offset + 1] >> 4) & 0x0F;
@@ -746,7 +697,6 @@ pub(crate) fn parse_subtitle_data(
                     ctrl_offset += 2;
                 }
                 0x05 if ctrl_offset + 6 <= end_offset => {
-                    // Set display area
                     let x1 =
                         ((data[ctrl_offset] as u16) << 4) | ((data[ctrl_offset + 1] >> 4) as u16);
                     let x2 = (((data[ctrl_offset + 1] & 0x0F) as u16) << 8)
@@ -772,7 +722,6 @@ pub(crate) fn parse_subtitle_data(
                     ctrl_offset += 6;
                 }
                 0x06 if ctrl_offset + 4 <= end_offset => {
-                    // Set field offsets
                     top_field_offset =
                         ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
                     bottom_field_offset =
@@ -799,7 +748,7 @@ pub(crate) fn parse_subtitle_data(
                     }
                     ctrl_offset = param_end;
                 }
-                0xFF => break, // End of control sequence
+                0xFF => break,
                 _ => {}
             }
 
@@ -812,9 +761,6 @@ pub(crate) fn parse_subtitle_data(
         // The end of the chain is indicated by next_ctrl_offset pointing to the current block or earlier
         let next_block_abs = packet_start + next_ctrl_offset;
 
-        // Break if:
-        // 1. next_ctrl_offset points backwards into bitmap data (< dcsq_offset)
-        // 2. next_ctrl_offset points to current block or earlier (self-reference = end marker)
         if next_ctrl_offset < dcsq_offset || next_block_abs <= block_start {
             break;
         }
@@ -822,7 +768,6 @@ pub(crate) fn parse_subtitle_data(
         ctrl_offset = next_block_abs;
     }
 
-    // Calculate field data positions
     let even_start = if top_field_offset > 0 {
         top_field_offset
     } else {
@@ -885,7 +830,6 @@ pub(crate) fn parse_subtitle_data(
     })
 }
 
-/// Parse DVD `CHG_COLCON` (`0x07`) parameter body (`LN_CTLI` + `PX_CTLI` entries up to `0x0FFFFFFF`).
 fn parse_chg_colcon(params: &[u8]) -> Vec<VobSubColconBand> {
     const MAX_COLCON_BANDS: usize = 256;
     let mut bands = Vec::new();
@@ -900,7 +844,6 @@ fn parse_chg_colcon(params: &[u8]) -> Vec<VobSubColconBand> {
         ]);
         pos += 4;
 
-        // 0x0FFFFFFF terminates the LN_CTLI list.
         if ln_ctli == 0x0FFF_FFFF {
             break;
         }
@@ -981,11 +924,8 @@ mod tests {
     #[test]
     fn test_parse_style_commands_use_dvd_nibble_order() {
         let data = [
-            0x00, 0x10, 0x00, 0x04, // packet size, control offset
-            0x00, 0x00, 0x00, 0x04, // delay, self-referencing next offset
-            0x03, 0xfd, 0x3b, // palette
-            0x04, 0xdf, 0xd0, // alpha
-            0x01, 0xff, // start display, end
+            0x00, 0x10, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x03, 0xfd, 0x3b, 0x04, 0xdf, 0xd0,
+            0x01, 0xff,
         ];
 
         let packet =
@@ -997,29 +937,20 @@ mod tests {
 
     #[test]
     fn test_parse_chg_colcon_and_following_commands() {
-        // Build an SPU where CHG_COLCON precedes SET_DAREA + STA_DSP, and a second DCSQ sets duration.
-        let mut spu = vec![0x00, 0x00, 0x00, 0x04]; // size placeholder, dcsq_offset = 4
-        // DCSQ #1 at offset 4:
+        let mut spu = vec![0x00, 0x00, 0x00, 0x04];
         let dcsq1_start = spu.len();
-        spu.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // delay=0, next placeholder
-        // SET_COLOR + SET_CONTR
+        spu.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
         spu.extend_from_slice(&[0x03, 0x32, 0x10]);
         spu.extend_from_slice(&[0x04, 0xFF, 0xF0]);
-        // CHG_COLCON (0x07): 1 band (lines 100..=103), 2 PX_CTLI segments (col 50 & col 70) + terminator
-        // param_size = 2 + 4 + 2*6 + 4 = 22
         spu.push(0x07);
         spu.extend_from_slice(&22u16.to_be_bytes());
         let ln_ctli: u32 = (100u32 << 16) | (2u32 << 12) | 103u32;
         spu.extend_from_slice(&ln_ctli.to_be_bytes());
-        // seg 0: col 50, colors [0, 4, 5, 6], alphas [0, 15, 15, 15]
         spu.extend_from_slice(&50u16.to_be_bytes());
         spu.extend_from_slice(&[0x65, 0x40, 0xFF, 0xF0]);
-        // seg 1: col 70, colors [0, 7, 8, 9], alphas [0, 15, 12, 8]
         spu.extend_from_slice(&70u16.to_be_bytes());
         spu.extend_from_slice(&[0x98, 0x70, 0x8C, 0xF0]);
-        // terminator
         spu.extend_from_slice(&0x0FFF_FFFFu32.to_be_bytes());
-        // SET_DAREA: x=50..=89 (w=40), y=100..=107 (h=8)
         let (x1, x2, y1, y2) = (50u16, 89u16, 100u16, 107u16);
         spu.extend_from_slice(&[
             0x05,
@@ -1030,10 +961,9 @@ mod tests {
             (((y1 & 0xF) << 4) | (y2 >> 8)) as u8,
             (y2 & 0xFF) as u8,
         ]);
-        spu.extend_from_slice(&[0x01, 0xFF]); // STA_DSP, CMD_END
+        spu.extend_from_slice(&[0x01, 0xFF]);
         let dcsq2_start = spu.len();
         spu[dcsq1_start + 2..dcsq1_start + 4].copy_from_slice(&(dcsq2_start as u16).to_be_bytes());
-        // DCSQ #2: delay=88 (~1001ms), self-ref, STP_DSP, CMD_END
         spu.extend_from_slice(&88u16.to_be_bytes());
         spu.extend_from_slice(&(dcsq2_start as u16).to_be_bytes());
         spu.extend_from_slice(&[0x02, 0xFF]);
@@ -1061,13 +991,9 @@ mod tests {
 
     #[test]
     fn test_parse_malformed_chg_colcon_skips_safely() {
-        // param_size = 6 with junk bytes (no terminator), followed by SET_COLOR + STA_DSP + CMD_END
         let mut spu = vec![
-            0x00, 0x00, 0x00, 0x04, // size, dcsq=4
-            0x00, 0x00, 0x00, 0x04, // delay=0, self-ref
-            0x07, 0x00, 0x06, 0x12, 0x34, 0x56, 0x78, // CHG_COLCON size=6 (2 + 4 bytes)
-            0x03, 0xBA, 0x98, // SET_COLOR after CHG_COLCON must still parse!
-            0x01, 0xFF,
+            0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x07, 0x00, 0x06, 0x12, 0x34, 0x56,
+            0x78, 0x03, 0xBA, 0x98, 0x01, 0xFF,
         ];
         let total = spu.len() as u16;
         spu[0..2].copy_from_slice(&total.to_be_bytes());

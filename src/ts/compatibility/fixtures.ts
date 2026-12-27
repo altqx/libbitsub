@@ -1,9 +1,3 @@
-/**
- * Synthetic compatibility fixtures for PGS / VobSub / MKS edge cases.
- * Mirrors the Rust compatibility suite builders so TS tests can exercise
- * the same malformed, palette, RLE, and display-size cases.
- */
-
 export type PaletteEntry = {
   id: number
   y: number
@@ -51,12 +45,10 @@ export function encodePgsSolidRle(width: number, height: number, color: number):
   return Uint8Array.from(data)
 }
 
-/** Explicit zero-length color run followed by a literal — must not hang. */
 export function encodePgsZeroLengthColorRunFixture(): Uint8Array {
   return Uint8Array.from([0x00, 0x80, 0x07, 0x01])
 }
 
-/** Explicit zero-length extended transparent run followed by a literal. */
 export function encodePgsZeroLengthTransparentRunFixture(): Uint8Array {
   return Uint8Array.from([0x00, 0x40, 0x00, 0x03])
 }
@@ -286,7 +278,6 @@ export function buildMalformedMksEmptyPayload(): Uint8Array {
   })
 }
 
-/** Alternate presentation sizes used by the display-size matrix. */
 export const ALTERNATE_DISPLAY_SIZES = [
   { width: 720, height: 480 },
   { width: 1280, height: 720 },
@@ -294,10 +285,6 @@ export const ALTERNATE_DISPLAY_SIZES = [
   { width: 3840, height: 2160 }
 ] as const
 
-/**
- * Software golden frame: solid opaque red rectangle in a transparent screen.
- * Used by Canvas2D / WebGL2 / WebGPU pixel parity tests.
- */
 export function buildSolidCompositionFixture(options?: {
   screenWidth?: number
   screenHeight?: number

@@ -28,7 +28,6 @@ pub fn parse_vtt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
     let normalized = normalize_newlines(stripped);
     let lines: Vec<&str> = normalized.split('\n').collect();
 
-    // Validate WEBVTT magic header on the first line.
     let first_line = lines.first().copied().unwrap_or("");
     if !is_valid_webvtt_header(first_line) {
         return Err(EncodeError::TextError(
@@ -36,7 +35,6 @@ pub fn parse_vtt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
         ));
     }
 
-    // Advance past the header block (any non-empty lines immediately following `WEBVTT`).
     let mut i = 1;
     while i < lines.len() && !lines[i].trim().is_empty() {
         i += 1;
@@ -48,7 +46,6 @@ pub fn parse_vtt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
     let mut events = Vec::new();
 
     while i < lines.len() {
-        // Skip blank lines between blocks.
         while i < lines.len() && lines[i].trim().is_empty() {
             i += 1;
         }
@@ -56,7 +53,6 @@ pub fn parse_vtt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
             break;
         }
 
-        // Collect all non-empty lines belonging to this block.
         let block_start = i;
         while i < lines.len() && !lines[i].trim().is_empty() {
             i += 1;
@@ -68,19 +64,16 @@ pub fn parse_vtt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
 
         let head = block[0].trim();
 
-        // NOTE comment block.
         if head == "NOTE" || head.starts_with("NOTE ") || head.starts_with("NOTE\t") {
             continue;
         }
 
-        // STYLE block.
         if head == "STYLE" || head.starts_with("STYLE ") || head.starts_with("STYLE\t") {
             let css_body = block[1..].join("\n");
             parse_vtt_style_block(&css_body, &mut default_style, &mut class_styles);
             continue;
         }
 
-        // REGION block.
         if head == "REGION" || head.starts_with("REGION ") || head.starts_with("REGION\t") {
             if let Some(region) = parse_vtt_region_block(&block[1..]) {
                 regions.insert(region.id.clone(), region);
@@ -88,7 +81,6 @@ pub fn parse_vtt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
             continue;
         }
 
-        // Cue block: timing line is either block[0] or block[1] (preceded by cue id).
         let (timing_line, payload_lines) = if block[0].contains("-->") {
             (block[0], &block[1..])
         } else if block.len() >= 2 && block[1].contains("-->") {
@@ -313,7 +305,6 @@ fn parse_vtt_style_block(
             if sel.eq_ignore_ascii_case("::cue") {
                 props.apply_to_text_style(default_style);
             } else if let Some(inner) = strip_cue_pseudo_args(sel) {
-                // Support `::cue(.class)` and `::cue(c.class)`.
                 let inner = inner.trim();
                 let class_part = inner
                     .strip_prefix("c.")
@@ -416,6 +407,44 @@ fn parse_css_declarations(decls: &str) -> CssStyleProps {
     props
 }
 
+#[derive(Clone, Copy)]
+enum HorizontalAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+enum VerticalBand {
+    Bottom,
+    Middle,
+    Top,
+}
+
+impl VerticalBand {
+    fn from_line_fraction(line_fraction: Option<f32>) -> Self {
+        match line_fraction {
+            Some(lf) if lf < 0.33 => Self::Top,
+            Some(lf) if lf <= 0.67 => Self::Middle,
+            _ => Self::Bottom,
+        }
+    }
+
+    fn ass_numpad_alignment(self, horizontal: HorizontalAlign) -> u8 {
+        match (self, horizontal) {
+            (Self::Bottom, HorizontalAlign::Left) => 1,
+            (Self::Bottom, HorizontalAlign::Center) => 2,
+            (Self::Bottom, HorizontalAlign::Right) => 3,
+            (Self::Middle, HorizontalAlign::Left) => 4,
+            (Self::Middle, HorizontalAlign::Center) => 5,
+            (Self::Middle, HorizontalAlign::Right) => 6,
+            (Self::Top, HorizontalAlign::Left) => 7,
+            (Self::Top, HorizontalAlign::Center) => 8,
+            (Self::Top, HorizontalAlign::Right) => 9,
+        }
+    }
+}
+
 struct ParsedVttTiming {
     start_ms: u32,
     end_ms: u32,
@@ -439,7 +468,7 @@ fn parse_vtt_timing_line(
     let start_ms = parse_vtt_timestamp(left)?;
     let end_ms = parse_vtt_timestamp(end_token)?;
 
-    let mut align_col: Option<u8> = None; // 1 = left, 2 = center, 3 = right
+    let mut align: Option<HorizontalAlign> = None;
     let mut size_fraction: Option<f32> = None;
     let mut position_fraction: Option<f32> = None;
     let mut line_fraction: Option<f32> = None;
@@ -451,11 +480,11 @@ fn parse_vtt_timing_line(
         };
         match k {
             "align" => {
-                align_col = match v {
-                    "start" | "left" => Some(1),
-                    "center" | "middle" => Some(2),
-                    "end" | "right" => Some(3),
-                    _ => align_col,
+                align = match v {
+                    "start" | "left" => Some(HorizontalAlign::Left),
+                    "center" | "middle" => Some(HorizontalAlign::Center),
+                    "end" | "right" => Some(HorizontalAlign::Right),
+                    _ => align,
                 };
             }
             "size" => {
@@ -493,7 +522,6 @@ fn parse_vtt_timing_line(
         }
     }
 
-    // Apply region geometry defaults when cue did not specify explicit values.
     if let Some(rid) = region_id {
         if let Some(reg) = regions.get(rid) {
             if size_fraction.is_none() {
@@ -522,14 +550,10 @@ fn parse_vtt_timing_line(
         None
     };
 
-    let alignment_override = if align_col.is_some() || line_fraction.is_some() {
-        let col = align_col.unwrap_or(2);
-        let row_offset = match line_fraction {
-            Some(lf) if lf < 0.33 => 6,  // top row: 7, 8, 9
-            Some(lf) if lf <= 0.67 => 3, // middle row: 4, 5, 6
-            _ => 0,                      // bottom row: 1, 2, 3
-        };
-        Some(row_offset + col)
+    let alignment_override = if align.is_some() || line_fraction.is_some() {
+        let horizontal = align.unwrap_or(HorizontalAlign::Center);
+        let vertical = VerticalBand::from_line_fraction(line_fraction);
+        Some(vertical.ass_numpad_alignment(horizontal))
     } else {
         None
     };
@@ -552,7 +576,6 @@ fn parse_percent_fraction(s: &str) -> Option<f32> {
     }
 }
 
-/// Parse WebVTT `[HH:]MM:SS.mmm` into milliseconds.
 fn parse_vtt_timestamp(s: &str) -> Option<u32> {
     let s = s.trim();
     let dot_pos = s.rfind('.')?;
@@ -665,7 +688,6 @@ fn parse_vtt_payload(
                             let next_pos = close_abs + 1;
 
                             if !inner.contains('<') {
-                                // Intra-cue timestamp tag: `<HH:MM:SS.mmm>` or `<MM:SS.mmm>`.
                                 if inner
                                     .as_bytes()
                                     .first()
@@ -703,7 +725,6 @@ fn parse_vtt_payload(
                             }
                         }
                     }
-                    // Fail open on unclosed or unrecognized `<`.
                     text_buf.push('<');
                     pos += 1;
                 }
@@ -849,8 +870,6 @@ fn parse_vtt_tag(
         };
     }
 
-    // Separate tag + optional `.class1.class2` from optional space-separated annotation
-    // (e.g. `<v.loud Speaker Name>` or `<lang en-US>`).
     let head = trimmed.split_whitespace().next().unwrap_or(trimmed);
     let mut dot_parts = head.split('.');
     let tag_name = dot_parts.next()?.to_ascii_lowercase();
@@ -882,7 +901,6 @@ fn parse_vtt_tag(
 }
 
 fn pop_vtt_tag(stack: &mut Vec<VttTagFrame>, closing_tag: &str) {
-    // Pop matching innermost frame if present (tolerate unclosed intermediate tags).
     if let Some(pos) = stack.iter().rposition(|f| match f {
         VttTagFrame::Bold => closing_tag == "b",
         VttTagFrame::Italic => closing_tag == "i",
@@ -894,7 +912,6 @@ fn pop_vtt_tag(stack: &mut Vec<VttTagFrame>, closing_tag: &str) {
     }
 }
 
-/// Resolve W3C WebVTT default color classes and user `STYLE` `::cue(.class)` rules.
 fn resolve_vtt_classes(
     classes: &[&str],
     class_styles: &HashMap<String, CssStyleProps>,
@@ -921,7 +938,6 @@ fn resolve_vtt_classes(
             "bg_black" => props.background = Some(AssColor::rgba(0, 0, 0, 255)),
             _ => {}
         }
-        // User-defined `STYLE` rules override defaults.
         if let Some(custom) = class_styles.get(cls) {
             props.merge_from(custom);
         }
@@ -1086,7 +1102,7 @@ mod tests {
         let ev = &doc.events[0];
         assert_eq!(ev.start_ms, 1250);
         assert_eq!(ev.end_ms, 3500);
-        assert_eq!(ev.alignment_override, Some(8)); // top-center from region y=10%
+        assert_eq!(ev.alignment_override, Some(8));
         assert_eq!(
             ev.vtt_box,
             Some(VttBoxLayout {
@@ -1158,7 +1174,7 @@ Bottom right
         assert_eq!(doc.events.len(), 2);
 
         let e0 = &doc.events[0];
-        assert_eq!(e0.alignment_override, Some(7)); // top-left
+        assert_eq!(e0.alignment_override, Some(7));
         assert_eq!(
             e0.vtt_box,
             Some(VttBoxLayout {
@@ -1169,7 +1185,7 @@ Bottom right
         );
 
         let e1 = &doc.events[1];
-        assert_eq!(e1.alignment_override, Some(3)); // bottom-right
+        assert_eq!(e1.alignment_override, Some(3));
         assert_eq!(e1.vtt_box.unwrap().line_fraction, Some(1.0));
     }
 
@@ -1184,24 +1200,20 @@ WEBVTT
         let doc = parse_vtt(vtt).unwrap();
         let spans = &doc.events[0].spans;
 
-        // First span: "Hi" (bold, reveal_offset_ms = None)
         assert_eq!(spans[0].content, SpanContent::Text("Hi".into()));
         assert_eq!(spans[0].overrides, vec![OverrideOp::Bold(700)]);
         assert_eq!(spans[0].reveal_offset_ms, None);
 
-        // Second span: decoded entities
         assert_eq!(
             spans[1].content,
             SpanContent::Text(" & <welcome>\u{00A0}\u{200E}\u{200F}".into())
         );
         assert_eq!(spans[1].reveal_offset_ms, None);
 
-        // After `<00:00:11.500>`: reveal_offset_ms = 1500ms
         assert_eq!(spans[2].content, SpanContent::Text("later".into()));
         assert_eq!(spans[2].overrides, vec![OverrideOp::Italic(true)]);
         assert_eq!(spans[2].reveal_offset_ms, Some(1500));
 
-        // Ruby graceful text fallback preserves both base and annotation text
         let ruby_text: String = spans[3..]
             .iter()
             .filter_map(|s| match &s.content {
@@ -1275,13 +1287,11 @@ WEBVTT
             .collect();
         assert_eq!(combined, format!("hi{lts}"));
 
-        // Trailing `>` after many `<` also stays linear.
         let trailing_gt = format!("{}>", "<".repeat(30_000));
         let vtt2 = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{trailing_gt}\n");
         let doc2 = parse_vtt(&vtt2).unwrap();
         assert_eq!(doc2.events[0].spans[0].content, SpanContent::Text(trailing_gt));
 
-        // Many `&` without `;` stay linear too.
         let amps = "&".repeat(30_000);
         let vtt3 = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{amps}\n");
         let doc3 = parse_vtt(&vtt3).unwrap();

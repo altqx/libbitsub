@@ -1,5 +1,3 @@
-//! Matroska subtitle extraction for embedded VobSub tracks.
-
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
 use std::fmt::Write;
 use std::ops::Range;
@@ -75,9 +73,6 @@ pub(crate) struct MksCue {
     pub(crate) timestamp_ms: u32,
     pub(crate) duration_ms: Option<u32>,
     pub(crate) range: Range<usize>,
-    /// For `TrackCompression::HeaderStrip`, whether the stripped prefix applies
-    /// to this cue (true for the first SPU in a block, false for subsequent
-    /// concatenated SPUs in the same block).
     pub(crate) apply_header_strip: bool,
 }
 
@@ -146,7 +141,6 @@ struct TrackFrame {
     payload: TrackPayload,
 }
 
-/// Frames collected for the selected track, with their total payload size.
 #[derive(Debug, Default)]
 struct TrackFrames {
     frames: Vec<TrackFrame>,
@@ -158,8 +152,6 @@ impl TrackFrames {
         if self.frames.len() >= MAX_TRACK_FRAMES {
             return Err("Matroska subtitle track exceeds supported frame count".to_string());
         }
-        // Every payload is copied into the extracted SUB, so the total payload
-        // size can be checked against the output cap before frames pile up.
         self.payload_bytes = self.payload_bytes.saturating_add(frame.payload.len());
         if self.payload_bytes > MAX_EXTRACTED_SUB_SIZE {
             return Err("Extracted VobSub output exceeds supported size limit".to_string());
@@ -192,8 +184,6 @@ fn is_segment_or_top_level_id(id: u32) -> bool {
     )
 }
 
-/// Index a Matroska subtitle container in a single pass without decompressing
-/// zlib cue payloads. Cues are inflated lazily on render or duration fallback.
 pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
     let segment = find_segment(data)?;
     let mut timescale_ns = 1_000_000u64;
@@ -297,7 +287,6 @@ pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
         });
     }
 
-    // Preserve original block/sub-packet ordering for equal timestamps.
     cues.sort_by_key(|cue| cue.timestamp_ms);
 
     Ok(MksIndex {
@@ -314,8 +303,6 @@ pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
     })
 }
 
-/// Lazily decode a single indexed MKS cue into a `SubtitlePacket` without any
-/// synthetic MPEG-2 PS/PES wrapping.
 pub(crate) fn decode_mks_cue_packet(
     mks_data: &[u8],
     compression: &TrackCompression,
@@ -342,25 +329,7 @@ pub(crate) fn decode_mks_cue_packet(
                     cue.timestamp_ms,
                 )
             } else {
-                // Concatenated SPU packets inside a single zlib block: prefer the
-                // last visible packet, falling back to the last valid packet.
-                let mut fallback = None;
-                for range in ranges.into_iter().rev() {
-                    let sub_pkt = super::parse_subtitle_data(
-                        super::SubtitlePacketData::Owned(inflated[range].to_vec()),
-                        &[],
-                        cue.timestamp_ms,
-                    );
-                    if let Some(pkt) = sub_pkt {
-                        if pkt.width > 0 && pkt.height > 0 {
-                            return Some(pkt);
-                        }
-                        if fallback.is_none() {
-                            fallback = Some(pkt);
-                        }
-                    }
-                }
-                fallback
+                select_trailing_complete_spu(&inflated, &ranges, cue.timestamp_ms)
             }
         }
         TrackCompression::HeaderStrip(prefix) => {
@@ -391,6 +360,30 @@ pub(crate) fn decode_mks_cue_packet(
             super::parse_subtitle_data(super::SubtitlePacketData::Owned(out), &[], cue.timestamp_ms)
         }
     }
+}
+
+fn select_trailing_complete_spu(
+    inflated: &[u8],
+    ranges: &[Range<usize>],
+    timestamp_ms: u32,
+) -> Option<super::SubtitlePacket> {
+    let mut fallback = None;
+    for range in ranges.iter().rev() {
+        let sub_pkt = super::parse_subtitle_data(
+            super::SubtitlePacketData::Owned(inflated[range.clone()].to_vec()),
+            &[],
+            timestamp_ms,
+        );
+        if let Some(pkt) = sub_pkt {
+            if pkt.width > 0 && pkt.height > 0 {
+                return Some(pkt);
+            }
+            if fallback.is_none() {
+                fallback = Some(pkt);
+            }
+        }
+    }
+    fallback
 }
 
 pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
@@ -524,7 +517,6 @@ pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
 
     frames.frames.sort_by_key(|frame| frame.timestamp_ms);
 
-    // Pre-size output buffers: 29 bytes of PS/PES header per frame + 44 bytes per IDX line.
     const PS_PES_OVERHEAD_PER_FRAME: usize = 29;
     let estimated_sub = frames
         .payload_bytes
@@ -850,7 +842,6 @@ fn index_block(
 
     match &selected_track.compression {
         TrackCompression::Zlib => {
-            // Defer zlib decompression until cue render or duration fallback.
             cues.push(RawMksCue {
                 timestamp_ticks,
                 duration_ticks,
@@ -859,7 +850,6 @@ fn index_block(
             })?;
         }
         TrackCompression::None => {
-            // Fast path for normal single-SPU blocks: 4-byte header check, zero allocations.
             if payload.len() >= 4 {
                 let packet_size = u16::from_be_bytes([payload[0], payload[1]]) as usize;
                 let dcsq_offset = u16::from_be_bytes([payload[2], payload[3]]) as usize;
@@ -896,7 +886,6 @@ fn index_block(
                     "Matroska subtitle block is too short to contain a VobSub packet".to_string(),
                 );
             }
-            // Read the first 4 bytes across prefix ++ payload without allocating.
             let byte_at = |i: usize| -> u8 {
                 if i < prefix_slice.len() {
                     prefix_slice[i]
@@ -915,15 +904,12 @@ fn index_block(
                 })?;
                 return Ok(());
             }
-            // Concatenated SPU packets inside a header-stripped block (or malformed):
-            // reconstruct once to validate and record exact sub-ranges.
             let mut combined = Vec::with_capacity(total_len);
             combined.extend_from_slice(prefix_slice);
             combined.extend_from_slice(payload);
             let ranges = split_vobsub_packets(&combined)?;
             for (idx, range) in ranges.into_iter().enumerate() {
                 if idx == 0 {
-                    // First packet starts with the stripped prefix; remainder lives in payload.
                     let payload_end_0 =
                         payload_start + range.end.saturating_sub(prefix_slice.len());
                     cues.push(RawMksCue {
@@ -1333,7 +1319,6 @@ mod tests {
         let idx_content = include_str!("../testfiles/vobsub.idx");
         let sub_data = include_bytes!("../testfiles/vobsub.sub");
         let idx_header = extract_idx_header(idx_content);
-        // A display-stop SPU followed by a visible SPU, as FFmpeg muxes some DVD tracks.
         let mut payload = vec![0x00, 0x0A, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF];
         payload.extend_from_slice(&extract_first_spu_payload(sub_data));
         let mks = build_test_mks(&idx_header, &payload, 1_000, "eng", 1);
@@ -1482,7 +1467,6 @@ mod tests {
             assert_eq!(eager_ends[i], eager_parser.get_cue_end_time(i));
         }
 
-        // Verify every single rendered frame is bit-exact.
         for i in 0..lazy_parser.count() {
             let lf = lazy_parser.render_at_index(i).expect("lazy render");
             let ef = eager_parser.render_at_index(i).expect("eager render");
@@ -1516,7 +1500,6 @@ mod tests {
         let idx_header = extract_idx_header(idx_content);
         let spu = extract_first_spu_payload(sub_data);
 
-        // Build expected frame from eager extraction of uncompressed single-track MKS.
         let ref_mks = build_test_mks(&idx_header, &spu, 1_500, "eng", 1);
         let mut ref_parser = VobSubParser::new();
         let ref_ext = extract_vobsub_from_mks(&ref_mks).unwrap();
@@ -1524,7 +1507,6 @@ mod tests {
         let ref_frame = ref_parser.render_at_index(0).unwrap();
         let ref_end = ref_parser.get_cue_end_time(0);
 
-        // 1. Zlib without BlockDuration (SimpleBlock -> falls back to SPU duration).
         let zlib_payload = compress_to_vec_zlib(&spu, 6);
         let mks_zlib = build_test_mks_with_compression(
             &idx_header,
@@ -1539,7 +1521,6 @@ mod tests {
         assert_eq!(p_zlib.get_cue_end_times(), vec![ref_end]);
         assert_eq!(p_zlib.render_at_index(0).unwrap().rgba, ref_frame.rgba);
 
-        // 2. Zlib with concatenated [stop_spu, visible_spu] inside one block.
         let mut concat = vec![0x00, 0x0A, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF];
         concat.extend_from_slice(&spu);
         let concat_zlib = compress_to_vec_zlib(&concat, 6);
@@ -1556,7 +1537,6 @@ mod tests {
             .expect("concat zlib mks");
         assert_eq!(p_cz.render_at_index(0).unwrap().rgba, ref_frame.rgba);
 
-        // 3. Header-stripped compression (strip first 2 bytes of SPU) + multi-track + BlockDuration.
         let prefix = &spu[..2];
         let stripped = &spu[2..];
         let ebml_header = element(0x1A45_DFA3, &element(0x4286, &[0x01]));
@@ -1564,7 +1544,6 @@ mod tests {
             EBML_ID_SEGMENT_INFO,
             &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
         );
-        // Track 1: non-subtitle video track (must be ignored)
         let track1 = element(
             EBML_ID_TRACK_ENTRY,
             &[
@@ -1574,7 +1553,6 @@ mod tests {
             ]
             .concat(),
         );
-        // Track 2: header-stripped S_VOBSUB
         let comp_body = [
             element(EBML_ID_CONTENT_COMP_ALGO, &[3]),
             element(EBML_ID_CONTENT_COMP_SETTINGS, prefix),
@@ -1600,7 +1578,6 @@ mod tests {
             .concat(),
         );
         let tracks = element(EBML_ID_TRACKS, &[track1, track2].concat());
-        // BlockGroup with BlockDuration BEFORE Block to verify order-independence.
         let bg = [
             element(EBML_ID_BLOCK_DURATION, &encode_uint(2_345)),
             element(EBML_ID_BLOCK, &build_simple_block(2, 0, stripped)),
@@ -1632,7 +1609,6 @@ mod tests {
         assert_eq!(p_hs.get_cue_end_times(), vec![1_500.0 + 2_345.0]);
         assert_eq!(p_hs.render_at_index(0).unwrap().rgba, ref_frame.rgba);
 
-        // Also verify eager extract_vobsub_from_mks handles header-stripped multi-track identically.
         let ext_hs = extract_vobsub_from_mks(&mks_hs).expect("eager header-strip");
         let mut p_ext_hs = VobSubParser::new();
         p_ext_hs.load_from_data(&ext_hs.idx_content, ext_hs.sub_data);
@@ -1664,7 +1640,6 @@ mod tests {
         );
         let tracks = element(EBML_ID_TRACKS, &track_entry);
 
-        // Unknown-size VINT (8-byte all-1s data bits: 0x01FFFFFFFFFFFFFF)
         let unknown_vint = [0x01u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
         let unknown_element = |id: u32, payload: &[u8]| -> Vec<u8> {
             let mut out = encode_element_id(id);
@@ -1691,7 +1666,6 @@ mod tests {
         );
         let trailing_cues = element(EBML_ID_CUES, &[0xBB, 0x80]);
 
-        // Case A: normal order (Info, Tracks, unknown Cluster 1, unknown Cluster 2, Cues)
         let seg_normal = unknown_element(
             EBML_ID_SEGMENT,
             &[
@@ -1725,7 +1699,6 @@ mod tests {
             );
         }
 
-        // Case B: unknown-size Cluster BEFORE Tracks (tests deferred unknown-size cluster boundary)
         let seg_deferred = unknown_element(
             EBML_ID_SEGMENT,
             &[c1, tracks, info, c2, trailing_cues].concat(),
@@ -1744,7 +1717,6 @@ mod tests {
         let idx_header = "size: 720x480\npalette: 000000, ffffff, 808080, 404040\n";
         let spu = extract_first_spu_payload(include_bytes!("../testfiles/vobsub.sub"));
 
-        // Lacing bits in block flags (bits 1..=2): 0x02=Xiph, 0x04=Fixed-size, 0x06=EBML.
         for flags in [0x02u8, 0x04, 0x06, 0x82, 0x84, 0x86] {
             let mut block = encode_track_number(1);
             block.extend_from_slice(&0i16.to_be_bytes());
@@ -1802,8 +1774,8 @@ mod tests {
         let spu = extract_first_spu_payload(sub_data);
 
         for (scale_ns, cluster_ticks, dur_ticks, expected_start_ms, expected_dur_ms) in [
-            (500_000u64, 4_000u64, 3_000u64, 2_000.0, 1_500.0), // 0.5 ms/tick
-            (2_000_000u64, 1_500u64, 1_250u64, 3_000.0, 2_500.0), // 2.0 ms/tick
+            (500_000u64, 4_000u64, 3_000u64, 2_000.0, 1_500.0),
+            (2_000_000u64, 1_500u64, 1_250u64, 3_000.0, 2_500.0),
         ] {
             let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
             let info = element(
@@ -1836,7 +1808,6 @@ mod tests {
                 ]
                 .concat(),
             );
-            // Put SegmentInfo AFTER Cluster to verify deferred timescale conversion.
             let mks = [
                 ebml_header,
                 element(EBML_ID_SEGMENT, &[tracks, cluster, info].concat()),
@@ -1904,7 +1875,6 @@ mod tests {
             .concat()
         };
 
-        // Valid negative relative timestamps: 2000 + (-500) = 1500, 2000 + 250 = 2250.
         let mks_valid = build(2_000, &[250, -500]);
         let ext = extract_vobsub_from_mks(&mks_valid).expect("extract valid negative rel");
         let mut p_eager = VobSubParser::new();
@@ -1916,7 +1886,6 @@ mod tests {
         assert_eq!(p_lazy.get_timestamps(), vec![1_500.0, 2_250.0]);
         assert_eq!(p_lazy.get_timestamps(), p_eager.get_timestamps());
 
-        // Underflow below zero: 100 + (-500) = -400 -> must error cleanly.
         let mks_underflow = build(100, &[-500]);
         let err_e = extract_vobsub_from_mks(&mks_underflow).expect_err("extract underflow");
         let mut p_u = VobSubParser::new();
@@ -1926,7 +1895,6 @@ mod tests {
         assert_eq!(err_l, err_e);
         assert!(err_l.contains("underflowed"));
 
-        // High-bit u64 cluster timestamp (1<<63) must NOT wrap negative as i64.
         let mks_high = build(1u64 << 63, &[-10]);
         let mut p_hi = VobSubParser::new();
         p_hi.load_from_mks(&mks_high)
@@ -1942,7 +1910,6 @@ mod tests {
         let idx_header = extract_idx_header(idx_content);
         let spu = extract_first_spu_payload(sub_data);
 
-        // Compute the SPU's own STP_DSP duration from eager extraction.
         let ref_mks = build_test_mks(&idx_header, &spu, 1_000, "eng", 1);
         let ref_ext = extract_vobsub_from_mks(&ref_mks).unwrap();
         let mut ref_parser = VobSubParser::new();
@@ -1969,7 +1936,6 @@ mod tests {
             ),
         );
 
-        // Cue 0 @ 1000ms: BlockDuration = 10_000ms > next_start - start (2000ms) -> must clamp to 3000ms!
         let bg0 = element(
             EBML_ID_BLOCK_GROUP,
             &[
@@ -1978,7 +1944,6 @@ mod tests {
             ]
             .concat(),
         );
-        // Cue 1 @ 3000ms: BlockDuration = 1234ms != spu_dur_ms -> container BlockDuration authoritative.
         let bg1 = element(
             EBML_ID_BLOCK_GROUP,
             &[
@@ -1987,7 +1952,6 @@ mod tests {
             ]
             .concat(),
         );
-        // Cue 2 @ 8000ms: BlockDuration = 0 -> falls back to SPU STP_DSP duration.
         let bg2 = element(
             EBML_ID_BLOCK_GROUP,
             &[
@@ -1996,9 +1960,7 @@ mod tests {
             ]
             .concat(),
         );
-        // Cue 3 @ 15000ms: SimpleBlock (no BlockDuration) -> falls back to SPU STP_DSP duration.
         let sb3 = element(EBML_ID_SIMPLE_BLOCK, &build_simple_block(1, 14_000, &spu));
-        // Cue 4 @ 25000ms: explicit BlockDuration = 5000ms on last cue (not treated as missing sentinel).
         let bg4 = element(
             EBML_ID_BLOCK_GROUP,
             &[
@@ -2030,14 +1992,13 @@ mod tests {
         parser.load_from_mks(&mks).expect("load duration test mks");
 
         let expected_ends = vec![
-            3_000.0,                      // clamped to cue 1 start (no lingering past next_start)
-            3_000.0 + 1_234.0,            // explicit BlockDuration != STP_DSP
-            8_000.0 + spu_dur_ms as f64,  // BlockDuration == 0 -> SPU fallback
-            15_000.0 + spu_dur_ms as f64, // SimpleBlock -> SPU fallback
-            25_000.0 + 5_000.0,           // explicit BlockDuration == 5000 on last cue
+            3_000.0,
+            3_000.0 + 1_234.0,
+            8_000.0 + spu_dur_ms as f64,
+            15_000.0 + spu_dur_ms as f64,
+            25_000.0 + 5_000.0,
         ];
 
-        // Check consistency BEFORE rendering any cue
         assert_eq!(parser.get_cue_end_times(), expected_ends);
         for (i, &exp) in expected_ends.iter().enumerate() {
             assert_eq!(parser.get_cue_end_time(i), exp);
@@ -2047,7 +2008,6 @@ mod tests {
         assert_eq!(parser.find_index_at_timestamp(4_233.0), 1);
         assert_eq!(parser.find_index_at_timestamp(4_234.0), -1);
 
-        // Render all cues, then verify end times remain 100% identical AFTER caching
         for i in 0..5 {
             assert!(parser.render_at_index(i).is_some());
         }
@@ -2070,7 +2030,6 @@ mod tests {
             &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
         );
 
-        // 1. Unsupported ContentCompAlgo = 2 (LZO) on S_VOBSUB track -> rejected by both paths.
         let bad_comp = element(
             EBML_ID_CONTENT_ENCODINGS,
             &element(
@@ -2116,9 +2075,6 @@ mod tests {
         assert_eq!(err_l, err_e);
         assert!(err_l.contains("Unsupported Matroska content compression algorithm"));
 
-        // 2. Track 1 is non-VobSub video with unsupported algo + oversized CodecPrivate (>64 KiB);
-        //    Track 2 is valid S_VOBSUB with explicit algo=3 & empty settings;
-        //    Track 3 is a second S_VOBSUB track (first S_VOBSUB track 2 must win).
         let huge_video_private = vec![0x42u8; MAX_CODEC_PRIVATE_SIZE + 128];
         let video_track = element(
             EBML_ID_TRACK_ENTRY,
@@ -2212,7 +2168,6 @@ mod tests {
         let spu = extract_first_spu_payload(sub_data);
         let valid = build_test_mks(&idx_header, &spu, 1_000, "eng", 1);
 
-        // Every prefix truncation must return Ok or Err cleanly without panicking.
         for cut in 0..valid.len() {
             let slice = &valid[..cut];
             let _ = extract_vobsub_from_mks(slice);
@@ -2220,17 +2175,8 @@ mod tests {
             let _ = p.load_from_mks(slice);
         }
 
-        // Crafted nested element whose multi-byte ID / unknown-size VINT crosses parent `limit`
-        // (regression guard ensuring `next_element` bounds reads to `limit`).
         let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
-        // SegmentInfo of length 1 containing first byte of 2-byte ID 0x63A2, followed by 0xA2, 0xFF (unknown size)
-        let bad_seg_body = vec![
-            0x15, 0x49, 0xA9, 0x66, // SegmentInfo ID
-            0x81, // size = 1 (limit ends right after 0x63!)
-            0x63, // truncated 2-byte ID inside SegmentInfo
-            0xA2, 0xFF,
-            0x00, // bytes outside SegmentInfo that previously caused data_start > limit
-        ];
+        let bad_seg_body = vec![0x15, 0x49, 0xA9, 0x66, 0x81, 0x63, 0xA2, 0xFF, 0x00];
         let crafted = [ebml_header, element(EBML_ID_SEGMENT, &bad_seg_body)].concat();
         assert!(extract_vobsub_from_mks(&crafted).is_err());
         let mut p = VobSubParser::new();

@@ -1,12 +1,12 @@
-//! High-level DVB subtitle parser API (PGS-like surface) with lazy cue indexing
-//! and epoch-based on-demand replay.
-
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use super::context::{
     DvbComposition, DvbContext, DvbFrame, MAX_FRAME_COMPOSITIONS, MAX_FRAME_PIXELS,
 };
-use super::pes::{normalize_es_payload, scan_timed_stream_spans};
+use super::pes::{
+    MAX_PENDING_BYTES, TrailingNoiseMode, normalize_es_payload, scan_timed_stream_spans,
+};
 use super::segment::{
     DISPLAY_DEFINITION, DisplayDefinition, END_OF_DISPLAY_SET, PAGE_COMPOSITION,
     PAGE_STATE_ACQUISITION, PAGE_STATE_MODE_CHANGE, REGION_COMPOSITION, STUFFING, Segment,
@@ -14,7 +14,30 @@ use super::segment::{
 use super::{DEFAULT_SCREEN_HEIGHT, DEFAULT_SCREEN_WIDTH, MAX_DVB_BITMAP_PIXELS};
 use crate::utils::binary_search_timestamp;
 
-const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct OptionalDdsIndex(Option<NonZeroU32>);
+
+impl OptionalDdsIndex {
+    const NONE: Self = Self(None);
+
+    fn from_index(index: usize) -> Self {
+        let one_based = u32::try_from(index).ok().and_then(|idx| idx.checked_add(1));
+        Self(one_based.and_then(NonZeroU32::new))
+    }
+
+    fn to_index(self) -> Option<usize> {
+        self.0.map(|idx| (idx.get() - 1) as usize)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CueRenderPlan {
+    ClearScreenDeferReplay,
+    ReplayToIndex {
+        boundary_index: usize,
+        target_index: usize,
+    },
+}
 
 #[derive(Debug, Clone, Copy)]
 struct PayloadSpan {
@@ -31,9 +54,7 @@ struct CueIndex {
     payload_start: u32,
     payload_end: u32,
     resets_epoch: bool,
-    /// 0 = None, otherwise `1 + idx` into `DvbParser::display_definitions`
-    /// representing the active DDS immediately BEFORE this cue begins.
-    initial_dds_idx: u32,
+    initial_dds_idx: OptionalDdsIndex,
 }
 
 struct IndexPage {
@@ -42,19 +63,15 @@ struct IndexPage {
     region_ids: Vec<u8>,
 }
 
-/// Lightweight header-only state tracked during `parse()` / `feed()` so we can
-/// index cue timing, display dimensions, composition counts, and epoch reset
-/// boundaries without decoding any RLE bitmaps or allocating region planes.
 struct IndexState {
     region_pixels: HashMap<u8, usize>,
     total_region_pixels: usize,
     page: Option<IndexPage>,
     display_definition: Option<DisplayDefinition>,
-    /// 0 = None, otherwise `1 + idx` into `DvbParser::display_definitions`.
-    display_definition_idx: u32,
+    display_definition_idx: OptionalDdsIndex,
     pending_payload_start: usize,
     pending_resets_epoch: bool,
-    pending_initial_dds_idx: u32,
+    pending_initial_dds_idx: OptionalDdsIndex,
 }
 
 impl IndexState {
@@ -64,10 +81,10 @@ impl IndexState {
             total_region_pixels: 0,
             page: None,
             display_definition: None,
-            display_definition_idx: 0,
+            display_definition_idx: OptionalDdsIndex::NONE,
             pending_payload_start: 0,
             pending_resets_epoch: false,
-            pending_initial_dds_idx: 0,
+            pending_initial_dds_idx: OptionalDdsIndex::NONE,
         }
     }
 
@@ -76,10 +93,10 @@ impl IndexState {
         self.total_region_pixels = 0;
         self.page = None;
         self.display_definition = None;
-        self.display_definition_idx = 0;
+        self.display_definition_idx = OptionalDdsIndex::NONE;
         self.pending_payload_start = 0;
         self.pending_resets_epoch = false;
-        self.pending_initial_dds_idx = 0;
+        self.pending_initial_dds_idx = OptionalDdsIndex::NONE;
     }
 
     fn screen_size(&self) -> (u16, u16) {
@@ -158,8 +175,9 @@ impl IndexState {
                 DISPLAY_DEFINITION => {
                     if let Some(dds) = DisplayDefinition::parse(segment.data) {
                         if self.display_definition.as_ref() != Some(&dds) {
+                            let dds_index = display_definitions.len();
                             display_definitions.push(dds.clone());
-                            self.display_definition_idx = display_definitions.len() as u32;
+                            self.display_definition_idx = OptionalDdsIndex::from_index(dds_index);
                             self.display_definition = Some(dds);
                         }
                     }
@@ -206,18 +224,13 @@ impl IndexState {
 
 /// DVB subtitle parser and renderer.
 pub struct DvbParser {
-    /// Raw DVB payload bytes backing all indexed cues.
     storage: Vec<u8>,
-    /// Byte slices into `storage`, one per ingested timed payload.
     payloads: Vec<PayloadSpan>,
-    /// Deduplicated Display Definition Segments seen during indexing.
     display_definitions: Vec<DisplayDefinition>,
-    /// Compact per-cue metadata indexed without decoding RLE bitmaps.
     cues: Vec<CueIndex>,
     timestamps_ms: Vec<u32>,
     pending: Vec<u8>,
     index_state: IndexState,
-    /// On-demand rendering context cached for the active epoch.
     cached_context: Option<DvbContext>,
     cached_context_index: Option<usize>,
     last_boundary_index: Option<usize>,
@@ -264,7 +277,7 @@ impl DvbParser {
     /// Parse a complete DVB dump (`"DV"` framed and/or MPEG PES).
     pub fn parse(&mut self, data: &[u8]) -> usize {
         self.reset();
-        let (spans, _) = scan_timed_stream_spans(data, false);
+        let (spans, _) = scan_timed_stream_spans(data, TrailingNoiseMode::Keep);
         let total_payload_bytes: usize = spans.iter().map(|s| s.end - s.start).sum();
         self.storage.reserve(total_payload_bytes);
         self.payloads.reserve(spans.len());
@@ -285,7 +298,7 @@ impl DvbParser {
     /// copies are allocated (used by the WASM binding).
     pub fn parse_owned(&mut self, data: Vec<u8>) -> usize {
         self.reset();
-        let (spans, _) = scan_timed_stream_spans(&data, false);
+        let (spans, _) = scan_timed_stream_spans(&data, TrailingNoiseMode::Keep);
         if spans.is_empty() {
             return 0;
         }
@@ -313,7 +326,8 @@ impl DvbParser {
         }
         self.pending.extend_from_slice(chunk);
         let before = self.cues.len();
-        let (spans, consumed) = scan_timed_stream_spans(&self.pending, true);
+        let (spans, consumed) =
+            scan_timed_stream_spans(&self.pending, TrailingNoiseMode::Discard);
         if !spans.is_empty() {
             let added_bytes: usize = spans.iter().map(|s| s.end - s.start).sum();
             self.storage.reserve(added_bytes);
@@ -333,7 +347,8 @@ impl DvbParser {
 
     pub fn finish_feed(&mut self) -> usize {
         if !self.pending.is_empty() {
-            let (spans, consumed) = scan_timed_stream_spans(&self.pending, false);
+            let (spans, consumed) =
+                scan_timed_stream_spans(&self.pending, TrailingNoiseMode::Keep);
             if !spans.is_empty() {
                 let added_bytes: usize = spans.iter().map(|s| s.end - s.start).sum();
                 self.storage.reserve(added_bytes);
@@ -348,7 +363,6 @@ impl DvbParser {
             if consumed > 0 {
                 self.pending.drain(..consumed);
             }
-            // Leftover incomplete bytes are dropped.
             self.pending.clear();
         }
         self.cues.len()
@@ -504,61 +518,62 @@ impl DvbParser {
         self.last_render_issue = None;
     }
 
-    pub fn render_at_index(&mut self, index: usize) -> Option<DvbFrame> {
-        self.last_render_issue = None;
-
-        let Some(&cue) = self.cues.get(index) else {
-            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
-            return None;
-        };
-
-        // Fast path for clear-screen cues (no active regions). Leave
-        // cached_context_index unchanged so any subsequent Normal update in
-        // this epoch still replays this cue's side effects if needed.
+    fn plan_cue_render(&self, index: usize) -> Option<CueRenderPlan> {
+        let &cue = self.cues.get(index)?;
         if cue.composition_count == 0 {
-            return None;
+            return Some(CueRenderPlan::ClearScreenDeferReplay);
         }
-
-        let boundary_index = self.find_boundary_index(index);
-        self.ensure_context_for_index(boundary_index, index);
-
-        self.cached_context.as_ref()?.compose_frame()
+        Some(CueRenderPlan::ReplayToIndex {
+            boundary_index: self.find_boundary_index(index),
+            target_index: index,
+        })
     }
 
-    /// Return pre-indexed regions for the cue at `index` without expanding to 32-bit RGBA.
+    fn context_for_cue(&mut self, index: usize) -> Option<&DvbContext> {
+        match self.plan_cue_render(index) {
+            None => {
+                self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+                None
+            }
+            Some(CueRenderPlan::ClearScreenDeferReplay) => None,
+            Some(CueRenderPlan::ReplayToIndex {
+                boundary_index,
+                target_index,
+            }) => {
+                self.ensure_context_for_index(boundary_index, target_index);
+                self.cached_context.as_ref()
+            }
+        }
+    }
+
+    pub fn render_at_index(&mut self, index: usize) -> Option<DvbFrame> {
+        self.last_render_issue = None;
+        self.context_for_cue(index)?.compose_frame()
+    }
+
     #[cfg(feature = "encode")]
     pub(crate) fn render_indexed_at_index(
         &mut self,
         index: usize,
     ) -> Option<Vec<crate::encode::EncodeRegion>> {
         self.last_render_issue = None;
-        let &cue = self.cues.get(index)?;
-        if cue.composition_count == 0 {
-            return None;
+        match self.plan_cue_render(index)? {
+            CueRenderPlan::ClearScreenDeferReplay => None,
+            CueRenderPlan::ReplayToIndex {
+                boundary_index,
+                target_index,
+            } => {
+                self.ensure_context_for_index(boundary_index, target_index);
+                self.cached_context.as_ref()?.compose_indexed()
+            }
         }
-        let boundary_index = self.find_boundary_index(index);
-        self.ensure_context_for_index(boundary_index, index);
-        self.cached_context.as_ref()?.compose_indexed()
     }
 
     /// Render subtitle at the given index with tight transparent-margin cropping
     /// performed directly on the indexed region planes before RGBA expansion.
     pub fn render_cropped_at_index(&mut self, index: usize) -> Option<DvbFrame> {
         self.last_render_issue = None;
-
-        let Some(&cue) = self.cues.get(index) else {
-            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
-            return None;
-        };
-
-        if cue.composition_count == 0 {
-            return None;
-        }
-
-        let boundary_index = self.find_boundary_index(index);
-        self.ensure_context_for_index(boundary_index, index);
-
-        self.cached_context.as_ref()?.compose_frame_cropped()
+        self.context_for_cue(index)?.compose_frame_cropped()
     }
 
     pub fn render_at_timestamp(&mut self, time_seconds: f64) -> Option<DvbFrame> {
@@ -579,14 +594,11 @@ impl DvbParser {
         0
     }
 
-    fn get_display_definition(&self, dds_idx: u32) -> Option<DisplayDefinition> {
-        if dds_idx == 0 {
-            None
-        } else {
-            self.display_definitions
-                .get((dds_idx - 1) as usize)
-                .cloned()
-        }
+    fn get_display_definition(&self, dds_idx: OptionalDdsIndex) -> Option<DisplayDefinition> {
+        dds_idx
+            .to_index()
+            .and_then(|idx| self.display_definitions.get(idx))
+            .cloned()
     }
 
     fn ensure_context_for_index(&mut self, boundary_index: usize, target_index: usize) {
@@ -673,38 +685,32 @@ mod tests {
     }
 
     fn build_simple_display_set() -> Vec<u8> {
-        // Page: timeout 5s, version 0, mode-change, region 1 at (10, 20)
-        let mut page = vec![0x05, 0x08]; // state = mode-change (bits 3:2 = 10)
+        let mut page = vec![0x05, 0x08];
         page.extend_from_slice(&[0x01, 0x00, 0x00, 0x0A, 0x00, 0x14]);
 
-        // Region 1: 4x2, depth 8 (encoded as 3 << 2), clut 0, fill, no objects initially then object
-        // depth field: bits 5-3 = region_depth; FFmpeg uses (buf[6] >> 2) & 7
-        // EN 300 743: region_depth is 3 bits. Value 0x08 => depth code 2 = 4-bit; 0x0C => 3 = 8-bit
         let region = vec![
-            0x01, // region id
-            0x08, // version 0, fill=1
-            0x00, 0x04, // width 4
-            0x00, 0x02, // height 2
-            0x0C, // depth code 3 (8-bit)
-            0x00, // clut id
-            0x00, // 8-bit bgcolor
-            0x00, // 4/2 bgcolor packed
-            0x00, 0x01, // object id 1
-            0x00, // type 0, provider 0, x high
-            0x00, // x
-            0x00, // y high
-            0x00, // y
+            0x01,
+            0x08,
+            0x00, 0x04,
+            0x00, 0x02,
+            0x0C,
+            0x00,
+            0x00,
+            0x00,
+            0x00, 0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
         ];
 
-        // Object 1: coding method 0, top field with two 8-bit pixels then EOL
-        // top field: 0x12 (8-bit string) + pixels 1,2 + 0x00 0x00 end + 0xF0 eol
         let top_field = [0x12, 0x01, 0x02, 0x00, 0x00, 0xF0];
         let mut object = vec![
-            0x00, 0x01, // object id
-            0x00, // coding method 0, non_mod 0
+            0x00, 0x01,
+            0x00,
         ];
         object.extend_from_slice(&(top_field.len() as u16).to_be_bytes());
-        object.extend_from_slice(&0u16.to_be_bytes()); // bottom field len 0 => duplicate
+        object.extend_from_slice(&0u16.to_be_bytes());
         object.extend_from_slice(&top_field);
 
         let mut payload = vec![0x20, 0x00];
@@ -732,7 +738,7 @@ mod tests {
     #[test]
     fn parse_and_render_framed_dump() {
         let payload = build_simple_display_set();
-        let framed = encode_dv_frame(180_000, &payload); // 2s
+        let framed = encode_dv_frame(180_000, &payload);
 
         let mut parser = DvbParser::new();
         let count = parser.parse(&framed);
@@ -765,7 +771,7 @@ mod tests {
     #[test]
     fn cue_timeout_creates_a_gap_before_the_next_cue() {
         let payload = build_simple_display_set();
-        let framed = encode_dv_frame(180_000, &payload); // starts at 2s, times out at 7s
+        let framed = encode_dv_frame(180_000, &payload);
         let mut parser = DvbParser::new();
 
         parser.parse(&framed);
@@ -820,12 +826,12 @@ mod tests {
     fn region_version_update_without_fill_preserves_pixels() {
         let mut framed = encode_dv_frame(90_000, &build_simple_display_set());
         let mut payload = build_page_only(0, true);
-        payload.truncate(payload.len() - 7); // remove EDS and stuffing
+        payload.truncate(payload.len() - 7);
         let region = vec![
-            0x01, 0x10, // region 1, version 1, fill disabled
-            0x00, 0x04, 0x00, 0x02, // 4x2
-            0x0C, 0x00, 0x00, 0x00, // 8-bit, CLUT 0, background 0
-            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // object 1 at (0, 0)
+            0x01, 0x10,
+            0x00, 0x04, 0x00, 0x02,
+            0x0C, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
         ];
         payload.extend(segment(REGION_COMPOSITION, 1, &region));
         payload.extend(segment(END_OF_DISPLAY_SET, 1, &[]));
@@ -843,7 +849,7 @@ mod tests {
     #[test]
     fn incomplete_display_set_is_not_published_before_eds() {
         let mut payload = build_simple_display_set();
-        payload.truncate(payload.len() - 7); // remove EDS and stuffing
+        payload.truncate(payload.len() - 7);
         let first = encode_dv_frame(90_000, &payload);
         let mut ending = vec![0x20, 0x00];
         ending.extend(segment(END_OF_DISPLAY_SET, 1, &[]));
@@ -911,29 +917,26 @@ mod tests {
 
         let mut stream = Vec::new();
 
-        // Cue 0: ModeChange + DDS (1280x720 with window offset 16, 24) + 4-bit region + CLUT + object
         {
-            let mut dds = vec![0x08]; // version 0, window_flag = 1
+            let mut dds = vec![0x08];
             dds.extend_from_slice(&1279u16.to_be_bytes());
             dds.extend_from_slice(&719u16.to_be_bytes());
-            dds.extend_from_slice(&16u16.to_be_bytes()); // window_x
+            dds.extend_from_slice(&16u16.to_be_bytes());
             dds.extend_from_slice(&1279u16.to_be_bytes());
-            dds.extend_from_slice(&24u16.to_be_bytes()); // window_y
+            dds.extend_from_slice(&24u16.to_be_bytes());
             dds.extend_from_slice(&719u16.to_be_bytes());
 
             let mut pcs = vec![0x05, PAGE_STATE_MODE_CHANGE << 2];
             pcs.extend_from_slice(&[0x01, 0x00, 0x00, 0x0A, 0x00, 0x14]);
 
-            // 4-bit region 8x4, fill=1, bg=0, object 1 at (0, 0)
             let rcs = vec![
                 0x01, 0x08, 0x00, 0x08, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
                 0x00, 0x00,
             ];
             let mut clut = vec![0x00, 0x00];
-            clut.extend_from_slice(&[0x01, 0x41, 200, 128, 128, 0]); // entry 1 opaque bright
-            clut.extend_from_slice(&[0x02, 0x41, 140, 200, 90, 64]); // entry 2 semi-opaque
+            clut.extend_from_slice(&[0x01, 0x41, 200, 128, 128, 0]);
+            clut.extend_from_slice(&[0x02, 0x41, 140, 200, 90, 64]);
 
-            // 4-bit top field: pixels 1,2,1,2 + end(00 00) + EOL
             let top = [0x11, 0x12, 0x12, 0x00, 0xF0];
             let mut obj = vec![0x00, 0x01, 0x00];
             obj.extend_from_slice(&(top.len() as u16).to_be_bytes());
@@ -951,12 +954,11 @@ mod tests {
             stream.extend(encode_dv_frame(90_000, &p));
         }
 
-        // Cue 1: Normal update without fill — paints object 2 at (4, 0), preserving Cue 0's left half!
         {
             let mut pcs = vec![0x05, (1 << 4) | (PAGE_STATE_NORMAL << 2)];
             pcs.extend_from_slice(&[0x01, 0x00, 0x00, 0x0A, 0x00, 0x14]);
             let rcs = vec![
-                0x01, 0x10, // version 1, fill=0
+                0x01, 0x10,
                 0x00, 0x08, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x00,
             ];
             let top = [0x11, 0x22, 0x00, 0xF0];
@@ -974,28 +976,24 @@ mod tests {
             stream.extend(encode_dv_frame(180_000, &p));
         }
 
-        // Cue 2: Normal clear screen (0 regions), while keeping region 1 in context
         stream.extend(encode_dv_frame(
             270_000,
             &build_page_only(PAGE_STATE_NORMAL, false),
         ));
 
-        // Cue 3: Normal re-display of region 1 (no RCS/ODS — must reuse Cue 1's pixels!)
         stream.extend(encode_dv_frame(
             360_000,
             &build_page_only(PAGE_STATE_NORMAL, true),
         ));
 
-        // Cue 4: AcquisitionPoint without DDS (must still inherit 1280x720 + window offset!), 2-bit depth
         {
             let mut pcs = vec![0x04, (2 << 4) | (PAGE_STATE_ACQUISITION << 2)];
             pcs.extend_from_slice(&[0x02, 0x00, 0x00, 0x20, 0x00, 0x30]);
             let rcs = vec![
-                0x02, 0x08, // region 2, fill=1
-                0x00, 0x08, 0x00, 0x02, 0x04, // depth code 1 => 2-bit
+                0x02, 0x08,
+                0x00, 0x08, 0x00, 0x02, 0x04,
                 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
             ];
-            // 2-bit top field: pixels 1,2,3,1 (0b01_10_11_01 = 0x6D), end (000000 00) + EOL
             let top = [0x10, 0x6D, 0x00, 0xF0];
             let mut obj = vec![0x00, 0x03, 0x00];
             obj.extend_from_slice(&(top.len() as u16).to_be_bytes());
@@ -1011,10 +1009,7 @@ mod tests {
             stream.extend(encode_dv_frame(450_000, &p));
         }
 
-        // Cue 5: NO PCS segment (only ODS updating object 3 with non_modifying=1 + EDS).
-        // Even though previous page state was ACQUISITION, this cue does NOT reset epoch!
         {
-            // non_modifying = 1 (bit 1 of byte 2), pixels 1,3,2,1 (0b01_11_10_01 = 0x79)
             let top = [0x10, 0x79, 0x00, 0xF0];
             let mut obj = vec![0x00, 0x03, 0x12];
             obj.extend_from_slice(&(top.len() as u16).to_be_bytes());
@@ -1028,9 +1023,8 @@ mod tests {
             stream.extend(encode_dv_frame(540_000, &p));
         }
 
-        // Cue 6: ModeChange with new DDS (1920x1080) and 8-bit region
         {
-            let mut dds = vec![0x10]; // version 1, window_flag = 0
+            let mut dds = vec![0x10];
             dds.extend_from_slice(&1919u16.to_be_bytes());
             dds.extend_from_slice(&1079u16.to_be_bytes());
             let mut p = vec![0x20, 0x00];
@@ -1040,7 +1034,6 @@ mod tests {
             stream.extend(encode_dv_frame(630_000, &p));
         }
 
-        // Build eager golden expectations using DvbContext::apply_payload directly.
         let (units, _) = parse_timed_stream(&stream);
         let mut eager_ctx = DvbContext::new();
         let mut expected_cues = Vec::new();
@@ -1055,7 +1048,6 @@ mod tests {
             .collect();
         assert_eq!(expected_cues.len(), 7);
 
-        // Verify parse(), parse_owned(), and chunked feed() all produce bit-exact parity.
         let mut p_slice = DvbParser::new();
         assert_eq!(p_slice.parse(&stream), expected_cues.len());
 
@@ -1094,19 +1086,16 @@ mod tests {
                 );
             }
 
-            // 1. Forward sequential pass
             for i in 0..expected_frames.len() {
                 let got = parser.render_at_index(i);
                 assert_frame_eq(&got, &expected_frames[i], &format!("{mode} seq {i}"));
             }
 
-            // 2. Reverse / backward seek pass
             for i in (0..expected_frames.len()).rev() {
                 let got = parser.render_at_index(i);
                 assert_frame_eq(&got, &expected_frames[i], &format!("{mode} rev {i}"));
             }
 
-            // 3. Random jumps + clear_cache + repeat index
             for &idx in &[5usize, 1, 6, 0, 3, 2, 5, 5, 4, 1, 6] {
                 if idx == 3 {
                     parser.clear_cache();
@@ -1121,12 +1110,11 @@ mod tests {
     fn five_thousand_cues_retained_without_memory_limit_drop() {
         let mut pcs = vec![0x02, PAGE_STATE_MODE_CHANGE << 2];
         pcs.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        // 1280x200 4-bit region (256,000 pixels per cue => 1.28 GB uncompressed across 5,000 cues!)
         let rcs = vec![
-            0x01, 0x08, 0x05, 0x00, // width 1280
-            0x00, 0xC8, // height 200
-            0x08, // 4-bit
-            0x00, 0x00, 0x10, // bg4 = 1
+            0x01, 0x08, 0x05, 0x00,
+            0x00, 0xC8,
+            0x08,
+            0x00, 0x00, 0x10,
         ];
         let mut payload = vec![0x20, 0x00];
         payload.extend(segment(PAGE_COMPOSITION, 1, &pcs));
@@ -1144,7 +1132,6 @@ mod tests {
         assert_eq!(count, 5000);
         assert_eq!(parser.last_render_issue(), "");
 
-        // Render across distant cues + backward seek without issue
         for idx in [0usize, 2500, 4999, 10] {
             let frame = parser.render_at_index(idx).expect("frame");
             assert_eq!(frame.compositions.len(), 1);
@@ -1159,7 +1146,6 @@ mod tests {
         let valid_payload = build_simple_display_set();
         let mut parser = DvbParser::new();
 
-        // Feed 128 KiB of non-PES junk including false 00 00 01 E0 headers in 4 KiB chunks.
         let mut junk = vec![0x47u8; 4096];
         junk[100] = 0x00;
         junk[101] = 0x00;
@@ -1174,8 +1160,6 @@ mod tests {
             );
         }
 
-        // Now feed 3 valid PES packets with 00 00 01 BD split at every boundary offset (1, 2, 3),
-        // separated by trailing junk.
         for (idx, split) in [1usize, 2, 3].into_iter().enumerate() {
             let packet = build_pes_packet((idx as u64 + 1) * 90_000, &valid_payload);
             let mut prefix = vec![0xAAu8; 20];
@@ -1227,7 +1211,6 @@ mod tests {
         height: usize,
     ) -> Vec<u8> {
         let mut field = Vec::new();
-        // Occasionally emit custom map tables before pixel strings
         if depth == 4 && rng.chance(1, 3) {
             field.push(0x20);
             field.push(((rng.next() as u8) & 0x33) | 0x10);
@@ -1246,7 +1229,6 @@ mod tests {
 
         let rows = height.div_ceil(2).max(1);
         for _ in 0..rows {
-            // Choose a compatible pixel-string opcode (2-bit fits all depths, 4-bit fits >=4, 8-bit fits 8)
             let opcode = match depth {
                 2 => 0x10u8,
                 4 => {
@@ -1269,20 +1251,19 @@ mod tests {
                     for _ in 0..bytes {
                         field.push((rng.next() as u8) | 0x01);
                     }
-                    field.push(0x00); // end of 2-bit string (00 0 0 00)
+                    field.push(0x00);
                 }
                 0x11 => {
                     for _ in 0..bytes {
                         field.push((rng.next() as u8) | 0x11);
                     }
-                    field.push(0x00); // end of 4-bit string (0000 0000)
+                    field.push(0x00);
                 }
                 _ => {
                     for _ in 0..bytes {
                         let b = (rng.next() as u8).max(1);
                         field.push(b);
                     }
-                    // Include an 8-bit run and terminator
                     field.push(0x00);
                     field.push(0x83);
                     field.push((rng.next() as u8).max(1));
@@ -1290,7 +1271,7 @@ mod tests {
                     field.push(0x00);
                 }
             }
-            field.push(0xF0); // EOL
+            field.push(0xF0);
         }
         field
     }
@@ -1307,12 +1288,10 @@ mod tests {
         let mut pts_90k: u64 = 90_000;
         let mut version = 0u8;
 
-        // Track current region depths so generated objects match active regions (with occasional mismatch)
         let mut reg_depths = [4u8; 4];
 
         let num_cues = 14 + rng.range(18);
         for cue_idx in 0..num_cues {
-            // Optionally inject leading/interleaved non-PES noise bytes on PES streams
             if use_pes && rng.chance(1, 3) {
                 let noise_len = 1 + rng.range(24);
                 for _ in 0..noise_len {
@@ -1321,7 +1300,6 @@ mod tests {
                 }
             }
 
-            // Decide whether to split this display set across 1, 2, or 3 timed payloads before EDS
             let parts = if rng.chance(1, 5) {
                 2 + rng.range(2)
             } else {
@@ -1330,7 +1308,6 @@ mod tests {
 
             let mut segs: Vec<Vec<u8>> = Vec::new();
 
-            // DisplayDefinition: absent, newly appearing, repeating identical, changing, or reverting A->B->A
             if rng.chance(2, 5) {
                 let dds_variant = rng.range(4);
                 let (w, h, win_flag, wx, wy) = match dds_variant {
@@ -1351,14 +1328,12 @@ mod tests {
                 segs.push(segment(DISPLAY_DEFINITION, 1, &dds));
             }
 
-            // PageComposition: include ModeChange, Acquisition, Normal, reserved(3), clear-screen,
-            // duplicate region refs, non-existent region refs, no-PCS updates, and occasional double-PCS
             let pcs_count = if cue_idx == 0 {
                 1
             } else if rng.chance(1, 6) {
-                0 // no PCS segment at all!
+                0
             } else if rng.chance(1, 8) {
-                2 // double PCS in one display set!
+                2
             } else {
                 1
             };
@@ -1368,7 +1343,7 @@ mod tests {
                     0 => PAGE_STATE_MODE_CHANGE,
                     1 => PAGE_STATE_ACQUISITION,
                     2..=4 => PAGE_STATE_NORMAL,
-                    _ => 3, // reserved
+                    _ => 3,
                 };
                 let timeout = [0u8, 1, 2, 5, 30, 255][rng.range(6)];
                 let mut pcs = vec![timeout, ((version & 0x0F) << 4) | ((state & 0x03) << 2)];
@@ -1376,7 +1351,7 @@ mod tests {
                 if !clear_screen {
                     let ref_count = 1 + rng.range(3);
                     for _ in 0..ref_count {
-                        let rid = rng.range(5) as u8; // 0..=4 (id 4 may not exist)
+                        let rid = rng.range(5) as u8;
                         let rx = (rng.range(400)) as u16;
                         let ry = (rng.range(300)) as u16;
                         pcs.push(rid);
@@ -1388,7 +1363,6 @@ mod tests {
                 segs.push(segment(PAGE_COMPOSITION, 1, &pcs));
             }
 
-            // RegionComposition: 0..=3 regions with fill=0/1, resizes, zero-size malformed, 2/4/8-bit
             let num_rcs = rng.range(4);
             let mut active_objects: Vec<(u16, u8, usize, usize)> = Vec::new();
             for _ in 0..num_rcs {
@@ -1405,7 +1379,7 @@ mod tests {
                 } else {
                     (2 + rng.range(9)) as u16
                 };
-                let depth_code = (1 + rng.range(3)) as u8; // 1=>2-bit, 2=>4-bit, 3=>8-bit
+                let depth_code = (1 + rng.range(3)) as u8;
                 let depth = match depth_code {
                     1 => 2,
                     2 => 4,
@@ -1442,7 +1416,6 @@ mod tests {
                 segs.push(segment(REGION_COMPOSITION, 1, &rcs));
             }
 
-            // CLUT definitions (same version vs new version, compact 2-byte vs full-range 4-byte)
             if rng.chance(1, 2) {
                 let clut_id = rng.range(3) as u8;
                 let clut_ver = if rng.chance(1, 3) {
@@ -1475,7 +1448,6 @@ mod tests {
                 segs.push(segment(CLUT_DEFINITION, 1, &clut));
             }
 
-            // ObjectData segments (including updates to objects placed in earlier cues!)
             let extra_obj = if active_objects.is_empty() && rng.chance(1, 2) {
                 Some((
                     (1 + rng.range(4)) as u16,
@@ -1505,8 +1477,6 @@ mod tests {
                 segs.push(segment(OBJECT_DATA, 1, &obj));
             }
 
-            // Occasionally shuffle segment order within the display set before EDS
-            // to stress out-of-order DDS / PCS / RCS / CLUT / ODS transitions.
             if segs.len() > 1 && rng.chance(1, 4) {
                 for i in (1..segs.len()).rev() {
                     let j = rng.range(i + 1);
@@ -1514,7 +1484,6 @@ mod tests {
                 }
             }
 
-            // Emit segments across `parts` timed payloads, ending with END_OF_DISPLAY_SET
             let chunk_size = (segs.len() / parts).max(1);
             let mut seg_iter = segs.into_iter().peekable();
             for part_idx in 0..parts {
@@ -1531,7 +1500,6 @@ mod tests {
                             payload.extend_from_slice(&s);
                         }
                     }
-                    // Ensure at least one valid segment so PES `looks_like_dvb_payload` accepts it
                     if payload.len() == 2 {
                         let mut dummy_dds = vec![(version & 0x0F) << 4];
                         dummy_dds.extend_from_slice(&719u16.to_be_bytes());
@@ -1547,7 +1515,7 @@ mod tests {
                     stream.extend(encode_dv_frame(pts_90k as u32, &payload));
                 }
                 if !is_last {
-                    pts_90k += 4500; // 50ms between multi-payload parts
+                    pts_90k += 4500;
                 }
             }
 
@@ -1568,7 +1536,6 @@ mod tests {
             let stream = fuzz_generate_stream(seed);
             let mut rng = FuzzRng(seed ^ 0xDEAD_BEEF_CAFE_BABEu64);
 
-            // Build eager golden expectations using the original DvbContext::apply_payload path.
             let (units, _) = parse_timed_stream(&stream);
             let mut eager_ctx = DvbContext::new();
             let mut expected_cues = Vec::new();
@@ -1600,7 +1567,6 @@ mod tests {
                 })
                 .collect();
 
-            // 1. parse(&stream) — verify metadata, sequential, reverse, random seeks, clear_cache
             let mut p_parse = DvbParser::new();
             assert_eq!(
                 p_parse.parse(&stream),
@@ -1644,7 +1610,6 @@ mod tests {
                 expected_end_timestamps[mid..].to_vec(),
                 "seed {seed}: get_end_timestamps_from"
             );
-            // Verify find_index_at_timestamp across cue boundaries, timeouts, and gaps
             for (i, &start_ms) in expected_timestamps.iter().enumerate() {
                 let end_ms = expected_end_timestamps[i] as u32;
                 let expected_at_start = if start_ms < end_ms { i as i32 } else { -1 };
@@ -1721,7 +1686,6 @@ mod tests {
                 }
             }
 
-            // 2. parse_owned(stream) + reset() reuse on shared parser instance
             assert_eq!(
                 reusable_parser.parse_owned(stream.clone()),
                 expected_cues.len(),
@@ -1743,7 +1707,6 @@ mod tests {
             assert_eq!(reusable_parser.screen_width(), DEFAULT_SCREEN_WIDTH);
             assert_eq!(reusable_parser.screen_height(), DEFAULT_SCREEN_HEIGHT);
 
-            // 3. Interleaved chunked feed() + render_at_index() + backward seeks + clear_cache()
             let mut p_feed = DvbParser::new();
             let mut offset = 0usize;
             let mut chunk_num = 0usize;
@@ -1755,7 +1718,6 @@ mod tests {
 
                 let cur_count = p_feed.count();
                 if cur_count > 0 && (added > 0 || chunk_num % 11 == 0) {
-                    // Render newest cue immediately mid-stream
                     let newest = cur_count - 1;
                     let got_new = p_feed.render_at_index(newest);
                     assert_frame_eq(
@@ -1764,7 +1726,6 @@ mod tests {
                         &format!("seed {seed} feed mid newest {newest}"),
                     );
 
-                    // Seek backward to a random earlier cue while more chunks are still un-fed
                     let earlier = rng.range(cur_count);
                     let got_old = p_feed.render_at_index(earlier);
                     assert_frame_eq(
@@ -1820,7 +1781,6 @@ mod tests {
     fn malformed_truncated_pes_zero_regions_oob_coords_huge_timeout_and_reset_cleanup() {
         use crate::dvb::segment::{DISPLAY_DEFINITION, PAGE_STATE_MODE_CHANGE};
 
-        // 1. Truncated PES packets at every prefix length must not panic and must yield 0 cues.
         let valid_payload = build_simple_display_set();
         let full_pes = build_pes_packet(90_000, &valid_payload);
         for trunc in 0..full_pes.len() {
@@ -1835,25 +1795,21 @@ mod tests {
             assert_eq!(pf.pending_len(), 0);
         }
 
-        // 2. Valid cue followed by truncated trailing PES packet retains valid cue cleanly.
         let mut with_trunc_tail = full_pes.clone();
         with_trunc_tail.extend_from_slice(&full_pes[..full_pes.len() / 2]);
         let mut p_tail = DvbParser::new();
         assert_eq!(p_tail.parse(&with_trunc_tail), 1);
         assert!(p_tail.render_at_index(0).is_some());
 
-        // 3. Zero-length regions (0x4, 4x0, 0x0), out-of-bounds region coordinates + DDS window
-        //    overflow, and huge page_time_out (255s) near u32::MAX PTS.
-        let mut dds = vec![0x08]; // window_flag = 1
+        let mut dds = vec![0x08];
         dds.extend_from_slice(&1919u16.to_be_bytes());
         dds.extend_from_slice(&1079u16.to_be_bytes());
-        dds.extend_from_slice(&100u16.to_be_bytes()); // window_x = 100
+        dds.extend_from_slice(&100u16.to_be_bytes());
         dds.extend_from_slice(&1919u16.to_be_bytes());
-        dds.extend_from_slice(&100u16.to_be_bytes()); // window_y = 100
+        dds.extend_from_slice(&100u16.to_be_bytes());
         dds.extend_from_slice(&1079u16.to_be_bytes());
 
-        let mut pcs = vec![255u8, PAGE_STATE_MODE_CHANGE << 2]; // huge timeout 255s
-        // Reference zero-sized regions 1, 2, 3 plus valid region 4 at OOB coords (65530, 65530)
+        let mut pcs = vec![255u8, PAGE_STATE_MODE_CHANGE << 2];
         for (rid, x, y) in [(1u8, 0u16, 0u16), (2, 0, 0), (3, 0, 0), (4, 65530, 65530)] {
             pcs.push(rid);
             pcs.push(0);
@@ -1864,7 +1820,7 @@ mod tests {
             let mut r = vec![rid, 0x08];
             r.extend_from_slice(&w.to_be_bytes());
             r.extend_from_slice(&h.to_be_bytes());
-            r.extend_from_slice(&[0x0C, 0x00, 0x01, 0x00]); // 8-bit, fill=1, bg=1
+            r.extend_from_slice(&[0x0C, 0x00, 0x01, 0x00]);
             r
         };
         let mut edge_payload = vec![0x20, 0x00];
@@ -1877,13 +1833,10 @@ mod tests {
         edge_payload.extend(segment(END_OF_DISPLAY_SET, 1, &[]));
         edge_payload.push(0xFF);
 
-        // PTS near u32::MAX ms (via 33-bit PES PTS = (u32::MAX - 10) * 90)
-        // Use a valid 33-bit PES PTS where pts_ms + 255_000 saturates cleanly if near u32::MAX,
-        // and also test DV max u32 PTS (u32::MAX / 90 = 47_721_858 ms + 255_000 ms).
         let dv_edge = encode_dv_frame(u32::MAX, &edge_payload);
         let mut p_edge = DvbParser::new();
         assert_eq!(p_edge.parse_owned(dv_edge), 1);
-        assert_eq!(p_edge.get_cue_composition_count(0), 1); // only region 4 is valid
+        assert_eq!(p_edge.get_cue_composition_count(0), 1);
         let expected_start = (u64::from(u32::MAX) / 90) as u32;
         assert_eq!(p_edge.get_cue_start_time(0), expected_start as f64);
         assert_eq!(
@@ -1893,18 +1846,16 @@ mod tests {
 
         let frame = p_edge.render_at_index(0).expect("valid region 4 frame");
         assert_eq!(frame.compositions.len(), 1);
-        assert_eq!(frame.compositions[0].x, u16::MAX); // 65530.saturating_add(100)
+        assert_eq!(frame.compositions[0].x, u16::MAX);
         assert_eq!(frame.compositions[0].y, u16::MAX);
         assert_eq!(frame.compositions[0].width, 4);
         assert_eq!(frame.compositions[0].height, 2);
 
-        // 4. clear_cache() followed by re-render produces identical frame
         p_edge.clear_cache();
         assert!(p_edge.cached_context.is_none());
         let frame2 = p_edge.render_at_index(0).expect("frame after clear_cache");
         assert_frame_eq(&Some(frame2), &Some(frame), "clear_cache re-render");
 
-        // 5. reset() actually releases backing storage & metadata capacities
         p_edge.reset();
         assert_eq!(p_edge.count(), 0);
         assert_eq!(p_edge.storage.capacity(), 0);
@@ -1922,7 +1873,6 @@ mod tests {
         let valid_pes = build_pes_packet(90_000, &build_simple_display_set());
         let mut parser = DvbParser::new();
 
-        // Feed noise that starts with "DV" followed by an impossible >32 MiB length.
         let mut bogus = vec![b'D', b'V', 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
         bogus.resize(4096, 0x47);
         assert_eq!(parser.feed(&bogus), 0);
@@ -1948,7 +1898,6 @@ mod tests {
         let cropped = parser.render_cropped_at_index(0).expect("cropped frame");
         assert_eq!((cropped.width, cropped.height), (full.width, full.height));
         assert_eq!(cropped.compositions.len(), 1);
-        // Region is 4x2 at (10, 20); only the first 2 columns (indices 1, 2) are non-transparent.
         let c = &cropped.compositions[0];
         assert_eq!((c.x, c.y, c.width, c.height), (10, 20, 2, 2));
         for row in 0..2usize {

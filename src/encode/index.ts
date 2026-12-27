@@ -5,7 +5,6 @@
  * @module
  */
 
-// WASM loader
 export {
   initEncodeWasm,
   isEncodeWasmInitialized,
@@ -16,7 +15,6 @@ export {
   type EncodeWasmModule
 } from './wasm'
 
-// Stateful & incremental encoders + text/ASS engine
 export {
   PgsEncoder,
   VobSubEncoder,
@@ -37,7 +35,6 @@ export {
   transcodeSubtitles
 } from './encoders'
 
-// Normalization helpers
 export {
   normalizeBitmapSource,
   normalizeRegionInput,
@@ -48,7 +45,6 @@ export {
   DEFAULT_MAX_SPU_BYTES
 } from './internal'
 
-// Web Worker offload
 export {
   SubtitleEncoderWorker,
   isEncodeWorkerAvailable,
@@ -56,7 +52,6 @@ export {
   disposeSharedEncodeWorker
 } from './worker'
 
-// Types
 export type {
   BitmapSource,
   ColorMatrix,

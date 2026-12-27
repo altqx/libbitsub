@@ -1,13 +1,3 @@
-/**
- * WASM module management for libbitsub.
- *
- * Two builds ship side by side:
- * - `pkg/` targets current engines (reference types + multi-value + SIMD128).
- * - `pkg-compat/` is a WebAssembly MVP build for older engines without those
- *   features (e.g. Safari 15-16.3, Firefox 79-88, Chromium 57-95 / Samsung Tizen
- *   5.0-7.0 and webOS 5-23 TVs). Its glue code is not interchangeable with `pkg/`.
- */
-
 type WasmModule = typeof import('../../pkg/libbitsub')
 
 /** Which WASM build is used by the current engine. */
@@ -42,9 +32,7 @@ function detectWasmVariant(): WasmVariant {
     ) {
       return 'modern'
     }
-  } catch {
-    /* fall through to compat */
-  }
+  } catch {}
   return 'compat'
 }
 
@@ -63,7 +51,6 @@ export async function initWasm(): Promise<void> {
   if (wasmInitPromise) return wasmInitPromise
 
   wasmInitPromise = (async () => {
-    // Both builds expose the same public classes; only the internal WASM ABI differs.
     const mod =
       getWasmVariant() === 'modern'
         ? await import('../../pkg/libbitsub')
@@ -80,7 +67,6 @@ export function isWasmInitialized(): boolean {
   return wasmModule !== null
 }
 
-/** Get the WASM module, throwing if not initialized. */
 export function getWasm(): WasmModule {
   if (!wasmModule) {
     throw new Error('WASM module not initialized. Call initWasm() first.')
@@ -99,7 +85,6 @@ function getPublicFallbackUrl(fileName: string): string {
 
 // The `new URL('<literal>', import.meta.url)` calls stay literal so bundlers emit both builds as assets.
 
-/** Get the WASM file URL (always returns absolute URL). */
 export function getWasmUrl(): string {
   try {
     return getWasmVariant() === 'modern'
@@ -110,7 +95,6 @@ export function getWasmUrl(): string {
   }
 }
 
-/** Get the WASM glue script URL (always returns absolute URL).*/
 export function getWasmGlueUrl(): string {
   try {
     return getWasmVariant() === 'modern'
@@ -121,7 +105,12 @@ export function getWasmGlueUrl(): string {
   }
 }
 
-// Pre-initialize WASM module on first import (non-blocking)
+export function resetWasmForTests(): void {
+  wasmModule = null
+  wasmInitPromise = null
+  wasmVariant = null
+}
+
 if (typeof window !== 'undefined') {
   setTimeout(() => {
     initWasm().catch((err) => console.warn('[libbitsub] WASM pre-init failed:', err))

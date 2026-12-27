@@ -1,9 +1,16 @@
-//! Debanding filter for VobSub RGBA output.
-//!
-//! Implements a simplified neo_f3kdb-style algorithm to reduce banding artifacts
-//! in subtitle bitmaps. Uses cross-shaped sampling with factor-based blending.
-
 use super::VobSubPalette;
+
+const FULL_BLEND_MAX_DIF_RATIO: f32 = 0.49;
+
+#[inline]
+fn threshold_requires_reference_fallback(threshold: f32) -> bool {
+    threshold.is_nan() || threshold <= 0.0
+}
+
+#[inline]
+fn full_blend_max_dif(threshold: f32) -> i32 {
+    (threshold * FULL_BLEND_MAX_DIF_RATIO).floor() as i32
+}
 
 /// Configuration for the debanding filter.
 #[derive(Clone, Debug)]
@@ -29,22 +36,13 @@ impl Default for DebandConfig {
     }
 }
 
-/// Tier 1 O(1) exact no-op proof for palette-indexed VobSub bitmaps.
-///
-/// Every pixel in a decoded VobSub bitmap has RGB channels drawn from the
-/// 16-entry `.idx` palette. For `threshold > 0`, `apply_deband` only modifies
-/// an opaque pixel (`alpha > 0`) on channel `c` when at least one cross-sampled
-/// neighbor differs on channel `c` by `0 < |r - s| < threshold`. If no pair of
-/// `(opaque_color, used_color)` has any channel within `(0, threshold)`, then
-/// `apply_deband` is mathematically guaranteed to be a bit-exact identity.
 pub(crate) fn palette_needs_deband(
     opaque_mask: u16,
     used_mask: u16,
     palette: &VobSubPalette,
     threshold: f32,
 ) -> bool {
-    if threshold.is_nan() || threshold <= 0.0 {
-        // Non-positive or NaN threshold can produce NaN -> 0 in the float path.
+    if threshold_requires_reference_fallback(threshold) {
         return true;
     }
     if opaque_mask == 0 {
@@ -108,18 +106,15 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
     }
 
     let threshold = config.threshold;
-    if threshold.is_nan() || threshold <= 0.0 {
+    if threshold_requires_reference_fallback(threshold) {
         return apply_deband_reference(rgba, width, height, config);
     }
 
     let rgba = &rgba[..expected_len];
-    // Start from an exact copy so transparent, flat, and high-contrast pixels
-    // require zero writes.
     let mut output = rgba.to_vec();
 
     let range = config.range as i32;
     let span = range.saturating_mul(2).saturating_add(1).max(1) as u32;
-    // Exact Barrett reciprocal for 16-bit dividends (0..=65535) and span <= 65536.
     let barrett_m: u64 = if span <= 65_536 {
         (1u64 << 32).div_ceil(span as u64)
     } else {
@@ -137,9 +132,7 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
     } else {
         (t2 * 2.0).ceil() as i32
     };
-    // When max_dif <= 0.49 * threshold, all four factors clamp strictly to 1.0
-    // even accounting for f32 rounding, so factor == 1.0 and output == avg.
-    let fast_full_blend_max: i32 = (threshold * 0.49).floor() as i32;
+    let fast_full_blend_max = full_blend_max_dif(threshold);
 
     let seed_term = config.seed.wrapping_mul(0x9E37_79B9);
     let w_minus_1 = width - 1;
@@ -162,7 +155,6 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
             let hash = x_hash;
             x_hash = x_hash.wrapping_add(0x85EB_CA6B);
 
-            // Skip fully transparent pixels before hashing offsets or sampling neighbors.
             if src_px[3] == 0 {
                 continue;
             }
@@ -181,7 +173,6 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
             let r2_u = read_u32_le(src_row, lt_x * 4);
             let r3_u = read_u32_le(src_row, rt_x * 4);
 
-            // Fast RGB equality check: skip all 3 channels when flat.
             if ((r0_u ^ src_u) | (r1_u ^ src_u) | (r2_u ^ src_u) | (r3_u ^ src_u)) & 0x00FF_FFFF
                 == 0
             {
@@ -207,7 +198,6 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
                     .max((r2 - s).abs())
                     .max((r3 - s).abs());
 
-                // Unchanged channel or exceeds primary threshold -> factor == 0.
                 if max_dif_i == 0 || max_dif_i >= thresh_ceil {
                     continue;
                 }
@@ -216,18 +206,15 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
                 let sum_h = r2 + r3;
                 let sum_all = sum_v + sum_h;
 
-                // Zero average delta -> s + 0 * factor == s.
                 if sum_all == s * 4 {
                     continue;
                 }
 
-                // Pure-integer full blend when all 4 factors are guaranteed 1.0.
                 if max_dif_i <= fast_full_blend_max {
                     out_px[c] = (sum_all >> 2) as u8;
                     continue;
                 }
 
-                // Midpoint early exits before any floating-point work.
                 let mid_v_2x = (sum_v - s * 2).abs();
                 if mid_v_2x >= mid_thresh_2x_ceil {
                     continue;
@@ -283,7 +270,6 @@ fn read_u32_le(rgba: &[u8], idx: usize) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-/// Reference implementation kept for non-positive/NaN threshold fallback and parity tests.
 pub(crate) fn apply_deband_reference(
     rgba: &[u8],
     width: usize,
@@ -351,7 +337,7 @@ pub fn apply_deband_cropped(
     }
 
     let threshold = config.threshold;
-    if threshold.is_nan() || threshold <= 0.0 {
+    if threshold_requires_reference_fallback(threshold) {
         return apply_deband_cropped_reference(
             rgba,
             crop_w,
@@ -387,7 +373,7 @@ pub fn apply_deband_cropped(
     } else {
         (t2 * 2.0).ceil() as i32
     };
-    let fast_full_blend_max: i32 = (threshold * 0.49).floor() as i32;
+    let fast_full_blend_max = full_blend_max_dif(threshold);
 
     let seed_term = config.seed.wrapping_mul(0x9E37_79B9);
     let max_fx = full_w - 1;
@@ -570,10 +556,10 @@ fn apply_deband_cropped_reference(
             let (ox, oy) = sample_offset(config.seed, orig_x as u32, orig_y as u32, range);
 
             let refs = [
-                sample_at(orig_x, orig_y, 0, -oy), // up
-                sample_at(orig_x, orig_y, 0, oy),  // down
-                sample_at(orig_x, orig_y, -ox, 0), // left
-                sample_at(orig_x, orig_y, ox, 0),  // right
+                sample_at(orig_x, orig_y, 0, -oy),
+                sample_at(orig_x, orig_y, 0, oy),
+                sample_at(orig_x, orig_y, -ox, 0),
+                sample_at(orig_x, orig_y, ox, 0),
             ];
 
             let blended = blend_deband(src, refs, config.threshold);
@@ -696,20 +682,20 @@ mod tests {
 
     #[test]
     fn test_transparent_skip() {
-        let rgba = vec![255, 0, 0, 0]; // Fully transparent
+        let rgba = vec![255, 0, 0, 0];
         let config = DebandConfig {
             enabled: true,
             ..Default::default()
         };
         let result = apply_deband(&rgba, 1, 1, &config);
-        assert_eq!(result[3], 0); // Alpha preserved
+        assert_eq!(result[3], 0);
     }
 
     #[test]
     fn test_sample_offset_deterministic() {
         let (ox1, oy1) = sample_offset(0x1337, 10, 20, 15);
         let (ox2, oy2) = sample_offset(0x1337, 10, 20, 15);
-        assert_eq!((ox1, oy1), (ox2, oy2)); // Same inputs = same outputs
+        assert_eq!((ox1, oy1), (ox2, oy2));
     }
 
     #[test]
@@ -730,9 +716,6 @@ mod tests {
     #[test]
     fn fast_deband_is_bit_exact_with_reference_across_gradients_and_thresholds() {
         let (w, h) = (128usize, 96usize);
-        // Construct a rich image spanning flat areas, subtle gradients (diff 1..30),
-        // transition-band differences (diff 31..63), high contrast (diff >= 64),
-        // and transparent pixels with non-zero RGB.
         let mut rgba = vec![0u8; w * h * 4];
         for y in 0..h {
             for x in 0..w {
@@ -793,15 +776,11 @@ mod tests {
         pal.rgba[0] = rgb_to_rgba(0, 0, 0, 255);
         pal.rgba[1] = rgb_to_rgba(255, 255, 255, 255);
         pal.rgba[2] = rgb_to_rgba(128, 128, 128, 255);
-        pal.rgba[3] = rgb_to_rgba(160, 128, 128, 255); // diff 32 from index 2!
+        pal.rgba[3] = rgb_to_rgba(160, 128, 128, 255);
 
-        // Indices 0, 1, 2 are >= 127 apart -> guaranteed no-op at threshold 64.
         assert!(!palette_needs_deband(0b0110, 0b0111, &pal, 64.0));
-        // Adding index 3 (diff 32 from index 2) must trigger deband.
         assert!(palette_needs_deband(0b1110, 0b1111, &pal, 64.0));
-        // Transparent close color still affects opaque neighbors -> must trigger.
         assert!(palette_needs_deband(0b0100, 0b1100, &pal, 64.0));
-        // Zero threshold must not skip (NaN behavior).
         assert!(palette_needs_deband(0b0110, 0b0111, &pal, 0.0));
     }
 }

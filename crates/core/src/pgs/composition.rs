@@ -1,5 +1,3 @@
-//! Presentation Composition Segment parsing.
-
 use super::segment::CompositionState;
 use crate::utils::BigEndianReader;
 

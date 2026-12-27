@@ -4,7 +4,6 @@ use js_sys::{Float64Array, Uint8Array};
 use libbitsub_core as core;
 use wasm_bindgen::prelude::*;
 
-// Use dlmalloc as the global allocator.
 #[global_allocator]
 static ALLOC: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 

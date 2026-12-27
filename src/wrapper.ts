@@ -1,9 +1,3 @@
-/**
- * TypeScript wrapper for the libbitsub Rust rendering engine.
- * Provides a compatible API with the original libpgs-js implementation.
- */
-
-// Re-export all types
 export type {
   AssetFetchStrategy,
   AutoSubtitleSource,
@@ -49,12 +43,10 @@ export type {
 
 export { SubtitleDiagnosticError, createSubtitleDiagnosticError, normalizeSubtitleError } from './ts/diagnostics'
 
-// Re-export WASM management
 export { initWasm, isWasmInitialized, getWasmVariant, type WasmVariant } from './ts/wasm'
 
 export { warmup, ready, isWorkerAvailable, isWorkerReady } from './ts/worker'
 
-// Re-export WebGPU utilities
 export { isWebGPUSupported } from './ts/webgpu-renderer'
 
 export {
@@ -66,13 +58,10 @@ export {
   isCanvas2DSupported
 } from './ts/capabilities'
 
-// Re-export parsers
 export { PgsParser, DvbParser, VobSubParserLowLevel, UnifiedSubtitleParser, openSubtitles } from './ts/parsers'
 
-// Re-export frame export helpers
 export { renderFrameData, toBlob, toCanvas, toImageBitmap } from './ts/frame-export'
 
-// Re-export renderers
 export {
   PgsRenderer,
   DvbRenderer,
@@ -81,7 +70,6 @@ export {
   type SubtitleRendererStats
 } from './ts/renderers'
 
-// Re-export format detection utilities
 export { detectSubtitleFormat } from './ts/utils'
 
 export {
@@ -92,10 +80,6 @@ export {
   type AssetFetchProgress,
   type RangeProbeResult
 } from './ts/range-loader'
-
-// =============================================================================
-// Legacy Aliases (for backward compatibility)
-// =============================================================================
 
 import { PgsRenderer as _PgsRenderer, VobSubRenderer as _VobSubRenderer } from './ts/renderers'
 import { UnifiedSubtitleParser as _UnifiedSubtitleParser } from './ts/parsers'

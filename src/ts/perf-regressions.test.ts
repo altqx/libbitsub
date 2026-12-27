@@ -14,7 +14,6 @@ const originalRequestAnimationFrame = globalThis.requestAnimationFrame
 const originalCancelAnimationFrame = globalThis.cancelAnimationFrame
 const originalImageData = globalThis.ImageData
 
-// 60 cues, 1 second each
 const CUE_COUNT = 60
 const STARTS = Float64Array.from({ length: CUE_COUNT }, (_, i) => i * 1000)
 
@@ -227,7 +226,6 @@ describe('WASM handle .free() cleanup and parser metadata bounds', () => {
     })
     expect(pgsFrameFreed).toBe(1)
 
-    // Mock without .free() must not throw
     expect(() =>
       (pgsParser as any).convertFrame({
         width: 10,
@@ -348,23 +346,19 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
     await (renderer as any).initPromise
     await settle()
 
-    // subContent is released after load
     expect((renderer as any).subContent).toBeUndefined()
 
     CoalescingFakeWorker.requests = []
     CoalescingFakeWorker.holdRenders = true
 
-    // Rapidly scrub through 25 distinct cues (1..25)
     for (let i = 1; i <= 25; i++) {
       video.currentTime = i + 0.2
       video.fire('seeked')
     }
 
-    // Only the first in-flight seek (1) was posted; intermediate seeks 2..24 were coalesced into 25
     const postedBeforeRelease = CoalescingFakeWorker.requests.filter((r) => r.type === 'renderPgsAtIndex')
     expect(postedBeforeRelease.map((r) => r.index)).toEqual([1])
 
-    // Release the stale in-flight render (1); it must NOT pollute frameCache and must dispatch final target (25)
     CoalescingFakeWorker.holdRenders = false
     CoalescingFakeWorker.releaseAll()
     await settle()
@@ -411,7 +405,6 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
     const postedAfterRelease = CoalescingFakeWorker.requests.filter((r) => r.type === 'presentOffscreen')
     expect(postedAfterRelease.map((r) => r.index)).toEqual([1, 20])
 
-    // Verify offscreenFrameMetadata stays bounded at 256
     for (let i = 0; i < 400; i++) {
       ;(renderer as any).setOffscreenFrameMetadata(i, {
         width: 1920,
@@ -440,7 +433,6 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
     await (renderer as any).initPromise
     await settle()
 
-    // Warm cues 5, 6, 7
     for (const idx of [5, 6, 7]) {
       video.currentTime = idx + 0.2
       video.fire('seeked')
@@ -449,7 +441,6 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
 
     CoalescingFakeWorker.requests = []
 
-    // Micro-seek back and forth between 5, 6, 7 — must hit cache 100% with 0 worker renders & 0 clearPgsCache
     for (let round = 0; round < 5; round++) {
       for (const idx of [5, 6, 7]) {
         video.currentTime = idx + 0.2
@@ -462,13 +453,11 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
     expect(CoalescingFakeWorker.requests.filter((r) => r.type === 'renderPgsAtIndex')).toHaveLength(0)
     expect(CoalescingFakeWorker.requests.filter((r) => r.type === 'clearPgsCache')).toHaveLength(0)
 
-    // Prefetch around index 20 (before: 2, after: 3) -> must request forward [21, 22, 23] before backward [18, 19]
     CoalescingFakeWorker.requests = []
     await renderer.prefetchAroundTime(20.2, 2, 3)
     const prefetched = CoalescingFakeWorker.requests.filter((r) => r.type === 'renderPgsAtIndex').map((r) => r.index)
     expect(prefetched).toEqual([21, 22, 23, 18, 19])
 
-    // Explicit clearFrameCache still clears both main-thread and worker caches
     CoalescingFakeWorker.requests = []
     renderer.clearFrameCache()
     expect(CoalescingFakeWorker.requests.filter((r) => r.type === 'clearPgsCache')).toHaveLength(1)
@@ -493,7 +482,6 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
     }
 
     const stats = renderer.getStats()
-    // Ring buffer holds last 60 samples: 41..100 -> min=41, max=100, avg=70.5
     expect(stats.minRenderTime).toBe(41)
     expect(stats.maxRenderTime).toBe(100)
     expect(stats.avgRenderTime).toBe(70.5)
