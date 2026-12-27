@@ -1,6 +1,6 @@
 [package]
 name = "libbitsub"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 rust-version = "1.85"
 authors = ["altqx"]
@@ -31,7 +31,7 @@ wasm-bindgen = "0.2.122"
 js-sys = "0.3.99"
 console_error_panic_hook = { version = "0.1.7", optional = true }
 dlmalloc = { version = "0.2.14", features = ["global"] }
-libbitsub-core = { version = "2.0.0", path = "crates/core", default-features = false }
+libbitsub-core = { version = "2.0.1", path = "crates/core", default-features = false }
 
 [profile.release]
 opt-level = 3

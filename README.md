@@ -44,14 +44,14 @@ For pure Rust parser/rendering logic:
 
 ```toml
 [dependencies]
-libbitsub-core = "2.0.0"
+libbitsub-core = "2.0.1"
 ```
 
 For WASM bindings from Rust:
 
 ```toml
 [dependencies]
-libbitsub = "2.0.0"
+libbitsub = "2.0.1"
 ```
 
 For JavaScript package managers:
