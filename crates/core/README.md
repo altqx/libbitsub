@@ -14,7 +14,7 @@ Default features enable all encoders, the text rasterizer, and native OS font di
 
 ```toml
 [dependencies]
-libbitsub-core = "2.0.1"
+libbitsub-core = "2.0.2"
 ```
 
 | Feature | Default | Description |
@@ -27,14 +27,14 @@ For a minimal **decode-only** build (no encoder or text shaping dependencies):
 
 ```toml
 [dependencies]
-libbitsub-core = { version = "2.0.1", default-features = false }
+libbitsub-core = { version = "2.0.2", default-features = false }
 ```
 
 For `wasm32-unknown-unknown` with encoding and caller-supplied font bytes:
 
 ```toml
 [dependencies]
-libbitsub-core = { version = "2.0.1", default-features = false, features = ["encode", "text"] }
+libbitsub-core = { version = "2.0.2", default-features = false, features = ["encode", "text"] }
 ```
 
 ## Encoding Bitmaps
