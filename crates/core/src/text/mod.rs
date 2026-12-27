@@ -173,7 +173,8 @@ fn render_text_cues(
     engine.render_document(&doc, &opts)
 }
 
-fn parse_text_with_format(
+/// Parse subtitle text using an explicit format override, or auto-detect when `format` is `None` or `Plain`.
+pub fn parse_text_with_format(
     input: &str,
     format: Option<TextFormat>,
 ) -> Result<ParsedTextDocument, EncodeError> {

@@ -54,19 +54,38 @@ function assertVideo(video: HTMLVideoElement | null | undefined): HTMLVideoEleme
   return video
 }
 
+export const DEFAULT_DISPLAY_SETTINGS: SubtitleDisplaySettings = {
+  scale: 1.0,
+  aspectMode: 'stretch',
+  verticalOffset: 0,
+  horizontalOffset: 0,
+  horizontalAlign: 'center',
+  bottomPadding: 0,
+  safeArea: 0,
+  opacity: 1.0
+}
+
+export const DISPLAY_SETTING_KEYS = Object.keys(DEFAULT_DISPLAY_SETTINGS) as ReadonlyArray<
+  keyof SubtitleDisplaySettings
+>
+
+export function setDisplaySetting<K extends keyof SubtitleDisplaySettings>(
+  target: Partial<SubtitleDisplaySettings>,
+  key: K,
+  value: SubtitleDisplaySettings[K]
+): void {
+  target[key] = value
+}
+
 function mergeDisplaySettings(
   base: Partial<SubtitleDisplaySettings> | undefined,
   patch: Partial<SubtitleDisplaySettings>
 ): Partial<SubtitleDisplaySettings> {
   const merged: Partial<SubtitleDisplaySettings> = base ? { ...base } : {}
-  if (patch.scale !== undefined) merged.scale = patch.scale
-  if (patch.aspectMode !== undefined) merged.aspectMode = patch.aspectMode
-  if (patch.verticalOffset !== undefined) merged.verticalOffset = patch.verticalOffset
-  if (patch.horizontalOffset !== undefined) merged.horizontalOffset = patch.horizontalOffset
-  if (patch.horizontalAlign !== undefined) merged.horizontalAlign = patch.horizontalAlign
-  if (patch.bottomPadding !== undefined) merged.bottomPadding = patch.bottomPadding
-  if (patch.safeArea !== undefined) merged.safeArea = patch.safeArea
-  if (patch.opacity !== undefined) merged.opacity = patch.opacity
+  for (const key of DISPLAY_SETTING_KEYS) {
+    const value = patch[key]
+    if (value !== undefined) setDisplaySetting(merged, key, value)
+  }
   return merged
 }
 
@@ -206,6 +225,34 @@ export function attachBitSub(video: HTMLVideoElement | null, options: AttachBitS
   }
 
   return controller
+}
+
+export function extendBitSubController<T extends object>(
+  controller: BitSubController,
+  extras: T,
+  overrides?: Partial<BitSubController>
+): BitSubController & T {
+  return {
+    ...extras,
+    get renderer() {
+      return controller.renderer
+    },
+    get video() {
+      return controller.video
+    },
+    get disposed() {
+      return controller.disposed
+    },
+    load: (source) => controller.load(source),
+    clear: () => controller.clear(),
+    dispose: () => controller.dispose(),
+    getDisplaySettings: () => controller.getDisplaySettings(),
+    setDisplaySettings: (settings) => controller.setDisplaySettings(settings),
+    resetDisplaySettings: () => controller.resetDisplaySettings(),
+    getStats: () => controller.getStats(),
+    setVideo: (video) => controller.setVideo(video),
+    ...overrides
+  }
 }
 
 /** Convenience one-shot helper used by thin player wrappers. */

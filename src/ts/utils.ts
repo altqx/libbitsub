@@ -15,9 +15,9 @@ function toBinaryView(binary?: ArrayBuffer | Uint8Array): Uint8Array | null {
   return null
 }
 
-function toClampedView(pixels: Uint8Array | Uint8ClampedArray): Uint8ClampedArray {
+export function toClampedView(pixels: Uint8Array | Uint8ClampedArray): Uint8ClampedArray<ArrayBuffer> {
   if (pixels.buffer instanceof ArrayBuffer) {
-    if (pixels instanceof Uint8ClampedArray) return pixels
+    if (pixels instanceof Uint8ClampedArray) return pixels as Uint8ClampedArray<ArrayBuffer>
     return new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength)
   }
 
@@ -67,9 +67,7 @@ function looksLikeDvbPayload(binary: Uint8Array, start = 0): boolean {
     return false
   }
 
-  let known = 0
   while (offset + 6 <= binary.length) {
-    if (binary[offset] === DVB_STUFFING) break
     if (binary[offset] !== DVB_SYNC_BYTE) break
 
     const segmentType = binary[offset + 1]
@@ -78,16 +76,13 @@ function looksLikeDvbPayload(binary: Uint8Array, start = 0): boolean {
     if (offset + total > binary.length) break
 
     if (isKnownDvbSegmentType(segmentType)) {
-      known += 1
-      if (known >= 2 || segmentType === DVB_PAGE_COMPOSITION) {
-        return true
-      }
+      return true
     }
 
     offset += total
   }
 
-  return known > 0
+  return false
 }
 
 function looksLikeMpegPesDvb(binary: Uint8Array): boolean {
@@ -368,7 +363,7 @@ export function convertFrameData(frame: FrameData): SubtitleData {
         return []
       }
       return {
-        pixelData: new ImageData(clampedPixels as Uint8ClampedArray<ArrayBuffer>, comp.width, comp.height),
+        pixelData: new ImageData(clampedPixels, comp.width, comp.height),
         x: comp.x,
         y: comp.y
       }
@@ -538,10 +533,8 @@ export function trimTransparentImageData(
   }
 
   if (minX === 0 && minY === 0 && maxX === maxRightLimit && maxY === height - 1) {
-    const imageDataPixels = clampedPixels as Uint8ClampedArray<ArrayBuffer>
-
     return {
-      pixelData: new ImageData(imageDataPixels, width, height),
+      pixelData: new ImageData(clampedPixels, width, height),
       offsetX: 0,
       offsetY: 0
     }

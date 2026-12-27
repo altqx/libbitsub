@@ -19,7 +19,7 @@
  * ```
  */
 
-import { attachBitSub, type AttachBitSubOptions, type BitSubController } from './shared'
+import { attachBitSub, extendBitSubController, type AttachBitSubOptions, type BitSubController } from './shared'
 
 /** Minimal Shaka Player surface used by the adapter. */
 export interface ShakaPlayerLike {
@@ -70,26 +70,7 @@ export function attachBitSubToShaka(player: ShakaPlayerLike, options: BitSubShak
     controller.dispose()
   }
 
-  return {
-    player,
-    get renderer() {
-      return controller.renderer
-    },
-    get video() {
-      return controller.video
-    },
-    get disposed() {
-      return controller.disposed
-    },
-    load: (source) => controller.load(source),
-    clear: () => controller.clear(),
-    dispose,
-    getDisplaySettings: () => controller.getDisplaySettings(),
-    setDisplaySettings: (settings) => controller.setDisplaySettings(settings),
-    resetDisplaySettings: () => controller.resetDisplaySettings(),
-    getStats: () => controller.getStats(),
-    setVideo: (video) => controller.setVideo(video)
-  }
+  return extendBitSubController(controller, { player }, { dispose })
 }
 
 export type { AttachBitSubOptions, BitSubController, BitSubSourceOptions, BitSubRenderer } from './shared'

@@ -1213,6 +1213,7 @@ fn vint_width(first: u8) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compatibility::{ebml_element as element, encode_element_id};
     use crate::vobsub::{VobSubParser, parse_idx, parse_subtitle_packet};
     use miniz_oxide::deflate::compress_to_vec_zlib;
 
@@ -2396,56 +2397,6 @@ mod tests {
         block.push(0x80);
         block.extend_from_slice(payload);
         block
-    }
-
-    fn element(id: u32, payload: &[u8]) -> Vec<u8> {
-        let mut out = encode_element_id(id);
-        out.extend_from_slice(&encode_size(payload.len() as u64));
-        out.extend_from_slice(payload);
-        out
-    }
-
-    fn encode_element_id(id: u32) -> Vec<u8> {
-        if id > 0x00FF_FFFF {
-            vec![
-                ((id >> 24) & 0xFF) as u8,
-                ((id >> 16) & 0xFF) as u8,
-                ((id >> 8) & 0xFF) as u8,
-                (id & 0xFF) as u8,
-            ]
-        } else if id > 0x0000_FFFF {
-            vec![
-                ((id >> 16) & 0xFF) as u8,
-                ((id >> 8) & 0xFF) as u8,
-                (id & 0xFF) as u8,
-            ]
-        } else if id > 0x0000_00FF {
-            vec![((id >> 8) & 0xFF) as u8, (id & 0xFF) as u8]
-        } else {
-            vec![id as u8]
-        }
-    }
-
-    fn encode_size(value: u64) -> Vec<u8> {
-        for width in 1..=8 {
-            let max_value = if width == 8 {
-                u64::MAX >> 8
-            } else {
-                (1u64 << (width * 7)) - 2
-            };
-            if value <= max_value {
-                let mut bytes = vec![0u8; width];
-                let mut temp = value;
-                for index in (0..width).rev() {
-                    bytes[index] = (temp & 0xFF) as u8;
-                    temp >>= 8;
-                }
-                bytes[0] |= 1 << (8 - width);
-                return bytes;
-            }
-        }
-
-        panic!("size too large for EBML vint encoding")
     }
 
     fn encode_track_number(track_num: u64) -> Vec<u8> {

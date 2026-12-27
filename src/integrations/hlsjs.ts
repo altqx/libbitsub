@@ -20,7 +20,7 @@
  * ```
  */
 
-import { attachBitSub, type AttachBitSubOptions, type BitSubController } from './shared'
+import { attachBitSub, extendBitSubController, type AttachBitSubOptions, type BitSubController } from './shared'
 
 /** Minimal hls.js surface used by the adapter. */
 export interface HlsLike {
@@ -86,40 +86,28 @@ export function attachBitSubToHls(hls: HlsLike, options: BitSubHlsOptions = {}):
     controller.dispose()
   }
 
-  return {
-    hls,
-    get renderer() {
-      return controller.renderer
-    },
-    get video() {
-      return controller.video
-    },
-    get disposed() {
-      return controller.disposed
-    },
-    load: (source) => {
-      if (controller.disposed) {
-        throw new Error('BitSubController has been disposed')
-      }
-      const media = hls.media
-      if (media instanceof HTMLVideoElement) {
-        if (controller.video !== media) {
-          controller.clear()
-          controller.setVideo(media)
+  return extendBitSubController(
+    controller,
+    { hls },
+    {
+      load: (source) => {
+        if (controller.disposed) {
+          throw new Error('BitSubController has been disposed')
         }
-      } else if (!controller.video) {
-        throw new Error('libbitsub hls.js adapter: call hls.attachMedia(video) before load()')
-      }
-      return controller.load(source)
-    },
-    clear: () => controller.clear(),
-    dispose,
-    getDisplaySettings: () => controller.getDisplaySettings(),
-    setDisplaySettings: (settings) => controller.setDisplaySettings(settings),
-    resetDisplaySettings: () => controller.resetDisplaySettings(),
-    getStats: () => controller.getStats(),
-    setVideo: (video) => controller.setVideo(video)
-  }
+        const media = hls.media
+        if (media instanceof HTMLVideoElement) {
+          if (controller.video !== media) {
+            controller.clear()
+            controller.setVideo(media)
+          }
+        } else if (!controller.video) {
+          throw new Error('libbitsub hls.js adapter: call hls.attachMedia(video) before load()')
+        }
+        return controller.load(source)
+      },
+      dispose
+    }
+  )
 }
 
 export type { AttachBitSubOptions, BitSubController, BitSubSourceOptions, BitSubRenderer } from './shared'

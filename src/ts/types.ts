@@ -446,16 +446,10 @@ export type WorkerRequest =
       cueEndIndex?: number
     }
   | { type: 'loadVobSubMks'; sessionId: string; subData: ArrayBuffer }
-  | { type: 'loadVobSubOnly'; sessionId: string; subData: ArrayBuffer }
   | { type: 'renderPgsAtIndex'; sessionId: string; index: number; epoch?: number }
   | { type: 'renderDvbAtIndex'; sessionId: string; index: number; epoch?: number }
   | { type: 'renderVobSubAtIndex'; sessionId: string; index: number; epoch?: number }
   | { type: 'setSessionEpoch'; sessionId: string; epoch: number }
-  | { type: 'findPgsIndex'; sessionId: string; timeMs: number }
-  | { type: 'findDvbIndex'; sessionId: string; timeMs: number }
-  | { type: 'findVobSubIndex'; sessionId: string; timeMs: number }
-  | { type: 'getPgsTimestamps'; sessionId: string }
-  | { type: 'getDvbTimestamps'; sessionId: string }
   | { type: 'getVobSubTimestamps'; sessionId: string }
   | { type: 'clearPgsCache'; sessionId: string }
   | { type: 'clearDvbCache'; sessionId: string }
@@ -534,11 +528,6 @@ export type WorkerResponse =
   | { type: 'dvbFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
   | { type: 'vobSubFrame'; frame: FrameData | null; renderIssue?: string; skipped?: boolean }
   | { type: 'epochSet' }
-  | { type: 'pgsIndex'; index: number }
-  | { type: 'dvbIndex'; index: number }
-  | { type: 'vobSubIndex'; index: number }
-  | { type: 'pgsTimestamps'; timestamps: Float64Array }
-  | { type: 'dvbTimestamps'; timestamps: Float64Array }
   | { type: 'vobSubTimestamps'; timestamps: Float64Array; endTimestamps?: Float64Array }
   | { type: 'cleared' }
   | { type: 'disposed' }

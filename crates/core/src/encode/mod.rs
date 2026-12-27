@@ -354,8 +354,7 @@ impl EncodeRegion {
         self.pixels.validate(self.width, self.height)
     }
 
-    /// Tightly crop transparent margins from this region. Returns `None` if fully transparent.
-    pub fn trim_transparent(&self) -> Option<EncodeRegion> {
+    pub(crate) fn opaque_bounds(&self) -> Option<(usize, usize, usize, usize)> {
         let w = self.width as usize;
         let h = self.height as usize;
         if w == 0 || h == 0 {
@@ -385,7 +384,7 @@ impl EncodeRegion {
                 for y in 0..h {
                     let row = &indices[y * w..(y + 1) * w];
                     for (x, &idx) in row.iter().enumerate() {
-                        if palette.get(idx as usize).map_or(false, |c| c[3] != 0) {
+                        if palette.get(idx as usize).is_some_and(|c| c[3] != 0) {
                             min_x = min_x.min(x);
                             min_y = min_y.min(y);
                             max_x = max_x.max(x);
@@ -397,9 +396,16 @@ impl EncodeRegion {
         }
 
         if min_x > max_x || min_y > max_y {
-            return None;
+            None
+        } else {
+            Some((min_x, min_y, max_x, max_y))
         }
+    }
 
+    /// Tightly crop transparent margins from this region. Returns `None` if fully transparent.
+    pub fn trim_transparent(&self) -> Option<EncodeRegion> {
+        let (min_x, min_y, max_x, max_y) = self.opaque_bounds()?;
+        let w = self.width as usize;
         let new_w = (max_x - min_x + 1) as u16;
         let new_h = (max_y - min_y + 1) as u16;
         let new_x = self.x + min_x as u16;
@@ -563,6 +569,88 @@ pub fn composite_regions_to_rgba(
     composite_region_refs_to_rgba(&refs, screen_width, screen_height)
 }
 
+struct CompositeCanvas<'a> {
+    out: &'a mut [u8],
+    out_w: usize,
+    vis_min_x: usize,
+    vis_min_y: usize,
+    vis_max_x: usize,
+    vis_max_y: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RegionBlitRect {
+    start_rx: usize,
+    end_rx: usize,
+    start_ry: usize,
+    end_ry: usize,
+    dx_base: usize,
+    dy_base: usize,
+}
+
+impl CompositeCanvas<'_> {
+    #[inline(always)]
+    fn blit_region<const FIRST: bool>(
+        &mut self,
+        rect: RegionBlitRect,
+        mut fetch_pixel: impl FnMut(usize, usize) -> [u8; 4],
+    ) {
+        let out_w = self.out_w;
+        for ry in rect.start_ry..rect.end_ry {
+            let dy = rect.dy_base + (ry - rect.start_ry);
+            let d_row = dy * out_w * 4;
+            let mut row_min_x = out_w;
+            let mut row_max_x = 0usize;
+
+            for rx in rect.start_rx..rect.end_rx {
+                let src = fetch_pixel(ry, rx);
+                if src[3] == 0 {
+                    continue;
+                }
+                let dx = rect.dx_base + (rx - rect.start_rx);
+                let d_off = d_row + dx * 4;
+                if FIRST || src[3] == 255 || self.out[d_off + 3] == 0 {
+                    self.out[d_off..d_off + 4].copy_from_slice(&src);
+                } else {
+                    let mut dst = [
+                        self.out[d_off],
+                        self.out[d_off + 1],
+                        self.out[d_off + 2],
+                        self.out[d_off + 3],
+                    ];
+                    blend_rgba_pixel(&mut dst, src);
+                    self.out[d_off..d_off + 4].copy_from_slice(&dst);
+                }
+                if row_min_x == out_w {
+                    row_min_x = dx;
+                }
+                row_max_x = dx;
+            }
+
+            if row_min_x != out_w {
+                self.vis_min_x = self.vis_min_x.min(row_min_x);
+                self.vis_max_x = self.vis_max_x.max(row_max_x);
+                self.vis_min_y = self.vis_min_y.min(dy);
+                self.vis_max_y = self.vis_max_y.max(dy);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn blit(
+        &mut self,
+        first: bool,
+        rect: RegionBlitRect,
+        fetch_pixel: impl FnMut(usize, usize) -> [u8; 4],
+    ) {
+        if first {
+            self.blit_region::<true>(rect, fetch_pixel);
+        } else {
+            self.blit_region::<false>(rect, fetch_pixel);
+        }
+    }
+}
+
 pub(crate) fn composite_region_refs_to_rgba(
     regions: &[&EncodeRegion],
     screen_width: u16,
@@ -624,10 +712,14 @@ pub(crate) fn composite_region_refs_to_rgba(
     let out_w = (max_x - min_x) as usize;
     let out_h = (max_y - min_y) as usize;
     let mut out = vec![0u8; out_w * out_h * 4];
-    let mut vis_min_x = out_w;
-    let mut vis_min_y = out_h;
-    let mut vis_max_x = 0usize;
-    let mut vis_max_y = 0usize;
+    let mut canvas = CompositeCanvas {
+        out: &mut out,
+        out_w,
+        vis_min_x: out_w,
+        vis_min_y: out_h,
+        vis_max_x: 0,
+        vis_max_y: 0,
+    };
 
     for (r_idx, r) in regions.iter().enumerate() {
         let rw = r.width as usize;
@@ -638,133 +730,42 @@ pub(crate) fn composite_region_refs_to_rgba(
         if rx0 >= rx1 || ry0 >= ry1 {
             continue;
         }
-        let start_rx = (rx0 - r.x as u32) as usize;
-        let end_rx = (rx1 - r.x as u32) as usize;
-        let start_ry = (ry0 - r.y as u32) as usize;
-        let end_ry = (ry1 - r.y as u32) as usize;
-        let dx_base = (rx0 - min_x) as usize;
-        let dy_base = (ry0 - min_y) as usize;
+        let rect = RegionBlitRect {
+            start_rx: (rx0 - r.x as u32) as usize,
+            end_rx: (rx1 - r.x as u32) as usize,
+            start_ry: (ry0 - r.y as u32) as usize,
+            end_ry: (ry1 - r.y as u32) as usize,
+            dx_base: (rx0 - min_x) as usize,
+            dy_base: (ry0 - min_y) as usize,
+        };
 
         match &r.pixels {
             PixelBuffer::Rgba(src_rgba) => {
-                for ry in start_ry..end_ry {
-                    let dy = dy_base + (ry - start_ry);
-                    let s_row = ry * rw * 4;
-                    let d_row = dy * out_w * 4;
-                    let mut row_min_x = out_w;
-                    let mut row_max_x = 0usize;
-
-                    if r_idx == 0 {
-                        for rx in start_rx..end_rx {
-                            let s_off = s_row + rx * 4;
-                            let sa = src_rgba[s_off + 3];
-                            if sa == 0 {
-                                continue;
-                            }
-                            let dx = dx_base + (rx - start_rx);
-                            let d_off = d_row + dx * 4;
-                            out[d_off..d_off + 4].copy_from_slice(&src_rgba[s_off..s_off + 4]);
-                            if row_min_x == out_w {
-                                row_min_x = dx;
-                            }
-                            row_max_x = dx;
-                        }
-                    } else {
-                        for rx in start_rx..end_rx {
-                            let s_off = s_row + rx * 4;
-                            let sa = src_rgba[s_off + 3];
-                            if sa == 0 {
-                                continue;
-                            }
-                            let dx = dx_base + (rx - start_rx);
-                            let d_off = d_row + dx * 4;
-                            if sa == 255 || out[d_off + 3] == 0 {
-                                out[d_off..d_off + 4].copy_from_slice(&src_rgba[s_off..s_off + 4]);
-                            } else {
-                                let src = [
-                                    src_rgba[s_off],
-                                    src_rgba[s_off + 1],
-                                    src_rgba[s_off + 2],
-                                    sa,
-                                ];
-                                let mut dst =
-                                    [out[d_off], out[d_off + 1], out[d_off + 2], out[d_off + 3]];
-                                blend_rgba_pixel(&mut dst, src);
-                                out[d_off..d_off + 4].copy_from_slice(&dst);
-                            }
-                            if row_min_x == out_w {
-                                row_min_x = dx;
-                            }
-                            row_max_x = dx;
-                        }
-                    }
-
-                    if row_min_x != out_w {
-                        vis_min_x = vis_min_x.min(row_min_x);
-                        vis_max_x = vis_max_x.max(row_max_x);
-                        vis_min_y = vis_min_y.min(dy);
-                        vis_max_y = vis_max_y.max(dy);
-                    }
-                }
+                canvas.blit(r_idx == 0, rect, |ry, rx| {
+                    let s_off = (ry * rw + rx) * 4;
+                    [
+                        src_rgba[s_off],
+                        src_rgba[s_off + 1],
+                        src_rgba[s_off + 2],
+                        src_rgba[s_off + 3],
+                    ]
+                });
             }
             PixelBuffer::Indexed { indices, palette } => {
-                for ry in start_ry..end_ry {
-                    let dy = dy_base + (ry - start_ry);
-                    let s_row = ry * rw;
-                    let d_row = dy * out_w * 4;
-                    let mut row_min_x = out_w;
-                    let mut row_max_x = 0usize;
-
-                    if r_idx == 0 {
-                        for rx in start_rx..end_rx {
-                            let idx = indices[s_row + rx] as usize;
-                            let src = palette.get(idx).copied().unwrap_or([0, 0, 0, 0]);
-                            if src[3] == 0 {
-                                continue;
-                            }
-                            let dx = dx_base + (rx - start_rx);
-                            let d_off = d_row + dx * 4;
-                            out[d_off..d_off + 4].copy_from_slice(&src);
-                            if row_min_x == out_w {
-                                row_min_x = dx;
-                            }
-                            row_max_x = dx;
-                        }
-                    } else {
-                        for rx in start_rx..end_rx {
-                            let idx = indices[s_row + rx] as usize;
-                            let src = palette.get(idx).copied().unwrap_or([0, 0, 0, 0]);
-                            if src[3] == 0 {
-                                continue;
-                            }
-                            let dx = dx_base + (rx - start_rx);
-                            let d_off = d_row + dx * 4;
-                            if src[3] == 255 || out[d_off + 3] == 0 {
-                                out[d_off..d_off + 4].copy_from_slice(&src);
-                            } else {
-                                let mut dst =
-                                    [out[d_off], out[d_off + 1], out[d_off + 2], out[d_off + 3]];
-                                blend_rgba_pixel(&mut dst, src);
-                                out[d_off..d_off + 4].copy_from_slice(&dst);
-                            }
-                            if row_min_x == out_w {
-                                row_min_x = dx;
-                            }
-                            row_max_x = dx;
-                        }
-                    }
-
-                    if row_min_x != out_w {
-                        vis_min_x = vis_min_x.min(row_min_x);
-                        vis_max_x = vis_max_x.max(row_max_x);
-                        vis_min_y = vis_min_y.min(dy);
-                        vis_max_y = vis_max_y.max(dy);
-                    }
-                }
+                canvas.blit(r_idx == 0, rect, |ry, rx| {
+                    let idx = indices[ry * rw + rx] as usize;
+                    palette.get(idx).copied().unwrap_or([0, 0, 0, 0])
+                });
             }
         }
     }
 
+    let (vis_min_x, vis_min_y, vis_max_x, vis_max_y) = (
+        canvas.vis_min_x,
+        canvas.vis_min_y,
+        canvas.vis_max_x,
+        canvas.vis_max_y,
+    );
     if vis_min_x > vis_max_x || vis_min_y > vis_max_y {
         return None;
     }
@@ -787,17 +788,93 @@ pub(crate) fn composite_region_refs_to_rgba(
     Some(EncodeRegion::from_rgba(new_x, new_y, new_w, new_h, trimmed))
 }
 
-struct RegionBBoxGroup {
-    member_indices: Vec<usize>,
-    x1: u32,
-    y1: u32,
-    x2: u32,
-    y2: u32,
+#[derive(Clone)]
+pub(crate) struct RegionBBoxGroup {
+    pub(crate) member_indices: Vec<usize>,
+    pub(crate) x1: u32,
+    pub(crate) y1: u32,
+    pub(crate) x2: u32,
+    pub(crate) y2: u32,
 }
 
-#[inline]
-fn bbox_groups_overlap(a: &RegionBBoxGroup, b: &RegionBBoxGroup) -> bool {
-    a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2
+impl RegionBBoxGroup {
+    #[inline]
+    pub(crate) fn area(&self) -> u64 {
+        (self.x2 - self.x1) as u64 * (self.y2 - self.y1) as u64
+    }
+
+    #[inline]
+    pub(crate) fn overlaps_rect(&self, x1: u32, y1: u32, x2: u32, y2: u32) -> bool {
+        self.x1 < x2 && x1 < self.x2 && self.y1 < y2 && y1 < self.y2
+    }
+}
+
+pub(crate) fn group_overlapping_region_refs(regions: &[&EncodeRegion]) -> Vec<RegionBBoxGroup> {
+    let mut groups: Vec<RegionBBoxGroup> = regions
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| RegionBBoxGroup {
+            member_indices: vec![idx],
+            x1: r.x as u32,
+            y1: r.y as u32,
+            x2: r.x as u32 + r.width as u32,
+            y2: r.y as u32 + r.height as u32,
+        })
+        .collect();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0usize;
+        while i < groups.len() {
+            let mut j = i + 1;
+            while j < groups.len() {
+                if groups[i].overlaps_rect(groups[j].x1, groups[j].y1, groups[j].x2, groups[j].y2) {
+                    let other = groups.remove(j);
+                    groups[i].x1 = groups[i].x1.min(other.x1);
+                    groups[i].y1 = groups[i].y1.min(other.y1);
+                    groups[i].x2 = groups[i].x2.max(other.x2);
+                    groups[i].y2 = groups[i].y2.max(other.y2);
+                    groups[i].member_indices.extend(other.member_indices);
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    groups
+}
+
+pub(crate) fn composite_region_groups<'a>(
+    regions: &[&'a EncodeRegion],
+    mut groups: Vec<RegionBBoxGroup>,
+    screen_width: u16,
+    screen_height: u16,
+) -> Vec<Cow<'a, EncodeRegion>> {
+    for g in &mut groups {
+        g.member_indices.sort_unstable();
+    }
+    groups.sort_unstable_by_key(|g| g.member_indices[0]);
+
+    let mut out = Vec::with_capacity(groups.len());
+    let mut scratch_refs: Vec<&EncodeRegion> = Vec::new();
+    for g in groups {
+        if g.member_indices.len() == 1 {
+            out.push(Cow::Borrowed(regions[g.member_indices[0]]));
+        } else {
+            scratch_refs.clear();
+            scratch_refs.extend(g.member_indices.iter().map(|&idx| regions[idx]));
+            if let Some(merged) =
+                composite_region_refs_to_rgba(&scratch_refs, screen_width, screen_height)
+            {
+                out.push(Cow::Owned(merged));
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn merge_overlapping_region_refs(
@@ -820,70 +897,19 @@ pub(crate) fn merge_overlapping_region_refs(
         return regions.iter().map(|r| (*r).clone()).collect();
     }
 
-    let mut groups: Vec<RegionBBoxGroup> = regions
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| RegionBBoxGroup {
-            member_indices: vec![idx],
-            x1: r.x as u32,
-            y1: r.y as u32,
-            x2: r.x as u32 + r.width as u32,
-            y2: r.y as u32 + r.height as u32,
-        })
-        .collect();
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut i = 0usize;
-        while i < groups.len() {
-            let mut j = i + 1;
-            while j < groups.len() {
-                if bbox_groups_overlap(&groups[i], &groups[j]) {
-                    let other = groups.remove(j);
-                    groups[i].x1 = groups[i].x1.min(other.x1);
-                    groups[i].y1 = groups[i].y1.min(other.y1);
-                    groups[i].x2 = groups[i].x2.max(other.x2);
-                    groups[i].y2 = groups[i].y2.max(other.y2);
-                    groups[i].member_indices.extend(other.member_indices);
-                    changed = true;
-                } else {
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-
-    for g in &mut groups {
-        g.member_indices.sort_unstable();
-    }
-    groups.sort_unstable_by_key(|g| g.member_indices[0]);
-
-    let mut out = Vec::with_capacity(groups.len());
-    let mut scratch_refs: Vec<&EncodeRegion> = Vec::new();
-    for g in groups {
-        if g.member_indices.len() == 1 {
-            out.push(regions[g.member_indices[0]].clone());
-        } else {
-            scratch_refs.clear();
-            scratch_refs.extend(g.member_indices.iter().map(|&idx| regions[idx]));
-            if let Some(merged) =
-                composite_region_refs_to_rgba(&scratch_refs, screen_width, screen_height)
-            {
-                out.push(merged);
-            }
-        }
-    }
-    out
+    let groups = group_overlapping_region_refs(regions);
+    composite_region_groups(regions, groups, screen_width, screen_height)
+        .into_iter()
+        .map(Cow::into_owned)
+        .collect()
 }
 
-pub(crate) fn flatten_timeline_cow<'a>(
-    cues: &'a [EncodeCue],
+fn prepare_timeline(
+    cues: &[EncodeCue],
     screen_width: u16,
     screen_height: u16,
     mode: TimelineMode,
-) -> Result<Vec<Cow<'a, EncodeCue>>, EncodeError> {
+) -> Result<(Vec<usize>, bool), EncodeError> {
     if screen_width == 0 || screen_height == 0 {
         return Err(EncodeError::InvalidDimensions {
             width: screen_width,
@@ -897,7 +923,7 @@ pub(crate) fn flatten_timeline_cow<'a>(
     }
 
     if cues.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
 
     let mut sorted_indices: Vec<usize> = (0..cues.len()).collect();
@@ -919,6 +945,17 @@ pub(crate) fn flatten_timeline_cow<'a>(
             break;
         }
     }
+
+    Ok((sorted_indices, has_overlap))
+}
+
+pub(crate) fn flatten_timeline_cow<'a>(
+    cues: &'a [EncodeCue],
+    screen_width: u16,
+    screen_height: u16,
+    mode: TimelineMode,
+) -> Result<Vec<Cow<'a, EncodeCue>>, EncodeError> {
+    let (sorted_indices, has_overlap) = prepare_timeline(cues, screen_width, screen_height, mode)?;
 
     if !has_overlap {
         return Ok(sorted_indices
@@ -948,41 +985,7 @@ pub(crate) fn flatten_timeline_owned(
     screen_height: u16,
     mode: TimelineMode,
 ) -> Result<Vec<EncodeCue>, EncodeError> {
-    if screen_width == 0 || screen_height == 0 {
-        return Err(EncodeError::InvalidDimensions {
-            width: screen_width,
-            height: screen_height,
-            reason: "canvas dimensions must be > 0".to_string(),
-        });
-    }
-
-    for cue in &cues {
-        cue.validate(screen_width, screen_height)?;
-    }
-
-    if cues.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut sorted_indices: Vec<usize> = (0..cues.len()).collect();
-    sorted_indices.sort_by_key(|&i| (cues[i].start_ms, cues[i].end_ms, i));
-
-    let mut has_overlap = false;
-    for pair in sorted_indices.windows(2) {
-        let prev = &cues[pair[0]];
-        let next = &cues[pair[1]];
-        if next.start_ms < prev.end_ms {
-            if mode == TimelineMode::RejectOverlaps {
-                return Err(EncodeError::OverlappingCues {
-                    cue_index: pair[1],
-                    prev_end_ms: prev.end_ms,
-                    next_start_ms: next.start_ms,
-                });
-            }
-            has_overlap = true;
-            break;
-        }
-    }
+    let (sorted_indices, has_overlap) = prepare_timeline(&cues, screen_width, screen_height, mode)?;
 
     if !has_overlap {
         let already_sorted = sorted_indices
@@ -1127,22 +1130,21 @@ pub fn flatten_timeline(
     )
 }
 
-/// Extract `EncodeCue`s from a parsed `PgsParser` for cross-format transcoding.
-/// Preserves pre-indexed bitmaps and palettes directly so PGS→DVB and PGS→VobSub transcoding
-/// skips redundant RGBA expansion and color re-quantization.
-pub fn cues_from_pgs(parser: &mut crate::PgsParser) -> (u16, u16, Vec<EncodeCue>) {
-    let screen_w = parser.screen_width();
-    let screen_h = parser.screen_height();
-    let count = parser.count();
+fn extract_cues<P>(
+    parser: &mut P,
+    screen_w: u16,
+    screen_h: u16,
+    count: usize,
+    mut cue_times: impl FnMut(&mut P, usize) -> (f64, f64),
+    mut cue_regions: impl FnMut(&mut P, usize) -> Option<Vec<EncodeRegion>>,
+) -> (u16, u16, Vec<EncodeCue>) {
     let mut cues = Vec::new();
-
     for i in 0..count {
-        let start_f = parser.get_cue_start_time(i);
-        let end_f = parser.get_cue_end_time(i);
+        let (start_f, end_f) = cue_times(parser, i);
         if start_f < 0.0 || end_f <= start_f {
             continue;
         }
-        let Some(regions) = parser.render_indexed_at_index(i) else {
+        let Some(regions) = cue_regions(parser, i) else {
             continue;
         };
         if regions.is_empty() {
@@ -1154,75 +1156,75 @@ pub fn cues_from_pgs(parser: &mut crate::PgsParser) -> (u16, u16, Vec<EncodeCue>
             regions,
         ));
     }
-
     (screen_w, screen_h, cues)
+}
+
+/// Extract `EncodeCue`s from a parsed `PgsParser` for cross-format transcoding.
+/// Preserves pre-indexed bitmaps and palettes directly so PGS→DVB and PGS→VobSub transcoding
+/// skips redundant RGBA expansion and color re-quantization.
+pub fn cues_from_pgs(parser: &mut crate::PgsParser) -> (u16, u16, Vec<EncodeCue>) {
+    let (w, h, count) = (
+        parser.screen_width(),
+        parser.screen_height(),
+        parser.count(),
+    );
+    extract_cues(
+        parser,
+        w,
+        h,
+        count,
+        |p, i| (p.get_cue_start_time(i), p.get_cue_end_time(i)),
+        |p, i| p.render_indexed_at_index(i),
+    )
 }
 
 /// Extract `EncodeCue`s from a loaded `VobSubParser` for cross-format transcoding.
 /// Uses the lossless 4-color indexed passthrough when debanding is disabled and no `CHG_COLCON`
 /// overrides are present, falling back to full RGBA rendering otherwise.
 pub fn cues_from_vobsub(parser: &mut crate::VobSubParser) -> (u16, u16, Vec<EncodeCue>) {
-    let screen_w = parser.screen_width();
-    let screen_h = parser.screen_height();
-    let count = parser.count();
-    let mut cues = Vec::new();
-
-    for i in 0..count {
-        let start_f = parser.get_cue_start_time(i);
-        let end_f = parser.get_cue_end_time(i);
-        if start_f < 0.0 || end_f <= start_f {
-            continue;
-        }
-        let region = if let Some(indexed) = parser.render_indexed_at_index(i) {
-            indexed
-        } else {
-            let Some(frame) = parser.render_at_index(i) else {
-                continue;
+    let (w, h, count) = (
+        parser.screen_width(),
+        parser.screen_height(),
+        parser.count(),
+    );
+    extract_cues(
+        parser,
+        w,
+        h,
+        count,
+        |p, i| (p.get_cue_start_time(i), p.get_cue_end_time(i)),
+        |p, i| {
+            let region = if let Some(indexed) = p.render_indexed_at_index(i) {
+                indexed
+            } else {
+                let frame = p.render_at_index(i)?;
+                if frame.width == 0 || frame.height == 0 || frame.rgba.is_empty() {
+                    return None;
+                }
+                EncodeRegion::from_rgba(frame.x, frame.y, frame.width, frame.height, frame.rgba)
             };
-            if frame.width == 0 || frame.height == 0 || frame.rgba.is_empty() {
-                continue;
-            }
-            EncodeRegion::from_rgba(frame.x, frame.y, frame.width, frame.height, frame.rgba)
-        };
-        cues.push(EncodeCue::new(
-            start_f.round() as u32,
-            end_f.round() as u32,
-            vec![region],
-        ));
-    }
-
-    (screen_w, screen_h, cues)
+            Some(vec![region])
+        },
+    )
 }
 
 /// Extract `EncodeCue`s from a parsed `DvbParser` for cross-format transcoding.
 /// Preserves pre-indexed regions and CLUT palettes directly so DVB→PGS and DVB→VobSub transcoding
 /// skips redundant RGBA expansion and color re-quantization.
 pub fn cues_from_dvb(parser: &mut crate::DvbParser) -> (u16, u16, Vec<EncodeCue>) {
-    let screen_w = parser.screen_width();
-    let screen_h = parser.screen_height();
-    let count = parser.count();
-    let mut cues = Vec::new();
-
-    for i in 0..count {
-        let start_f = parser.get_cue_start_time(i);
-        let end_f = parser.get_cue_end_time(i);
-        if start_f < 0.0 || end_f <= start_f {
-            continue;
-        }
-        let Some(regions) = parser.render_indexed_at_index(i) else {
-            continue;
-        };
-        if regions.is_empty() {
-            continue;
-        }
-        cues.push(EncodeCue::new(
-            start_f.round() as u32,
-            end_f.round() as u32,
-            regions,
-        ));
-    }
-
-    (screen_w, screen_h, cues)
+    let (w, h, count) = (
+        parser.screen_width(),
+        parser.screen_height(),
+        parser.count(),
+    );
+    extract_cues(
+        parser,
+        w,
+        h,
+        count,
+        |p, i| (p.get_cue_start_time(i), p.get_cue_end_time(i)),
+        |p, i| p.render_indexed_at_index(i),
+    )
 }
 
 #[cfg(test)]

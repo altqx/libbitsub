@@ -372,7 +372,7 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
     const { gl, stats, uniforms } = makeMockGl(true)
     let lost = false
     gl.MAX_TEXTURE_SIZE = 0x0d33
-    gl.getParameter = (p: number) => (p === 0x0d33 ? 2048 : 0)
+    gl.getParameter = (p: number) => (p === 0x0d33 ? 1500 : 0)
     gl.isContextLost = () => lost
 
     type CanvasEventListener = (e?: { preventDefault(): void }) => void
@@ -399,6 +399,12 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
     renderer.render([comp(64, 64)], 64, 64, 1, 1, 0, 0, 1)
     expect(uniforms.u_uvScale).toEqual([1, 1])
     expect(uniforms.u_uvBounds).toEqual([0.5 / 64, 0.5 / 64, 63.5 / 64, 63.5 / 64])
+
+    renderer.render([comp(1100, 1)], 1100, 64, 1, 1, 0, 0, 1)
+    expect(stats.texImage2DCalls.at(-1)).toEqual({ w: 1500, h: 64 })
+
+    renderer.render([comp(1600, 1)], 1600, 64, 1, 1, 0, 0, 1)
+    expect(stats.texImage2DCalls.at(-1)).toEqual({ w: 1600, h: 64 })
 
     let prevented = false
     lost = true
@@ -443,7 +449,8 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
       createBG: 0,
       destroyTex: 0,
       copyExternalCalls: 0,
-      writeTextureCalls: 0
+      writeTextureCalls: 0,
+      submitCalls: 0
     }
 
     const mockDevice = {
@@ -483,7 +490,9 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
           stats.writeTextureCalls++
           writtenTextures.push(new Uint8Array(data))
         },
-        submit() {}
+        submit() {
+          stats.submitCalls++
+        }
       },
       destroy() {}
     }
@@ -607,9 +616,14 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
     expect(renderer.textures.length).toBe(0)
     expect(renderer.quadDataBuffers.length).toBe(0)
     expect(renderer.device).toBeNull()
+    const copyExternalAfterLoss = stats.copyExternalCalls
     const writesAfterLoss = stats.writeTextureCalls
+    const submitsAfterLoss = stats.submitCalls
     renderer.render([{ pixelData: img1x1, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
+    renderer.render([{ pixelData: p3Img, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
+    expect(stats.copyExternalCalls).toBe(copyExternalAfterLoss)
     expect(stats.writeTextureCalls).toBe(writesAfterLoss)
+    expect(stats.submitCalls).toBe(submitsAfterLoss)
 
     renderer.destroy()
   })

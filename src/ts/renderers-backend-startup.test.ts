@@ -1,11 +1,16 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { PgsRenderer } from './renderers'
-import { createMockContext2D, createMockVideo, installRendererDomHarness } from './test-harness'
+import { createMockContext2D, createMockVideo, installRendererDomHarness, saveGlobals } from './test-harness'
 import * as webgpu from './webgpu-renderer'
 import * as webgl2 from './webgl2-renderer'
 import * as worker from './worker'
 import { initWasm } from './wasm'
-import type { SubtitleData } from './types'
+import type {
+  SubtitleData,
+  SubtitleRendererBackend,
+  SubtitleRendererEvent,
+  WorkerRendererState
+} from './types'
 
 let restoreDom: (() => void) | undefined
 const draws: number[] = []
@@ -26,7 +31,49 @@ const data = (index: number): SubtitleData =>
 
 let subtitleGate: Promise<void> | null = null
 
+interface PrivateRendererAccess {
+  initPromise: Promise<void> | null
+  renderSynchronizedFrame(tick: { mediaTime: number; presentedFrames: number | null }): void
+  initWebGPU(allowBackendFallback?: boolean): Promise<void>
+  initWebGL2(allowBackendFallback?: boolean): Promise<void>
+  preferWorkerOffscreenOrCanvas2D(): void
+  initCanvas2D(): void
+}
+
+const privateAccess = (renderer: PgsRenderer): PrivateRendererAccess =>
+  renderer as unknown as PrivateRendererAccess
+
 class StartupRenderer extends PgsRenderer {
+  renderFrameOverride: (() => never) | null = null
+
+  get canvasElement(): HTMLCanvasElement | null {
+    return this.canvas
+  }
+  get backend(): SubtitleRendererBackend | null {
+    return this.currentRendererBackend
+  }
+  setPendingWorkerOffscreen(value: boolean): void {
+    this.pendingWorkerOffscreen = value
+  }
+  setOnEvent(handler: (event: SubtitleRendererEvent) => void): void {
+    this.onEvent = handler
+  }
+  public override ensureWorkerOffscreenAttached(): Promise<void> {
+    return super.ensureWorkerOffscreenAttached()
+  }
+  public override updateCanvasSize(): void {
+    super.updateCanvasSize()
+  }
+  public override getPresentationToken(): number {
+    return super.getPresentationToken()
+  }
+  public override getWorkerRendererState(): WorkerRendererState {
+    return super.getWorkerRendererState()
+  }
+  protected override renderFrame(time: number, index: number) {
+    if (this.renderFrameOverride) return this.renderFrameOverride()
+    return super.renderFrame(time, index)
+  }
   protected async init(): Promise<void> {
     await Promise.resolve()
     this.createCanvas()
@@ -43,7 +90,7 @@ class StartupRenderer extends PgsRenderer {
     return { status: 'ready', data: data(index) }
   }
   tick(): void {
-    ;(this as any).renderSynchronizedFrame({ mediaTime: this.video.currentTime, presentedFrames: null })
+    privateAccess(this).renderSynchronizedFrame({ mediaTime: this.video.currentTime, presentedFrames: null })
   }
 }
 function deferred() {
@@ -134,16 +181,15 @@ describe('graphics backend startup', () => {
       const gate = deferred()
       gate.resolve()
       if (kind === 'webgpu') backendMocks('webgl2', gate)
-      const module = kind === 'webgpu' ? webgpu : webgl2
-      const name = kind === 'webgpu' ? 'WebGPURenderer' : 'WebGL2Renderer'
+      const ctorSpy = kind === 'webgpu' ? spyOn(webgpu, 'WebGPURenderer') : spyOn(webgl2, 'WebGL2Renderer')
       mocks.push(
-        spyOn(module as any, name).mockImplementation(function () {
+        ctorSpy.mockImplementation(function () {
           throw new Error('constructor failed')
         })
       )
-      await (renderer as any)[kind === 'webgpu' ? 'initWebGPU' : 'initWebGL2']()
+      await (kind === 'webgpu' ? privateAccess(renderer).initWebGPU() : privateAccess(renderer).initWebGL2())
       await settle()
-      expect((renderer as any).currentRendererBackend).toBe(kind === 'webgpu' ? 'webgl2' : 'canvas2d')
+      expect(renderer.backend).toBe(kind === 'webgpu' ? 'webgl2' : 'canvas2d')
       expect(kind === 'webgpu' ? draws : [canvasDraws]).toEqual(kind === 'webgpu' ? [0] : [1])
     })
 
@@ -158,11 +204,11 @@ describe('graphics backend startup', () => {
       await settle()
       if (!paused) renderer.tick()
       expect(renderer.getStats().currentIndex).toBe(0)
-      const token = (renderer as any).getPresentationToken()
-      const state = (renderer as any).getWorkerRendererState()
+      const token = renderer.getPresentationToken()
+      const state = renderer.getWorkerRendererState()
       Object.assign(state, { useWorker: true, workerReady: true, sessionId: 'startup' })
-      ;(renderer as any).pendingWorkerOffscreen = true
-      ;(renderer as any).canvas.transferControlToOffscreen = () => ({})
+      renderer.setPendingWorkerOffscreen(true)
+      renderer.canvasElement!.transferControlToOffscreen = () => ({}) as OffscreenCanvas
       const attach = deferred()
       const resize = deferred()
       const presented: number[] = []
@@ -187,14 +233,14 @@ describe('graphics backend startup', () => {
           return { type: 'offscreenDetached', sessionId: 'startup' }
         })
       )
-      const ready = (renderer as any).ensureWorkerOffscreenAttached()
+      const ready = renderer.ensureWorkerOffscreenAttached()
       v.currentTime = time
       attach.resolve()
       await settle()
       expect(presented).toEqual([])
       resize.resolve()
       await ready
-      expect((renderer as any).getPresentationToken()).toBeGreaterThan(token)
+      expect(renderer.getPresentationToken()).toBeGreaterThan(token)
       if (!paused) {
         expect(presented).toEqual([])
         renderer.tick()
@@ -210,14 +256,14 @@ describe('graphics backend startup', () => {
     backendMocks('webgl2', gl)
     const { renderer } = create('canvas2d')
     await settle()
-    const startup = (renderer as any).initWebGPU()
+    const startup = privateAccess(renderer).initWebGPU()
     gpu.reject(new Error('no GPU'))
     await startup
     expect(draws).toEqual([])
     gl.resolve()
     await settle()
     expect(draws).toEqual([0])
-    expect((renderer as any).currentRendererBackend).toBe('webgl2')
+    expect(renderer.backend).toBe('webgl2')
   })
 
   for (const kind of ['webgpu', 'webgl2'] as const) {
@@ -230,16 +276,17 @@ describe('graphics backend startup', () => {
         await settle()
         const error = new Error('consumer presentation error')
         if (failure === 'draw')
-          (renderer as any).renderFrame = () => {
+          renderer.renderFrameOverride = () => {
             throw error
           }
         else
-          (renderer as any).onEvent = () => {
+          renderer.setOnEvent(() => {
             throw error
-          }
-        const fallback = spyOn(renderer as any, kind === 'webgpu' ? 'preferWorkerOffscreenOrCanvas2D' : 'initCanvas2D')
+          })
+        const internals = privateAccess(renderer)
+        const fallback = spyOn(internals, kind === 'webgpu' ? 'preferWorkerOffscreenOrCanvas2D' : 'initCanvas2D')
         mocks.push(fallback)
-        await expect((renderer as any)[kind === 'webgpu' ? 'initWebGPU' : 'initWebGL2']()).rejects.toThrow(error)
+        await expect(kind === 'webgpu' ? internals.initWebGPU() : internals.initWebGL2()).rejects.toThrow(error)
         expect(destroy).not.toHaveBeenCalled()
         expect(fallback).not.toHaveBeenCalled()
         expect(live.size).toBe(1)
@@ -265,11 +312,11 @@ describe('graphics backend startup', () => {
       }
       const renderer = new PendingRenderer({ video: video(), backend: kind, offscreenRender: false })
       active.push(renderer)
-      await (renderer as any).initPromise
-      const token = (renderer as any).getPresentationToken()
+      await privateAccess(renderer).initPromise
+      const token = renderer.getPresentationToken()
       gate.resolve()
       await settle()
-      expect((renderer as any).getPresentationToken()).toBeGreaterThan(token)
+      expect(renderer.getPresentationToken()).toBeGreaterThan(token)
       expect(draws).toEqual([])
       decode.resolve()
       await pending
@@ -284,6 +331,15 @@ describe('graphics backend startup', () => {
       const entered = deferred()
       const released = deferred()
       class LifecycleRenderer extends PgsRenderer {
+        get canvasElement(): HTMLCanvasElement | null {
+          return this.canvas
+        }
+        get scheduler() {
+          return this.frameScheduler
+        }
+        get observer(): ResizeObserver | null {
+          return this.resizeObserver
+        }
         protected createCanvas(): void {
           super.createCanvas()
           if (stage === 'before-loading') entered.resolve()
@@ -307,10 +363,10 @@ describe('graphics backend startup', () => {
       if (stage !== 'before-canvas') await entered.promise
       renderer.dispose()
       released.resolve()
-      await (renderer as any).initPromise
-      expect((renderer as any).canvas).toBeNull()
-      expect((renderer as any).frameScheduler).toBeNull()
-      expect((renderer as any).resizeObserver).toBeNull()
+      await privateAccess(renderer).initPromise
+      expect(renderer.canvasElement).toBeNull()
+      expect(renderer.scheduler).toBeNull()
+      expect(renderer.observer).toBeNull()
     })
 
   for (const kind of ['webgpu', 'webgl2'] as const) {
@@ -374,7 +430,7 @@ describe('graphics backend startup', () => {
           expect(draws).toEqual([])
           expect(canvasDraws).toBe(0)
           if (stage === 'init') expect(canvas).not.toHaveBeenCalled()
-          expect((renderer as any).canvas).toBeNull()
+          expect(renderer.canvasElement).toBeNull()
         })
       }
     test(`${kind} early readiness renders after subtitle initialization`, async () => {
@@ -386,7 +442,7 @@ describe('graphics backend startup', () => {
       const { renderer } = create(kind)
       await settle()
       expect(draws).toEqual([])
-      expect((renderer as any).currentRendererBackend).toBe(kind)
+      expect(renderer.backend).toBe(kind)
       subtitleGate = null
       loading.resolve()
       await settle()
@@ -397,22 +453,20 @@ describe('graphics backend startup', () => {
 
 test('falls back to window resize events without ResizeObserver', async () => {
   const listeners = new Map<string, () => void>()
-  const win = (globalThis as any).window
-  const savedResizeObserver = (globalThis as any).ResizeObserver
-  Object.assign(win, {
-    addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
-    removeEventListener: (type: string, listener: () => void) => {
-      if (listeners.get(type) === listener) listeners.delete(type)
-    }
-  })
-  delete (globalThis as any).ResizeObserver
+  const win = globalThis.window as unknown as Record<string, unknown>
+  const restoreResizeObserver = saveGlobals(['ResizeObserver'])
+  win.addEventListener = (type: string, listener: () => void) => listeners.set(type, listener)
+  win.removeEventListener = (type: string, listener: () => void) => {
+    if (listeners.get(type) === listener) listeners.delete(type)
+  }
+  Reflect.deleteProperty(globalThis, 'ResizeObserver')
   try {
     const { renderer } = create('canvas2d')
     await settle()
-    expect((renderer as any).canvas).not.toBeNull()
+    expect(renderer.canvasElement).not.toBeNull()
     expect(listeners.has('resize')).toBe(true)
 
-    const updateCanvasSize = spyOn(renderer as any, 'updateCanvasSize')
+    const updateCanvasSize = spyOn(renderer, 'updateCanvasSize')
     listeners.get('resize')!()
     expect(updateCanvasSize).toHaveBeenCalledTimes(1)
     updateCanvasSize.mockRestore()
@@ -420,7 +474,7 @@ test('falls back to window resize events without ResizeObserver', async () => {
     renderer.dispose()
     expect(listeners.has('resize')).toBe(false)
   } finally {
-    ;(globalThis as any).ResizeObserver = savedResizeObserver
+    restoreResizeObserver()
     delete win.addEventListener
     delete win.removeEventListener
   }

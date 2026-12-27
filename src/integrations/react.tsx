@@ -25,7 +25,15 @@
  */
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactElement, type RefObject } from 'react'
-import { attachBitSub, type AttachBitSubOptions, type BitSubController, type BitSubSourceOptions } from './shared'
+import {
+  attachBitSub,
+  DEFAULT_DISPLAY_SETTINGS,
+  DISPLAY_SETTING_KEYS,
+  setDisplaySetting,
+  type AttachBitSubOptions,
+  type BitSubController,
+  type BitSubSourceOptions
+} from './shared'
 import type { SubtitleDisplaySettings } from '../wrapper'
 
 /** Subtitle source fields accepted by the React bindings. */
@@ -41,17 +49,6 @@ export interface UseBitSubOptions extends BitSubReactSource {
 export interface UseBitSubResult {
   controller: BitSubController | null
   error: Error | null
-}
-
-const DEFAULT_DISPLAY_SETTINGS: SubtitleDisplaySettings = {
-  scale: 1.0,
-  aspectMode: 'stretch',
-  verticalOffset: 0,
-  horizontalOffset: 0,
-  horizontalAlign: 'center',
-  bottomPadding: 0,
-  safeArea: 0,
-  opacity: 1.0
 }
 
 interface ControlledRuntimeProps {
@@ -79,24 +76,11 @@ function buildDisplaySettingsPatch(
   if (!prev) return next
 
   const patch: Partial<SubtitleDisplaySettings> = { ...next }
-  if (prev.scale !== undefined && next.scale === undefined) patch.scale = DEFAULT_DISPLAY_SETTINGS.scale
-  if (prev.aspectMode !== undefined && next.aspectMode === undefined) {
-    patch.aspectMode = DEFAULT_DISPLAY_SETTINGS.aspectMode
+  for (const key of DISPLAY_SETTING_KEYS) {
+    if (prev[key] !== undefined && next[key] === undefined) {
+      setDisplaySetting(patch, key, DEFAULT_DISPLAY_SETTINGS[key])
+    }
   }
-  if (prev.verticalOffset !== undefined && next.verticalOffset === undefined) {
-    patch.verticalOffset = DEFAULT_DISPLAY_SETTINGS.verticalOffset
-  }
-  if (prev.horizontalOffset !== undefined && next.horizontalOffset === undefined) {
-    patch.horizontalOffset = DEFAULT_DISPLAY_SETTINGS.horizontalOffset
-  }
-  if (prev.horizontalAlign !== undefined && next.horizontalAlign === undefined) {
-    patch.horizontalAlign = DEFAULT_DISPLAY_SETTINGS.horizontalAlign
-  }
-  if (prev.bottomPadding !== undefined && next.bottomPadding === undefined) {
-    patch.bottomPadding = DEFAULT_DISPLAY_SETTINGS.bottomPadding
-  }
-  if (prev.safeArea !== undefined && next.safeArea === undefined) patch.safeArea = DEFAULT_DISPLAY_SETTINGS.safeArea
-  if (prev.opacity !== undefined && next.opacity === undefined) patch.opacity = DEFAULT_DISPLAY_SETTINGS.opacity
   return patch
 }
 

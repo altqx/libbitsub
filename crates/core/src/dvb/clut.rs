@@ -26,65 +26,33 @@ impl Clut {
         clut.clut4[2] = rgb_to_rgba(0, 0, 0, 255);
         clut.clut4[3] = rgb_to_rgba(127, 127, 127, 255);
 
+        let entry = |i: usize, base: u8, lo: u8, hi: u8, a: u8| {
+            let channel = |bit: u32| {
+                base + if i & (1 << bit) != 0 { lo } else { 0 }
+                    + if i & (1 << (bit + 4)) != 0 { hi } else { 0 }
+            };
+            rgb_to_rgba(channel(0), channel(1), channel(2), a)
+        };
+
         clut.clut16[0] = rgb_to_rgba(0, 0, 0, 0);
         for i in 1..16 {
-            let (r, g, b) = if i < 8 {
-                (
-                    if i & 1 != 0 { 255 } else { 0 },
-                    if i & 2 != 0 { 255 } else { 0 },
-                    if i & 4 != 0 { 255 } else { 0 },
-                )
-            } else {
-                (
-                    if i & 1 != 0 { 127 } else { 0 },
-                    if i & 2 != 0 { 127 } else { 0 },
-                    if i & 4 != 0 { 127 } else { 0 },
-                )
-            };
-            clut.clut16[i] = rgb_to_rgba(r, g, b, 255);
+            let lo = if i < 8 { 255 } else { 127 };
+            clut.clut16[i] = entry(i, 0, lo, 0, 255);
         }
 
         clut.clut256[0] = rgb_to_rgba(0, 0, 0, 0);
         for i in 1..256usize {
-            let (r, g, b, a) = if i < 8 {
-                (
-                    if i & 1 != 0 { 255 } else { 0 },
-                    if i & 2 != 0 { 255 } else { 0 },
-                    if i & 4 != 0 { 255 } else { 0 },
-                    63,
-                )
+            let (base, lo, hi, a) = if i < 8 {
+                (0, 255, 0, 63)
             } else {
                 match i & 0x88 {
-                    0x00 => (
-                        (if i & 1 != 0 { 85 } else { 0 }) + (if i & 0x10 != 0 { 170 } else { 0 }),
-                        (if i & 2 != 0 { 85 } else { 0 }) + (if i & 0x20 != 0 { 170 } else { 0 }),
-                        (if i & 4 != 0 { 85 } else { 0 }) + (if i & 0x40 != 0 { 170 } else { 0 }),
-                        255,
-                    ),
-                    0x08 => (
-                        (if i & 1 != 0 { 85 } else { 0 }) + (if i & 0x10 != 0 { 170 } else { 0 }),
-                        (if i & 2 != 0 { 85 } else { 0 }) + (if i & 0x20 != 0 { 170 } else { 0 }),
-                        (if i & 4 != 0 { 85 } else { 0 }) + (if i & 0x40 != 0 { 170 } else { 0 }),
-                        127,
-                    ),
-                    0x80 => (
-                        127 + (if i & 1 != 0 { 43 } else { 0 })
-                            + (if i & 0x10 != 0 { 85 } else { 0 }),
-                        127 + (if i & 2 != 0 { 43 } else { 0 })
-                            + (if i & 0x20 != 0 { 85 } else { 0 }),
-                        127 + (if i & 4 != 0 { 43 } else { 0 })
-                            + (if i & 0x40 != 0 { 85 } else { 0 }),
-                        255,
-                    ),
-                    _ => (
-                        (if i & 1 != 0 { 43 } else { 0 }) + (if i & 0x10 != 0 { 85 } else { 0 }),
-                        (if i & 2 != 0 { 43 } else { 0 }) + (if i & 0x20 != 0 { 85 } else { 0 }),
-                        (if i & 4 != 0 { 43 } else { 0 }) + (if i & 0x40 != 0 { 85 } else { 0 }),
-                        255,
-                    ),
+                    0x00 => (0, 85, 170, 255),
+                    0x08 => (0, 85, 170, 127),
+                    0x80 => (127, 43, 85, 255),
+                    _ => (0, 43, 85, 255),
                 }
             };
-            clut.clut256[i] = rgb_to_rgba(r as u8, g as u8, b as u8, a as u8);
+            clut.clut256[i] = entry(i, base, lo, hi, a);
         }
 
         clut
@@ -198,7 +166,23 @@ mod tests {
     #[test]
     fn default_clut_basics() {
         let clut = Clut::default_clut(0);
-        assert_eq!(clut.clut4[0].to_le_bytes()[3], 0);
-        assert_eq!(clut.clut4[1].to_le_bytes()[0], 255);
+        assert_eq!(clut.clut4[0].to_le_bytes(), [0, 0, 0, 0]);
+        assert_eq!(clut.clut4[1].to_le_bytes(), [255, 255, 255, 255]);
+        assert_eq!(clut.clut4[2].to_le_bytes(), [0, 0, 0, 255]);
+        assert_eq!(clut.clut4[3].to_le_bytes(), [127, 127, 127, 255]);
+
+        assert_eq!(clut.clut16[0].to_le_bytes(), [0, 0, 0, 0]);
+        assert_eq!(clut.clut16[5].to_le_bytes(), [255, 0, 255, 255]);
+        assert_eq!(clut.clut16[8].to_le_bytes(), [0, 0, 0, 255]);
+        assert_eq!(clut.clut16[15].to_le_bytes(), [127, 127, 127, 255]);
+
+        assert_eq!(clut.clut256[0].to_le_bytes(), [0, 0, 0, 0]);
+        assert_eq!(clut.clut256[7].to_le_bytes(), [255, 255, 255, 63]);
+        assert_eq!(clut.clut256[0x11].to_le_bytes(), [255, 0, 0, 255]);
+        assert_eq!(clut.clut256[0x2A].to_le_bytes(), [0, 255, 0, 127]);
+        assert_eq!(clut.clut256[0x80].to_le_bytes(), [127, 127, 127, 255]);
+        assert_eq!(clut.clut256[0xF7].to_le_bytes(), [255, 255, 255, 255]);
+        assert_eq!(clut.clut256[0x88].to_le_bytes(), [0, 0, 0, 255]);
+        assert_eq!(clut.clut256[0xFF].to_le_bytes(), [128, 128, 128, 255]);
     }
 }

@@ -9,8 +9,8 @@ use std::collections::HashMap;
 
 use super::{
     ColorMatrix, DitherMode, EncodeCue, EncodeError, EncodeRegion, FadeSpec, PixelBuffer,
-    TimelineMode, composite_region_refs_to_rgba, flatten_timeline_cow, flatten_timeline_owned,
-    map_rgba_to_palette, quantize_rgba,
+    TimelineMode, composite_region_groups, flatten_timeline_cow, flatten_timeline_owned,
+    group_overlapping_region_refs, map_rgba_to_palette, quantize_rgba,
 };
 
 const PGS_MAGIC: [u8; 2] = *b"PG";
@@ -725,61 +725,7 @@ fn merge_regions_to_bluray_windows<'a>(
         return visible_regions.iter().map(|r| Cow::Borrowed(*r)).collect();
     }
 
-    #[derive(Clone)]
-    struct WindowGroup {
-        indices: Vec<usize>,
-        x1: u32,
-        y1: u32,
-        x2: u32,
-        y2: u32,
-    }
-
-    impl WindowGroup {
-        #[inline]
-        fn area(&self) -> u64 {
-            (self.x2 - self.x1) as u64 * (self.y2 - self.y1) as u64
-        }
-
-        #[inline]
-        fn overlaps_rect(&self, x1: u32, y1: u32, x2: u32, y2: u32) -> bool {
-            self.x1 < x2 && x1 < self.x2 && self.y1 < y2 && y1 < self.y2
-        }
-    }
-
-    let mut groups: Vec<WindowGroup> = visible_regions
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| WindowGroup {
-            indices: vec![idx],
-            x1: r.x as u32,
-            y1: r.y as u32,
-            x2: r.x as u32 + r.width as u32,
-            y2: r.y as u32 + r.height as u32,
-        })
-        .collect();
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut i = 0usize;
-        while i < groups.len() {
-            let mut j = i + 1;
-            while j < groups.len() {
-                if groups[i].overlaps_rect(groups[j].x1, groups[j].y1, groups[j].x2, groups[j].y2) {
-                    let other = groups.remove(j);
-                    groups[i].x1 = groups[i].x1.min(other.x1);
-                    groups[i].y1 = groups[i].y1.min(other.y1);
-                    groups[i].x2 = groups[i].x2.max(other.x2);
-                    groups[i].y2 = groups[i].y2.max(other.y2);
-                    groups[i].indices.extend(other.indices);
-                    changed = true;
-                } else {
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
-    }
+    let mut groups = group_overlapping_region_refs(visible_regions);
 
     while groups.len() > MAX_BLURAY_WINDOWS {
         let n = groups.len();
@@ -842,32 +788,12 @@ fn merge_regions_to_bluray_windows<'a>(
         for idx in (base + 1..n).rev() {
             if best_absorbed[idx] {
                 let removed = groups.remove(idx);
-                groups[base].indices.extend(removed.indices);
+                groups[base].member_indices.extend(removed.member_indices);
             }
         }
     }
 
-    for g in &mut groups {
-        g.indices.sort_unstable();
-    }
-    groups.sort_unstable_by_key(|g| g.indices[0]);
-
-    let mut out = Vec::with_capacity(groups.len());
-
-    for g in groups {
-        if g.indices.len() == 1 {
-            out.push(Cow::Borrowed(visible_regions[g.indices[0]]));
-        } else {
-            let refs: Vec<&EncodeRegion> =
-                g.indices.iter().map(|&idx| visible_regions[idx]).collect();
-            if let Some(merged) = composite_region_refs_to_rgba(&refs, screen_width, screen_height)
-            {
-                out.push(Cow::Owned(merged));
-            }
-        }
-    }
-
-    out
+    composite_region_groups(visible_regions, groups, screen_width, screen_height)
 }
 
 /// Encode a slice of cues into a complete Blu-ray PGS (`.sup`) byte stream.

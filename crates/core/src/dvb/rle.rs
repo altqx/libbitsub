@@ -77,6 +77,15 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
+    fn take<const CHECKED: bool>(&mut self, n: u32) -> u32 {
+        if CHECKED {
+            self.get_bits(n).unwrap_or(0)
+        } else {
+            self.take_unchecked(n)
+        }
+    }
+
+    #[inline(always)]
     fn byte_pos(&self) -> usize {
         self.byte_idx - (self.bit_count as usize >> 3)
     }
@@ -140,6 +149,73 @@ pub fn read_2bit_string(
 }
 
 #[inline(always)]
+fn decode_2bit_token<const CHECKED: bool, const NON_MOD: bool, const IDENTITY: bool>(
+    reader: &mut BitReader<'_>,
+    dest: &mut [u8],
+    x_pos: &mut usize,
+    map: &[u8; 4],
+    zero_mapped: u8,
+) -> bool {
+    let width = dest.len();
+    let map_val = |v: usize| if IDENTITY { v as u8 } else { map[v] };
+    let bits = reader.take::<CHECKED>(2) as usize;
+    if bits != 0 {
+        if !(NON_MOD && bits == 1) {
+            dest[*x_pos] = map_val(bits);
+        }
+        *x_pos += 1;
+        return true;
+    }
+
+    if reader.take::<CHECKED>(1) == 1 {
+        let run_length = reader.take::<CHECKED>(3) as usize + 3;
+        let value = reader.take::<CHECKED>(2) as usize;
+        write_run(
+            dest,
+            x_pos,
+            width,
+            map_val(value),
+            run_length,
+            NON_MOD && value == 1,
+        );
+    } else if reader.take::<CHECKED>(1) == 0 {
+        match reader.take::<CHECKED>(2) {
+            2 => {
+                let run_length = reader.take::<CHECKED>(4) as usize + 12;
+                let value = reader.take::<CHECKED>(2) as usize;
+                write_run(
+                    dest,
+                    x_pos,
+                    width,
+                    map_val(value),
+                    run_length,
+                    NON_MOD && value == 1,
+                );
+            }
+            3 => {
+                let run_length = reader.take::<CHECKED>(8) as usize + 29;
+                let value = reader.take::<CHECKED>(2) as usize;
+                write_run(
+                    dest,
+                    x_pos,
+                    width,
+                    map_val(value),
+                    run_length,
+                    NON_MOD && value == 1,
+                );
+            }
+            1 => {
+                write_run(dest, x_pos, width, zero_mapped, 2, false);
+            }
+            _ => return false,
+        }
+    } else {
+        write_run(dest, x_pos, width, zero_mapped, 1, false);
+    }
+    true
+}
+
+#[inline(always)]
 fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
     dest: &mut [u8],
     src: &[u8],
@@ -150,68 +226,16 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
     let mut reader = BitReader::new(src);
     let zero_mapped = if IDENTITY { 0 } else { map[0] };
 
-    #[inline(always)]
-    fn map2<const IDENTITY: bool>(map: &[u8; 4], v: usize) -> u8 {
-        if IDENTITY { v as u8 } else { map[v] }
-    }
-
     while x_pos < width {
         while x_pos < width && reader.bit_count >= MAX_2BIT_TOKEN_BITS {
-            let bits = reader.take_unchecked(2) as usize;
-            if bits != 0 {
-                if !(NON_MOD && bits == 1) {
-                    dest[x_pos] = map2::<IDENTITY>(map, bits);
-                }
-                x_pos += 1;
-                continue;
-            }
-
-            if reader.take_unchecked(1) == 1 {
-                let run_length = reader.take_unchecked(3) as usize + 3;
-                let value = reader.take_unchecked(2) as usize;
-                write_run(
-                    dest,
-                    &mut x_pos,
-                    width,
-                    map2::<IDENTITY>(map, value),
-                    run_length,
-                    NON_MOD && value == 1,
-                );
-            } else if reader.take_unchecked(1) == 0 {
-                match reader.take_unchecked(2) {
-                    2 => {
-                        let run_length = reader.take_unchecked(4) as usize + 12;
-                        let value = reader.take_unchecked(2) as usize;
-                        write_run(
-                            dest,
-                            &mut x_pos,
-                            width,
-                            map2::<IDENTITY>(map, value),
-                            run_length,
-                            NON_MOD && value == 1,
-                        );
-                    }
-                    3 => {
-                        let run_length = reader.take_unchecked(8) as usize + 29;
-                        let value = reader.take_unchecked(2) as usize;
-                        write_run(
-                            dest,
-                            &mut x_pos,
-                            width,
-                            map2::<IDENTITY>(map, value),
-                            run_length,
-                            NON_MOD && value == 1,
-                        );
-                    }
-                    1 => {
-                        write_run(dest, &mut x_pos, width, zero_mapped, 2, false);
-                    }
-                    _ => {
-                        return (x_pos, reader.byte_pos());
-                    }
-                }
-            } else {
-                write_run(dest, &mut x_pos, width, zero_mapped, 1, false);
+            if !decode_2bit_token::<false, NON_MOD, IDENTITY>(
+                &mut reader,
+                dest,
+                &mut x_pos,
+                map,
+                zero_mapped,
+            ) {
+                return (x_pos, reader.byte_pos());
             }
         }
 
@@ -226,65 +250,14 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
         if reader.bits_left() < 2 {
             break;
         }
-        let bits = reader.get_bits(2).unwrap_or(0) as usize;
-        if bits != 0 {
-            if !(NON_MOD && bits == 1) {
-                dest[x_pos] = map2::<IDENTITY>(map, bits);
-            }
-            x_pos += 1;
-            continue;
-        }
-
-        let flag = reader.get_bits(1).unwrap_or(0);
-        if flag == 1 {
-            let run_length = reader.get_bits(3).unwrap_or(0) as usize + 3;
-            let value = reader.get_bits(2).unwrap_or(0) as usize;
-            write_run(
-                dest,
-                &mut x_pos,
-                width,
-                map2::<IDENTITY>(map, value),
-                run_length,
-                NON_MOD && value == 1,
-            );
-        } else {
-            let flag2 = reader.get_bits(1).unwrap_or(0);
-            if flag2 == 0 {
-                match reader.get_bits(2).unwrap_or(0) {
-                    2 => {
-                        let run_length = reader.get_bits(4).unwrap_or(0) as usize + 12;
-                        let value = reader.get_bits(2).unwrap_or(0) as usize;
-                        write_run(
-                            dest,
-                            &mut x_pos,
-                            width,
-                            map2::<IDENTITY>(map, value),
-                            run_length,
-                            NON_MOD && value == 1,
-                        );
-                    }
-                    3 => {
-                        let run_length = reader.get_bits(8).unwrap_or(0) as usize + 29;
-                        let value = reader.get_bits(2).unwrap_or(0) as usize;
-                        write_run(
-                            dest,
-                            &mut x_pos,
-                            width,
-                            map2::<IDENTITY>(map, value),
-                            run_length,
-                            NON_MOD && value == 1,
-                        );
-                    }
-                    1 => {
-                        write_run(dest, &mut x_pos, width, zero_mapped, 2, false);
-                    }
-                    _ => {
-                        return (x_pos, reader.byte_pos());
-                    }
-                }
-            } else {
-                write_run(dest, &mut x_pos, width, zero_mapped, 1, false);
-            }
+        if !decode_2bit_token::<true, NON_MOD, IDENTITY>(
+            &mut reader,
+            dest,
+            &mut x_pos,
+            map,
+            zero_mapped,
+        ) {
+            return (x_pos, reader.byte_pos());
         }
     }
 
@@ -317,6 +290,79 @@ pub fn read_4bit_string(
 }
 
 #[inline(always)]
+fn decode_4bit_token<const CHECKED: bool, const NON_MOD: bool, const IDENTITY: bool>(
+    reader: &mut BitReader<'_>,
+    dest: &mut [u8],
+    x_pos: &mut usize,
+    map: &[u8; 16],
+    zero_mapped: u8,
+) -> bool {
+    let width = dest.len();
+    let map_val = |v: usize| if IDENTITY { v as u8 } else { map[v] };
+    let bits = reader.take::<CHECKED>(4) as usize;
+    if bits != 0 {
+        if !(NON_MOD && bits == 1) {
+            dest[*x_pos] = map_val(bits);
+        }
+        *x_pos += 1;
+        return true;
+    }
+
+    if reader.take::<CHECKED>(1) == 0 {
+        let run_length = reader.take::<CHECKED>(3) as usize;
+        if run_length == 0 {
+            return false;
+        }
+        write_run(dest, x_pos, width, zero_mapped, run_length + 2, false);
+    } else if reader.take::<CHECKED>(1) == 0 {
+        let run_length = reader.take::<CHECKED>(2) as usize + 4;
+        let value = reader.take::<CHECKED>(4) as usize;
+        write_run(
+            dest,
+            x_pos,
+            width,
+            map_val(value),
+            run_length,
+            NON_MOD && value == 1,
+        );
+    } else {
+        match reader.take::<CHECKED>(2) {
+            2 => {
+                let run_length = reader.take::<CHECKED>(4) as usize + 9;
+                let value = reader.take::<CHECKED>(4) as usize;
+                write_run(
+                    dest,
+                    x_pos,
+                    width,
+                    map_val(value),
+                    run_length,
+                    NON_MOD && value == 1,
+                );
+            }
+            3 => {
+                let run_length = reader.take::<CHECKED>(8) as usize + 25;
+                let value = reader.take::<CHECKED>(4) as usize;
+                write_run(
+                    dest,
+                    x_pos,
+                    width,
+                    map_val(value),
+                    run_length,
+                    NON_MOD && value == 1,
+                );
+            }
+            1 => {
+                write_run(dest, x_pos, width, zero_mapped, 2, false);
+            }
+            _ => {
+                write_run(dest, x_pos, width, zero_mapped, 1, false);
+            }
+        }
+    }
+    true
+}
+
+#[inline(always)]
 fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
     dest: &mut [u8],
     src: &[u8],
@@ -327,72 +373,16 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
     let mut reader = BitReader::new(src);
     let zero_mapped = if IDENTITY { 0 } else { map[0] };
 
-    #[inline(always)]
-    fn map4<const IDENTITY: bool>(map: &[u8; 16], v: usize) -> u8 {
-        if IDENTITY { v as u8 } else { map[v] }
-    }
-
     while x_pos < width {
         while x_pos < width && reader.bit_count >= MAX_4BIT_TOKEN_BITS {
-            let bits = reader.take_unchecked(4) as usize;
-            if bits != 0 {
-                if !(NON_MOD && bits == 1) {
-                    dest[x_pos] = map4::<IDENTITY>(map, bits);
-                }
-                x_pos += 1;
-                continue;
-            }
-
-            if reader.take_unchecked(1) == 0 {
-                let run_length = reader.take_unchecked(3) as usize;
-                if run_length == 0 {
-                    return (x_pos, reader.byte_pos());
-                }
-                write_run(dest, &mut x_pos, width, zero_mapped, run_length + 2, false);
-            } else if reader.take_unchecked(1) == 0 {
-                let run_length = reader.take_unchecked(2) as usize + 4;
-                let value = reader.take_unchecked(4) as usize;
-                write_run(
-                    dest,
-                    &mut x_pos,
-                    width,
-                    map4::<IDENTITY>(map, value),
-                    run_length,
-                    NON_MOD && value == 1,
-                );
-            } else {
-                match reader.take_unchecked(2) {
-                    2 => {
-                        let run_length = reader.take_unchecked(4) as usize + 9;
-                        let value = reader.take_unchecked(4) as usize;
-                        write_run(
-                            dest,
-                            &mut x_pos,
-                            width,
-                            map4::<IDENTITY>(map, value),
-                            run_length,
-                            NON_MOD && value == 1,
-                        );
-                    }
-                    3 => {
-                        let run_length = reader.take_unchecked(8) as usize + 25;
-                        let value = reader.take_unchecked(4) as usize;
-                        write_run(
-                            dest,
-                            &mut x_pos,
-                            width,
-                            map4::<IDENTITY>(map, value),
-                            run_length,
-                            NON_MOD && value == 1,
-                        );
-                    }
-                    1 => {
-                        write_run(dest, &mut x_pos, width, zero_mapped, 2, false);
-                    }
-                    _ => {
-                        write_run(dest, &mut x_pos, width, zero_mapped, 1, false);
-                    }
-                }
+            if !decode_4bit_token::<false, NON_MOD, IDENTITY>(
+                &mut reader,
+                dest,
+                &mut x_pos,
+                map,
+                zero_mapped,
+            ) {
+                return (x_pos, reader.byte_pos());
             }
         }
 
@@ -407,69 +397,14 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
         if reader.bits_left() < 4 {
             break;
         }
-        let bits = reader.get_bits(4).unwrap_or(0) as usize;
-        if bits != 0 {
-            if !(NON_MOD && bits == 1) {
-                dest[x_pos] = map4::<IDENTITY>(map, bits);
-            }
-            x_pos += 1;
-            continue;
-        }
-
-        let flag = reader.get_bits(1).unwrap_or(0);
-        if flag == 0 {
-            let run_length = reader.get_bits(3).unwrap_or(0) as usize;
-            if run_length == 0 {
-                return (x_pos, reader.byte_pos());
-            }
-            write_run(dest, &mut x_pos, width, zero_mapped, run_length + 2, false);
-        } else {
-            let flag2 = reader.get_bits(1).unwrap_or(0);
-            if flag2 == 0 {
-                let run_length = reader.get_bits(2).unwrap_or(0) as usize + 4;
-                let value = reader.get_bits(4).unwrap_or(0) as usize;
-                write_run(
-                    dest,
-                    &mut x_pos,
-                    width,
-                    map4::<IDENTITY>(map, value),
-                    run_length,
-                    NON_MOD && value == 1,
-                );
-            } else {
-                match reader.get_bits(2).unwrap_or(0) {
-                    2 => {
-                        let run_length = reader.get_bits(4).unwrap_or(0) as usize + 9;
-                        let value = reader.get_bits(4).unwrap_or(0) as usize;
-                        write_run(
-                            dest,
-                            &mut x_pos,
-                            width,
-                            map4::<IDENTITY>(map, value),
-                            run_length,
-                            NON_MOD && value == 1,
-                        );
-                    }
-                    3 => {
-                        let run_length = reader.get_bits(8).unwrap_or(0) as usize + 25;
-                        let value = reader.get_bits(4).unwrap_or(0) as usize;
-                        write_run(
-                            dest,
-                            &mut x_pos,
-                            width,
-                            map4::<IDENTITY>(map, value),
-                            run_length,
-                            NON_MOD && value == 1,
-                        );
-                    }
-                    1 => {
-                        write_run(dest, &mut x_pos, width, zero_mapped, 2, false);
-                    }
-                    _ => {
-                        write_run(dest, &mut x_pos, width, zero_mapped, 1, false);
-                    }
-                }
-            }
+        if !decode_4bit_token::<true, NON_MOD, IDENTITY>(
+            &mut reader,
+            dest,
+            &mut x_pos,
+            map,
+            zero_mapped,
+        ) {
+            return (x_pos, reader.byte_pos());
         }
     }
 

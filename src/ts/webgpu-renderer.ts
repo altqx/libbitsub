@@ -1,5 +1,14 @@
 /// <reference types="@webgpu/types" />
 
+import {
+  MAX_POOLED_SLOTS,
+  PremulScratch,
+  computeUvRegion,
+  createUvRegion,
+  nextPooledDim,
+  shouldShrinkPooledTexture,
+  unpremultiplyRgbaInPlace
+} from './gpu-shared'
 import type { SubtitleCompositionData } from './types'
 
 const VERTEX_SHADER = `
@@ -78,73 +87,7 @@ fn fragmentMain(input: FragmentInput) -> @location(0) vec4f {
 }
 `
 
-const MAX_POOLED_SLOTS = 8
-const SHRINK_MIN_PIXELS = 1024 * 1024
 const SUBTITLE_TEXTURE_FORMAT: GPUTextureFormat = 'rgba8unorm'
-const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
-
-function nextPooledDim(needed: number, maxDim = Number.POSITIVE_INFINITY): number {
-  let target: number
-  if (needed <= 64) target = 64
-  else if (needed <= 2048) {
-    let dim = 64
-    while (dim < needed) dim <<= 1
-    target = dim
-  } else {
-    target = (needed + 63) & ~63
-  }
-  return maxDim > 0 && Number.isFinite(maxDim) ? Math.max(needed, Math.min(maxDim, target)) : target
-}
-
-function premultiplyRgbaInto(src: Uint8ClampedArray, dst: Uint8Array): void {
-  const len = src.length
-  if (IS_LITTLE_ENDIAN && (src.byteOffset & 3) === 0 && (dst.byteOffset & 3) === 0) {
-    const pixelCount = len >>> 2
-    const src32 = new Uint32Array(src.buffer, src.byteOffset, pixelCount)
-    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, pixelCount)
-    for (let i = 0; i < pixelCount; i++) {
-      const px = src32[i]
-      const a = px >>> 24
-      if (a === 255) {
-        dst32[i] = px
-      } else if (a === 0) {
-        dst32[i] = 0
-      } else {
-        const r = (px & 0xff) * a + 128
-        const g = ((px >>> 8) & 0xff) * a + 128
-        const b = ((px >>> 16) & 0xff) * a + 128
-        const pr = (r + (r >>> 8)) >>> 8
-        const pg = (g + (g >>> 8)) >>> 8
-        const pb = (b + (b >>> 8)) >>> 8
-        dst32[i] = (pr | (pg << 8) | (pb << 16) | (a << 24)) >>> 0
-      }
-    }
-    return
-  }
-
-  for (let j = 0; j < len; j += 4) {
-    const a = src[j + 3]
-    if (a === 255) {
-      dst[j] = src[j]
-      dst[j + 1] = src[j + 1]
-      dst[j + 2] = src[j + 2]
-      dst[j + 3] = 255
-    } else if (a === 0) {
-      dst[j] = 0
-      dst[j + 1] = 0
-      dst[j + 2] = 0
-      dst[j + 3] = 0
-    } else {
-      const r = src[j] * a + 128
-      const g = src[j + 1] * a + 128
-      const b = src[j + 2] * a + 128
-      dst[j] = (r + (r >>> 8)) >>> 8
-      dst[j + 1] = (g + (g >>> 8)) >>> 8
-      dst[j + 2] = (b + (b >>> 8)) >>> 8
-      dst[j + 3] = a
-    }
-  }
-}
 
 interface TextureInfo {
   texture: GPUTexture
@@ -183,7 +126,8 @@ export class WebGPURenderer {
 
   private readonly uniformScratch = new Float32Array(4)
   private readonly quadDataScratch = new Float32Array(12)
-  private premulScratch: Uint8Array | null = null
+  private readonly premulScratch = new PremulScratch()
+  private readonly uvScratch = createUvRegion()
   private _copyExternalImageSupported = false
   private _maxTextureDimension2D = Number.POSITIVE_INFINITY
 
@@ -466,9 +410,7 @@ export class WebGPURenderer {
         existing.capacityWidth >= width &&
         existing.capacityHeight >= height &&
         (!wantCopyExternalImage || existing.hasRenderAttachment)
-      const existingPixels = existing.capacityWidth * existing.capacityHeight
-      const neededPixels = width * height
-      shrink = existingPixels > SHRINK_MIN_PIXELS && existingPixels > neededPixels * 4
+      shrink = shouldShrinkPooledTexture(existing.capacityWidth, existing.capacityHeight, width, height)
       if (fits && !shrink) {
         return existing
       }
@@ -495,15 +437,6 @@ export class WebGPURenderer {
       this.quadDataBuffers[index] = buffer
     }
     return buffer
-  }
-
-  private getPremulScratch(byteLength: number): Uint8Array {
-    if (!this.premulScratch || this.premulScratch.byteLength < byteLength) {
-      this.premulScratch = new Uint8Array(byteLength)
-    }
-    return this.premulScratch.byteLength === byteLength
-      ? this.premulScratch
-      : this.premulScratch.subarray(0, byteLength)
   }
 
   render(
@@ -583,11 +516,10 @@ export class WebGPURenderer {
         }
 
         if (!uploadedViaExternal) {
-          const uploadData = this.getPremulScratch(data.length)
-          premultiplyRgbaInto(data, uploadData)
+          const uploadData = this.premulScratch.premultiply(data)
           this.device.queue.writeTexture(
             { texture: texInfo.texture },
-            uploadData as Uint8Array<ArrayBuffer>,
+            uploadData,
             { bytesPerRow: width * 4 },
             { width, height }
           )
@@ -603,26 +535,21 @@ export class WebGPURenderer {
       const adjustedX = x * scaleX + shiftX
       const adjustedY = y * scaleY + shiftY
 
-      const invCapW = 1 / texInfo.capacityWidth
-      const invCapH = 1 / texInfo.capacityHeight
-      const minU = 0.5 * invCapW
-      const minV = 0.5 * invCapH
-      const maxU = Math.max(minU, (width - 0.5) * invCapW)
-      const maxV = Math.max(minV, (height - 0.5) * invCapH)
+      const uv = computeUvRegion(width, height, texInfo.capacityWidth, texInfo.capacityHeight, this.uvScratch)
 
       const quadData = this.quadDataScratch
       quadData[0] = adjustedX
       quadData[1] = adjustedY
       quadData[2] = scaledWidth
       quadData[3] = scaledHeight
-      quadData[4] = width * invCapW
-      quadData[5] = height * invCapH
+      quadData[4] = uv.scaleU
+      quadData[5] = uv.scaleV
       quadData[6] = 0
       quadData[7] = 0
-      quadData[8] = minU
-      quadData[9] = minV
-      quadData[10] = maxU
-      quadData[11] = maxV
+      quadData[8] = uv.minU
+      quadData[9] = uv.minV
+      quadData[10] = uv.maxU
+      quadData[11] = uv.maxV
 
       this.device.queue.writeBuffer(quadBuffer, 0, quadData)
 
@@ -726,27 +653,19 @@ export class WebGPURenderer {
         for (let x = 0; x < width; x += 1) {
           const src = srcRow + x * 4
           const dst = (y * width + x) * 4
-          let r = packed[src]!
-          let g = packed[src + 1]!
-          let b = packed[src + 2]!
-          const a = packed[src + 3]!
           if (isBgra) {
-            const tmp = r
-            r = b
-            b = tmp
+            data[dst] = packed[src + 2]!
+            data[dst + 1] = packed[src + 1]!
+            data[dst + 2] = packed[src]!
+          } else {
+            data[dst] = packed[src]!
+            data[dst + 1] = packed[src + 1]!
+            data[dst + 2] = packed[src + 2]!
           }
-          if (a > 0 && a < 255) {
-            const inv = 255 / a
-            r = Math.min(255, Math.round(r * inv))
-            g = Math.min(255, Math.round(g * inv))
-            b = Math.min(255, Math.round(b * inv))
-          }
-          data[dst] = r
-          data[dst + 1] = g
-          data[dst + 2] = b
-          data[dst + 3] = a
+          data[dst + 3] = packed[src + 3]!
         }
       }
+      unpremultiplyRgbaInPlace(data)
 
       return { data, width, height }
     } finally {
@@ -770,7 +689,7 @@ export class WebGPURenderer {
     this.pipeline = null
     this.sampler = null
     this.bindGroupLayout = null
-    this.premulScratch = null
+    this.premulScratch.reset()
     this.device = null
     this.context = null
     this._initialized = false

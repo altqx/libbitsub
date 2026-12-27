@@ -177,7 +177,7 @@ fn build_owned_packet(
     }
 }
 
-fn encode_ebml_vint(value: u64) -> Vec<u8> {
+pub(crate) fn encode_ebml_vint(value: u64) -> Vec<u8> {
     for width in 1..=8 {
         let max_value = if width == 8 {
             u64::MAX >> 8
@@ -198,7 +198,7 @@ fn encode_ebml_vint(value: u64) -> Vec<u8> {
     panic!("value too large for EBML vint");
 }
 
-fn encode_element_id(id: u32) -> Vec<u8> {
+pub(crate) fn encode_element_id(id: u32) -> Vec<u8> {
     if id > 0x00ff_ffff {
         vec![
             ((id >> 24) & 0xff) as u8,
@@ -219,7 +219,7 @@ fn encode_element_id(id: u32) -> Vec<u8> {
     }
 }
 
-fn ebml_element(id: u32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn ebml_element(id: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = encode_element_id(id);
     out.extend_from_slice(&encode_ebml_vint(payload.len() as u64));
     out.extend_from_slice(payload);

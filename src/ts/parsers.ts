@@ -27,20 +27,19 @@ import {
   warningFromRenderIssue
 } from './diagnostics'
 import { renderFrameData } from './frame-export'
-import { initWasm } from './wasm'
-import { getWasm } from './wasm'
-import { detectSubtitleFormat, FrameCache, getSubtitleBounds, isMksSource, spliceTimestamps } from './utils'
-
-function rgbaToImageData(rgba: Uint8Array, width: number, height: number): ImageData {
-  if (rgba.buffer instanceof ArrayBuffer) {
-    return new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength), width, height)
-  }
-  const copy = new Uint8ClampedArray(rgba.byteLength)
-  copy.set(rgba)
-  return new ImageData(copy, width, height)
-}
+import { getWasm, initWasm } from './wasm'
+import {
+  detectSubtitleFormat,
+  FrameCache,
+  getSubtitleBounds,
+  isMksSource,
+  spliceTimestamps,
+  toClampedView
+} from './utils'
 
 const CUE_METADATA_CACHE_LIMIT = 256
+const DEFAULT_PARSER_FRAME_CACHE_LIMIT = 24
+const DEFAULT_PARSER_FRAME_CACHE_BYTES = 64 * 1024 * 1024
 
 function freeWasmHandle(handle: { free?: () => void } | null | undefined): void {
   if (handle && typeof handle.free === 'function') {
@@ -120,8 +119,66 @@ function resolveCueMetadataArgs(optionsOrFrame?: SubtitleCueMetadataOptions | Su
   }
 }
 
-const DEFAULT_PARSER_FRAME_CACHE_LIMIT = 24
-const DEFAULT_PARSER_FRAME_CACHE_BYTES = 64 * 1024 * 1024
+interface CompositionFrameSource {
+  getCompositionWidth(index: number): number
+  getCompositionHeight(index: number): number
+  getCompositionX(index: number): number
+  getCompositionY(index: number): number
+  getCompositionRgba(index: number): Uint8Array
+  free?: () => void
+}
+
+function convertCompositionFrame(
+  source: CompositionFrameSource,
+  screenWidth: number,
+  screenHeight: number,
+  count: number,
+  options: {
+    format: SubtitleFormatName | undefined
+    invalidDimensionsMessage: string
+    warnOnZeroDimensions: boolean
+    emitWarning: (warning: SubtitleDiagnosticWarning) => void
+  }
+): SubtitleData {
+  try {
+    const compositionData: SubtitleCompositionData[] = []
+
+    for (let i = 0; i < count; i++) {
+      const width = source.getCompositionWidth(i)
+      const height = source.getCompositionHeight(i)
+      const rgba = source.getCompositionRgba(i)
+      const expectedLength = width * height * 4
+
+      if (width > 0 && height > 0 && rgba.length === expectedLength) {
+        compositionData.push({
+          pixelData: new ImageData(toClampedView(rgba), width, height),
+          x: source.getCompositionX(i),
+          y: source.getCompositionY(i)
+        })
+      } else if (options.warnOnZeroDimensions || (width > 0 && height > 0)) {
+        options.emitWarning(
+          createSubtitleWarning('INVALID_FRAME_DATA', options.invalidDimensionsMessage, {
+            format: options.format,
+            details: {
+              expectedLength,
+              actualLength: rgba.length,
+              width,
+              height
+            }
+          })
+        )
+      }
+    }
+
+    return {
+      width: screenWidth,
+      height: screenHeight,
+      compositionData
+    }
+  } finally {
+    freeWasmHandle(source)
+  }
+}
 
 interface CachedTimestampInterval {
   index: number
@@ -203,41 +260,273 @@ class ParserFrameCache {
   }
 }
 
-/**
- * Low-level PGS subtitle parser using WASM.
- * Use this for programmatic access to PGS data without video integration.
- */
-export class PgsParser {
-  private parser: WasmPgsParser | null = null
-  private timestamps: Float64Array = new Float64Array(0)
+export interface WasmSubtitleHandle<TFrame> {
+  readonly count: number
+  readonly lastRenderIssue: string
+  findIndexAtTimestamp(timeMs: number): number
+  getCueStartTime(index: number): number
+  getCueEndTime(index: number): number
+  renderAtIndex(index: number): TFrame | undefined
+  clearCache(): void
+  free(): void
+}
+
+export abstract class BaseSubtitleParser<THandle extends WasmSubtitleHandle<TFrame>, TFrame> {
+  protected timestamps: Float64Array = new Float64Array(0)
+  protected cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
   private frameCache = new ParserFrameCache()
-  private cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
   private lastTimestampInterval: CachedTimestampInterval | null = null
   private lastCachedRenderIssue: string | null | undefined = undefined
   private readonly debug: boolean
   private readonly onWarning?: (warning: SubtitleDiagnosticWarning) => void
 
   constructor(options: SubtitleDiagnosticsOptions = {}) {
-    const wasm = getWasm()
-    this.parser = new wasm.PgsParser()
     this.debug = Boolean(options.debug)
     this.onWarning = options.onWarning
   }
 
-  private invalidateRenderCaches(): void {
+  protected abstract getHandle(): THandle | null
+  protected abstract clearHandle(): void
+  protected abstract getDiagnosticFormat(): SubtitleFormatName | undefined
+  protected abstract convertWasmFrame(frame: TFrame): SubtitleData
+  protected abstract buildCueMetadata(
+    handle: THandle,
+    index: number,
+    startTime: number,
+    endTime: number,
+    frame: SubtitleData | undefined,
+    includeBounds: boolean
+  ): SubtitleCueMetadata
+
+  protected canReadCueMetadata(): boolean {
+    return true
+  }
+
+  protected shouldCacheRenderMiss(_issue: string | null): boolean {
+    return true
+  }
+
+  protected getIntervalEndMs(index: number, handle: THandle): number {
+    return handle.getCueEndTime(index)
+  }
+
+  protected getNextTimestampOrInfinity(index: number): number {
+    return index + 1 < this.timestamps.length ? this.timestamps[index + 1] : Number.POSITIVE_INFINITY
+  }
+
+  protected invalidateRenderCaches(): void {
     this.frameCache.clear()
     this.lastTimestampInterval = null
     this.lastCachedRenderIssue = undefined
   }
 
-  private invalidateCaches(): void {
+  protected invalidateCaches(): void {
     this.invalidateRenderCaches()
     this.cueMetadataCache.clear()
   }
 
-  private readWasmLastRenderIssue(): string | null {
-    const issue = this.parser?.lastRenderIssue?.trim()
+  protected invalidateSparseRangeCache(predicate: (index: number, frame: SubtitleData | null) => boolean): void {
+    this.frameCache.deleteWhere((index, frame) => predicate(index, frame))
+    this.cueMetadataCache.clear()
+    this.lastTimestampInterval = null
+    this.lastCachedRenderIssue = undefined
+  }
+
+  protected readWasmLastRenderIssue(): string | null {
+    const issue = this.getHandle()?.lastRenderIssue?.trim()
     return issue ? issue : null
+  }
+
+  /**
+   * Get all timestamps in milliseconds.
+   */
+  getTimestamps(): Float64Array {
+    return this.timestamps
+  }
+
+  /**
+   * Get the number of subtitle entries.
+   */
+  get count(): number {
+    return this.getHandle()?.count ?? 0
+  }
+
+  /**
+   * Find the subtitle index for a given timestamp in seconds.
+   */
+  findIndexAtTimestamp(timeSeconds: number): number {
+    const handle = this.getHandle()
+    if (!handle) return -1
+    const timeMs = timeSeconds * 1000
+    const cached = this.lastTimestampInterval
+    if (cached && timeMs >= cached.startMs && timeMs < cached.endMs) {
+      return cached.index
+    }
+
+    const index = handle.findIndexAtTimestamp(timeMs)
+    if (index >= 0 && index < this.timestamps.length) {
+      const startMs = this.timestamps[index]
+      const endMs = this.getIntervalEndMs(index, handle)
+      this.lastTimestampInterval = startMs >= 0 && startMs < endMs ? { index, startMs, endMs } : null
+    } else {
+      this.lastTimestampInterval = null
+    }
+    return index
+  }
+
+  /**
+   * Get the cue end time in milliseconds without decoding pixels.
+   */
+  getCueEndTime(index: number): number {
+    const handle = this.getHandle()
+    if (!handle || index < 0 || index >= this.count) return -1
+    return handle.getCueEndTime(index)
+  }
+
+  renderAtIndex(index: number): SubtitleData | undefined {
+    const handle = this.getHandle()
+    if (!handle) return undefined
+
+    const cached = this.frameCache.get(index)
+    if (cached.hit) {
+      this.lastCachedRenderIssue = cached.issue
+      return cached.frame
+    }
+
+    this.lastCachedRenderIssue = undefined
+    const frame = handle.renderAtIndex(index)
+    if (!frame) {
+      const issue = this.readWasmLastRenderIssue()
+      const warning = warningFromRenderIssue(issue, {
+        format: this.getDiagnosticFormat(),
+        cueIndex: index
+      })
+      if (warning) this.emitWarning(warning)
+      if (this.shouldCacheRenderMiss(issue)) {
+        this.frameCache.set(index, undefined, issue)
+      }
+      return undefined
+    }
+
+    const converted = this.convertWasmFrame(frame)
+    const issue = this.readWasmLastRenderIssue()
+    this.frameCache.set(index, converted, issue)
+    return converted
+  }
+
+  getLastRenderIssue(): string | null {
+    if (this.lastCachedRenderIssue !== undefined) {
+      return this.lastCachedRenderIssue
+    }
+    return this.readWasmLastRenderIssue()
+  }
+
+  getCueMetadata(
+    index: number,
+    optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null
+  ): SubtitleCueMetadata | null {
+    const handle = this.getHandle()
+    if (!handle || !this.canReadCueMetadata() || index < 0 || index >= this.count) return null
+    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
+    if (cached !== undefined) return cached
+
+    const { includeBounds, hasExplicitFrame, explicitFrame } = resolveCueMetadataArgs(optionsOrFrame)
+    const startTime = index < this.timestamps.length ? this.timestamps[index] : handle.getCueStartTime(index)
+    const endTime = this.getCueEndTime(index)
+    const cachedFrame = hasExplicitFrame ? undefined : this.frameCache.peek(index)
+    const frame = hasExplicitFrame
+      ? (explicitFrame ?? undefined)
+      : includeBounds
+        ? this.renderAtIndex(index)
+        : (cachedFrame ?? undefined)
+
+    const cueMetadata = this.buildCueMetadata(handle, index, startTime, endTime, frame, includeBounds)
+
+    if (hasExplicitFrame || includeBounds || cachedFrame !== undefined) {
+      setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
+    }
+    return cueMetadata
+  }
+
+  /**
+   * Render subtitle at the given timestamp in seconds.
+   */
+  renderAtTimestamp(timeSeconds: number): SubtitleData | undefined {
+    const index = this.findIndexAtTimestamp(timeSeconds)
+    if (index < 0) return undefined
+    return this.renderAtIndex(index)
+  }
+
+  /**
+   * Render flattened frame pixels at the given index.
+   */
+  renderFrameDataAtIndex(
+    index: number,
+    options: SubtitleFrameRenderOptions = {}
+  ): SubtitleRenderedFrameData | undefined {
+    const frame = this.renderAtIndex(index)
+    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
+  }
+
+  /**
+   * Render flattened frame pixels at the given timestamp in seconds.
+   */
+  renderFrameDataAtTimestamp(
+    timeSeconds: number,
+    options: SubtitleFrameRenderOptions = {}
+  ): SubtitleRenderedFrameData | undefined {
+    const frame = this.renderAtTimestamp(timeSeconds)
+    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
+  }
+
+  clearCache(): void {
+    this.getHandle()?.clearCache()
+    this.invalidateCaches()
+  }
+
+  dispose(): void {
+    this.getHandle()?.free()
+    this.clearHandle()
+    this.timestamps = new Float64Array(0)
+    this.invalidateCaches()
+  }
+
+  protected emitWarning(warning: SubtitleDiagnosticWarning): void {
+    this.onWarning?.(warning)
+
+    if (this.debug && !this.onWarning) {
+      console.warn(formatSubtitleWarningForConsole(warning), warning.details ?? {})
+    }
+  }
+}
+
+/**
+ * Low-level PGS subtitle parser using WASM.
+ * Use this for programmatic access to PGS data without video integration.
+ */
+export class PgsParser extends BaseSubtitleParser<WasmPgsParser, SubtitleFrame> {
+  private parser: WasmPgsParser | null = null
+
+  constructor(options: SubtitleDiagnosticsOptions = {}) {
+    super(options)
+    const wasm = getWasm()
+    this.parser = new wasm.PgsParser()
+  }
+
+  protected getHandle(): WasmPgsParser | null {
+    return this.parser
+  }
+
+  protected clearHandle(): void {
+    this.parser = null
+  }
+
+  protected getDiagnosticFormat(): SubtitleFormatName {
+    return 'pgs'
+  }
+
+  protected override getIntervalEndMs(index: number): number {
+    return this.getNextTimestampOrInfinity(index)
   }
 
   load(data: Uint8Array): number {
@@ -296,82 +585,6 @@ export class PgsParser {
     return this.parser?.pendingLen ?? 0
   }
 
-  /**
-   * Get all timestamps in milliseconds.
-   */
-  getTimestamps(): Float64Array {
-    return this.timestamps
-  }
-
-  /**
-   * Get the number of display sets.
-   */
-  get count(): number {
-    return this.parser?.count ?? 0
-  }
-
-  /**
-   * Find the display set index for a given timestamp in seconds.
-   */
-  findIndexAtTimestamp(timeSeconds: number): number {
-    if (!this.parser) return -1
-    const timeMs = timeSeconds * 1000
-    const cached = this.lastTimestampInterval
-    if (cached && timeMs >= cached.startMs && timeMs < cached.endMs) {
-      return cached.index
-    }
-
-    const index = this.parser.findIndexAtTimestamp(timeMs)
-    if (index >= 0 && index < this.timestamps.length) {
-      const startMs = this.timestamps[index]
-      const endMs = index + 1 < this.timestamps.length ? this.timestamps[index + 1] : Number.POSITIVE_INFINITY
-      this.lastTimestampInterval = startMs >= 0 && startMs < endMs ? { index, startMs, endMs } : null
-    } else {
-      this.lastTimestampInterval = null
-    }
-    return index
-  }
-
-  /**
-   * Get the cue end time in milliseconds without decoding pixels.
-   */
-  getCueEndTime(index: number): number {
-    if (!this.parser || index < 0 || index >= this.count) return -1
-    return this.parser.getCueEndTime(index)
-  }
-
-  renderAtIndex(index: number): SubtitleData | undefined {
-    if (!this.parser) return undefined
-
-    const cached = this.frameCache.get(index)
-    if (cached.hit) {
-      this.lastCachedRenderIssue = cached.issue
-      return cached.frame
-    }
-
-    this.lastCachedRenderIssue = undefined
-    const frame = this.parser.renderAtIndex(index)
-    if (!frame) {
-      const issue = this.readWasmLastRenderIssue()
-      const warning = warningFromRenderIssue(issue, { format: 'pgs', cueIndex: index })
-      if (warning) this.emitWarning(warning)
-      this.frameCache.set(index, undefined, issue)
-      return undefined
-    }
-
-    const converted = this.convertFrame(frame)
-    const issue = this.readWasmLastRenderIssue()
-    this.frameCache.set(index, converted, issue)
-    return converted
-  }
-
-  getLastRenderIssue(): string | null {
-    if (this.lastCachedRenderIssue !== undefined) {
-      return this.lastCachedRenderIssue
-    }
-    return this.readWasmLastRenderIssue()
-  }
-
   getMetadata(): SubtitleParserMetadata {
     return {
       format: 'pgs',
@@ -381,140 +594,39 @@ export class PgsParser {
     }
   }
 
-  getCueMetadata(
+  protected buildCueMetadata(
+    parser: WasmPgsParser,
     index: number,
-    optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null
-  ): SubtitleCueMetadata | null {
-    if (!this.parser || index < 0 || index >= this.count) return null
-    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
-    if (cached !== undefined) return cached
-
-    const { includeBounds, hasExplicitFrame, explicitFrame } = resolveCueMetadataArgs(optionsOrFrame)
-    const startTime = index < this.timestamps.length ? this.timestamps[index] : this.parser.getCueStartTime(index)
-    const endTime = this.parser.getCueEndTime(index)
-    const cachedFrame = hasExplicitFrame ? undefined : this.frameCache.peek(index)
-    const frame = hasExplicitFrame
-      ? (explicitFrame ?? undefined)
-      : includeBounds
-        ? this.renderAtIndex(index)
-        : (cachedFrame ?? undefined)
-
-    const cueMetadata: SubtitleCueMetadata = {
+    startTime: number,
+    endTime: number,
+    frame: SubtitleData | undefined
+  ): SubtitleCueMetadata {
+    return {
       index,
       format: 'pgs',
       startTime,
       endTime,
       duration: Math.max(0, endTime - startTime),
-      screenWidth: this.parser.screenWidth,
-      screenHeight: this.parser.screenHeight,
+      screenWidth: parser.screenWidth,
+      screenHeight: parser.screenHeight,
       bounds: frame ? getSubtitleBounds(frame) : null,
-      compositionCount: this.parser.getCueCompositionCount(index),
-      paletteId: this.parser.getCuePaletteId(index),
-      compositionState: this.parser.getCueCompositionState(index)
+      compositionCount: parser.getCueCompositionCount(index),
+      paletteId: parser.getCuePaletteId(index),
+      compositionState: parser.getCueCompositionState(index)
     }
-
-    if (hasExplicitFrame || includeBounds || cachedFrame !== undefined) {
-      setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
-    }
-    return cueMetadata
   }
 
-  /**
-   * Render subtitle at the given timestamp in seconds.
-   */
-  renderAtTimestamp(timeSeconds: number): SubtitleData | undefined {
-    const index = this.findIndexAtTimestamp(timeSeconds)
-    if (index < 0) return undefined
-    return this.renderAtIndex(index)
-  }
-
-  /**
-   * Render flattened frame pixels at the given index.
-   */
-  renderFrameDataAtIndex(
-    index: number,
-    options: SubtitleFrameRenderOptions = {}
-  ): SubtitleRenderedFrameData | undefined {
-    const frame = this.renderAtIndex(index)
-    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
-  }
-
-  /**
-   * Render flattened frame pixels at the given timestamp in seconds.
-   */
-  renderFrameDataAtTimestamp(
-    timeSeconds: number,
-    options: SubtitleFrameRenderOptions = {}
-  ): SubtitleRenderedFrameData | undefined {
-    const frame = this.renderAtTimestamp(timeSeconds)
-    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
+  protected convertWasmFrame(frame: SubtitleFrame): SubtitleData {
+    return this.convertFrame(frame)
   }
 
   private convertFrame(frame: SubtitleFrame): SubtitleData {
-    try {
-      const compositionData: SubtitleCompositionData[] = []
-      const count = frame.getCompositionCount()
-
-      for (let i = 0; i < count; i++) {
-        const width = frame.getCompositionWidth(i)
-        const height = frame.getCompositionHeight(i)
-        const rgba = frame.getCompositionRgba(i)
-        const expectedLength = width * height * 4
-
-        if (rgba.length !== expectedLength || width === 0 || height === 0) {
-          this.emitWarning(
-            createSubtitleWarning(
-              'INVALID_FRAME_DATA',
-              'Invalid PGS composition buffer dimensions during frame conversion.',
-              {
-                format: 'pgs',
-                details: {
-                  expectedLength,
-                  actualLength: rgba.length,
-                  width,
-                  height
-                }
-              }
-            )
-          )
-          continue
-        }
-
-        compositionData.push({
-          pixelData: rgbaToImageData(rgba, width, height),
-          x: frame.getCompositionX(i),
-          y: frame.getCompositionY(i)
-        })
-      }
-
-      return {
-        width: frame.width,
-        height: frame.height,
-        compositionData
-      }
-    } finally {
-      freeWasmHandle(frame)
-    }
-  }
-
-  clearCache(): void {
-    this.parser?.clearCache()
-    this.invalidateCaches()
-  }
-
-  dispose(): void {
-    this.parser?.free()
-    this.parser = null
-    this.timestamps = new Float64Array(0)
-    this.invalidateCaches()
-  }
-
-  private emitWarning(warning: SubtitleDiagnosticWarning): void {
-    this.onWarning?.(warning)
-
-    if (this.debug && !this.onWarning) {
-      console.warn(formatSubtitleWarningForConsole(warning), warning.details ?? {})
-    }
+    return convertCompositionFrame(frame, frame.width, frame.height, frame.getCompositionCount(), {
+      format: 'pgs',
+      invalidDimensionsMessage: 'Invalid PGS composition buffer dimensions during frame conversion.',
+      warnOnZeroDimensions: true,
+      emitWarning: (warning) => this.emitWarning(warning)
+    })
   }
 }
 
@@ -522,38 +634,30 @@ export class PgsParser {
  * Low-level DVB subtitle parser using WASM.
  * Use this for programmatic access to DVB data without video integration.
  */
-export class DvbParser {
+export class DvbParser extends BaseSubtitleParser<WasmDvbParser, SubtitleFrame> {
   private parser: WasmDvbParser | null = null
-  private timestamps: Float64Array = new Float64Array(0)
   private endTimestamps: Float64Array = new Float64Array(0)
-  private frameCache = new ParserFrameCache()
-  private cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
-  private lastTimestampInterval: CachedTimestampInterval | null = null
-  private lastCachedRenderIssue: string | null | undefined = undefined
-  private readonly debug: boolean
-  private readonly onWarning?: (warning: SubtitleDiagnosticWarning) => void
 
   constructor(options: SubtitleDiagnosticsOptions = {}) {
+    super(options)
     const wasm = getWasm()
     this.parser = new wasm.DvbParser()
-    this.debug = Boolean(options.debug)
-    this.onWarning = options.onWarning
   }
 
-  private invalidateRenderCaches(): void {
-    this.frameCache.clear()
-    this.lastTimestampInterval = null
-    this.lastCachedRenderIssue = undefined
+  protected getHandle(): WasmDvbParser | null {
+    return this.parser
   }
 
-  private invalidateCaches(): void {
-    this.invalidateRenderCaches()
-    this.cueMetadataCache.clear()
+  protected clearHandle(): void {
+    this.parser = null
   }
 
-  private readWasmLastRenderIssue(): string | null {
-    const issue = this.parser?.lastRenderIssue?.trim()
-    return issue ? issue : null
+  protected getDiagnosticFormat(): SubtitleFormatName {
+    return 'dvb'
+  }
+
+  protected override getIntervalEndMs(index: number, parser: WasmDvbParser): number {
+    return index < this.endTimestamps.length ? this.endTimestamps[index] : parser.getCueEndTime(index)
   }
 
   load(data: Uint8Array): number {
@@ -616,72 +720,13 @@ export class DvbParser {
     return this.parser?.pendingLen ?? 0
   }
 
-  getTimestamps(): Float64Array {
-    return this.timestamps
-  }
-
   getEndTimestamps(): Float64Array {
     return this.endTimestamps
   }
 
-  get count(): number {
-    return this.parser?.count ?? 0
-  }
-
-  findIndexAtTimestamp(timeSeconds: number): number {
-    if (!this.parser) return -1
-    const timeMs = timeSeconds * 1000
-    const cached = this.lastTimestampInterval
-    if (cached && timeMs >= cached.startMs && timeMs < cached.endMs) {
-      return cached.index
-    }
-
-    const index = this.parser.findIndexAtTimestamp(timeMs)
-    if (index >= 0 && index < this.timestamps.length) {
-      const startMs = this.timestamps[index]
-      const endMs = index < this.endTimestamps.length ? this.endTimestamps[index] : this.parser.getCueEndTime(index)
-      this.lastTimestampInterval = startMs >= 0 && startMs < endMs ? { index, startMs, endMs } : null
-    } else {
-      this.lastTimestampInterval = null
-    }
-    return index
-  }
-
-  getCueEndTime(index: number): number {
+  override getCueEndTime(index: number): number {
     if (!this.parser || index < 0 || index >= this.count) return -1
     return index < this.endTimestamps.length ? this.endTimestamps[index] : this.parser.getCueEndTime(index)
-  }
-
-  renderAtIndex(index: number): SubtitleData | undefined {
-    if (!this.parser) return undefined
-
-    const cached = this.frameCache.get(index)
-    if (cached.hit) {
-      this.lastCachedRenderIssue = cached.issue
-      return cached.frame
-    }
-
-    this.lastCachedRenderIssue = undefined
-    const frame = this.parser.renderAtIndex(index)
-    if (!frame) {
-      const issue = this.readWasmLastRenderIssue()
-      const warning = warningFromRenderIssue(issue, { format: 'dvb', cueIndex: index })
-      if (warning) this.emitWarning(warning)
-      this.frameCache.set(index, undefined, issue)
-      return undefined
-    }
-
-    const converted = this.convertFrame(frame)
-    const issue = this.readWasmLastRenderIssue()
-    this.frameCache.set(index, converted, issue)
-    return converted
-  }
-
-  getLastRenderIssue(): string | null {
-    if (this.lastCachedRenderIssue !== undefined) {
-      return this.lastCachedRenderIssue
-    }
-    return this.readWasmLastRenderIssue()
   }
 
   getMetadata(): SubtitleParserMetadata {
@@ -693,131 +738,43 @@ export class DvbParser {
     }
   }
 
-  getCueMetadata(
+  protected buildCueMetadata(
+    parser: WasmDvbParser,
     index: number,
-    optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null
-  ): SubtitleCueMetadata | null {
-    if (!this.parser || index < 0 || index >= this.count) return null
-    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
-    if (cached !== undefined) return cached
-
-    const { includeBounds, hasExplicitFrame, explicitFrame } = resolveCueMetadataArgs(optionsOrFrame)
-    const startTime = index < this.timestamps.length ? this.timestamps[index] : this.parser.getCueStartTime(index)
-    const endTime = this.getCueEndTime(index)
-    const cachedFrame = hasExplicitFrame ? undefined : this.frameCache.peek(index)
-    const frame = hasExplicitFrame
-      ? (explicitFrame ?? undefined)
-      : includeBounds
-        ? this.renderAtIndex(index)
-        : (cachedFrame ?? undefined)
-
-    const cueMetadata: SubtitleCueMetadata = {
+    startTime: number,
+    endTime: number,
+    frame: SubtitleData | undefined
+  ): SubtitleCueMetadata {
+    return {
       index,
       format: 'dvb',
       startTime,
       endTime,
       duration: Math.max(0, endTime - startTime),
-      screenWidth: this.parser.screenWidth,
-      screenHeight: this.parser.screenHeight,
+      screenWidth: parser.screenWidth,
+      screenHeight: parser.screenHeight,
       bounds: frame ? getSubtitleBounds(frame) : null,
-      compositionCount: this.parser.getCueCompositionCount(index),
-      compositionState: this.parser.getCuePageState(index)
+      compositionCount: parser.getCueCompositionCount(index),
+      compositionState: parser.getCuePageState(index)
     }
-
-    if (hasExplicitFrame || includeBounds || cachedFrame !== undefined) {
-      setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
-    }
-    return cueMetadata
   }
 
-  renderAtTimestamp(timeSeconds: number): SubtitleData | undefined {
-    const index = this.findIndexAtTimestamp(timeSeconds)
-    if (index < 0) return undefined
-    return this.renderAtIndex(index)
-  }
-
-  renderFrameDataAtIndex(
-    index: number,
-    options: SubtitleFrameRenderOptions = {}
-  ): SubtitleRenderedFrameData | undefined {
-    const frame = this.renderAtIndex(index)
-    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
-  }
-
-  renderFrameDataAtTimestamp(
-    timeSeconds: number,
-    options: SubtitleFrameRenderOptions = {}
-  ): SubtitleRenderedFrameData | undefined {
-    const frame = this.renderAtTimestamp(timeSeconds)
-    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
+  protected convertWasmFrame(frame: SubtitleFrame): SubtitleData {
+    return this.convertFrame(frame)
   }
 
   private convertFrame(frame: SubtitleFrame): SubtitleData {
-    try {
-      const compositionData: SubtitleCompositionData[] = []
-      const count = frame.getCompositionCount()
-
-      for (let i = 0; i < count; i++) {
-        const width = frame.getCompositionWidth(i)
-        const height = frame.getCompositionHeight(i)
-        const rgba = frame.getCompositionRgba(i)
-        const expectedLength = width * height * 4
-
-        if (rgba.length !== expectedLength || width === 0 || height === 0) {
-          this.emitWarning(
-            createSubtitleWarning(
-              'INVALID_FRAME_DATA',
-              'Invalid DVB composition buffer dimensions during frame conversion.',
-              {
-                format: 'dvb',
-                details: {
-                  expectedLength,
-                  actualLength: rgba.length,
-                  width,
-                  height
-                }
-              }
-            )
-          )
-          continue
-        }
-
-        compositionData.push({
-          pixelData: rgbaToImageData(rgba, width, height),
-          x: frame.getCompositionX(i),
-          y: frame.getCompositionY(i)
-        })
-      }
-
-      return {
-        width: frame.width,
-        height: frame.height,
-        compositionData
-      }
-    } finally {
-      freeWasmHandle(frame)
-    }
+    return convertCompositionFrame(frame, frame.width, frame.height, frame.getCompositionCount(), {
+      format: 'dvb',
+      invalidDimensionsMessage: 'Invalid DVB composition buffer dimensions during frame conversion.',
+      warnOnZeroDimensions: true,
+      emitWarning: (warning) => this.emitWarning(warning)
+    })
   }
 
-  clearCache(): void {
-    this.parser?.clearCache()
-    this.invalidateCaches()
-  }
-
-  dispose(): void {
-    this.parser?.free()
-    this.parser = null
-    this.timestamps = new Float64Array(0)
+  override dispose(): void {
+    super.dispose()
     this.endTimestamps = new Float64Array(0)
-    this.invalidateCaches()
-  }
-
-  private emitWarning(warning: SubtitleDiagnosticWarning): void {
-    this.onWarning?.(warning)
-
-    if (this.debug && !this.onWarning) {
-      console.warn(formatSubtitleWarningForConsole(warning), warning.details ?? {})
-    }
   }
 }
 
@@ -825,33 +782,29 @@ export class DvbParser {
  * Low-level VobSub subtitle parser using WASM.
  * Use this for programmatic access to VobSub data without video integration.
  */
-export class VobSubParserLowLevel {
+export class VobSubParserLowLevel extends BaseSubtitleParser<WasmVobSubParser, VobSubFrame> {
   private parser: WasmVobSubParser | null = null
-  private timestamps: Float64Array = new Float64Array(0)
-  private frameCache = new ParserFrameCache()
-  private cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
-  private lastTimestampInterval: CachedTimestampInterval | null = null
-  private lastCachedRenderIssue: string | null | undefined = undefined
-  private readonly debug: boolean
-  private readonly onWarning?: (warning: SubtitleDiagnosticWarning) => void
 
   constructor(options: SubtitleDiagnosticsOptions = {}) {
+    super(options)
     const wasm = getWasm()
     this.parser = new wasm.VobSubParser()
-    this.debug = Boolean(options.debug)
-    this.onWarning = options.onWarning
   }
 
-  private invalidateCaches(): void {
-    this.frameCache.clear()
-    this.cueMetadataCache.clear()
-    this.lastTimestampInterval = null
-    this.lastCachedRenderIssue = undefined
+  protected getHandle(): WasmVobSubParser | null {
+    return this.parser
   }
 
-  private readWasmLastRenderIssue(): string | null {
-    const issue = this.parser?.lastRenderIssue?.trim()
-    return issue ? issue : null
+  protected clearHandle(): void {
+    this.parser = null
+  }
+
+  protected getDiagnosticFormat(): SubtitleFormatName {
+    return 'vobsub'
+  }
+
+  protected override shouldCacheRenderMiss(issue: string | null): boolean {
+    return !isTransientSparseRangeIssue(issue)
   }
 
   private loadIdxWith(idxContent: string, load: (parser: WasmVobSubParser) => void): void {
@@ -901,14 +854,11 @@ export class VobSubParserLowLevel {
       if (!this.parser) throw new Error('Parser not initialized')
       const endOffset = startOffset + data.byteLength
       this.parser.addSubRange(startOffset, data)
-      this.frameCache.deleteWhere((index, frame) => {
+      this.invalidateSparseRangeCache((index, frame) => {
         if (frame === null) return true
         const pos = this.parser?.getCueFilePosition(index) ?? -1
         return pos >= startOffset && pos < endOffset
       })
-      this.cueMetadataCache.clear()
-      this.lastTimestampInterval = null
-      this.lastCachedRenderIssue = undefined
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'vobsub' })
     }
@@ -948,84 +898,6 @@ export class VobSubParserLowLevel {
     }
   }
 
-  /**
-   * Get all timestamps in milliseconds.
-   */
-  getTimestamps(): Float64Array {
-    return this.timestamps
-  }
-
-  /**
-   * Get the number of subtitle entries.
-   */
-  get count(): number {
-    return this.parser?.count ?? 0
-  }
-
-  /**
-   * Find the subtitle index for a given timestamp in seconds.
-   */
-  findIndexAtTimestamp(timeSeconds: number): number {
-    if (!this.parser) return -1
-    const timeMs = timeSeconds * 1000
-    const cached = this.lastTimestampInterval
-    if (cached && timeMs >= cached.startMs && timeMs < cached.endMs) {
-      return cached.index
-    }
-
-    const index = this.parser.findIndexAtTimestamp(timeMs)
-    if (index >= 0 && index < this.timestamps.length) {
-      const startMs = this.timestamps[index]
-      const endMs = this.parser.getCueEndTime(index)
-      this.lastTimestampInterval = startMs >= 0 && startMs < endMs ? { index, startMs, endMs } : null
-    } else {
-      this.lastTimestampInterval = null
-    }
-    return index
-  }
-
-  /**
-   * Get the cue end time in milliseconds without decoding pixels.
-   */
-  getCueEndTime(index: number): number {
-    if (!this.parser || index < 0 || index >= this.count) return -1
-    return this.parser.getCueEndTime(index)
-  }
-
-  renderAtIndex(index: number): SubtitleData | undefined {
-    if (!this.parser) return undefined
-
-    const cached = this.frameCache.get(index)
-    if (cached.hit) {
-      this.lastCachedRenderIssue = cached.issue
-      return cached.frame
-    }
-
-    this.lastCachedRenderIssue = undefined
-    const frame = this.parser.renderAtIndex(index)
-    if (!frame) {
-      const issue = this.readWasmLastRenderIssue()
-      const warning = warningFromRenderIssue(issue, { format: 'vobsub', cueIndex: index })
-      if (warning) this.emitWarning(warning)
-      if (!isTransientSparseRangeIssue(issue)) {
-        this.frameCache.set(index, undefined, issue)
-      }
-      return undefined
-    }
-
-    const converted = this.convertFrame(frame)
-    const issue = this.readWasmLastRenderIssue()
-    this.frameCache.set(index, converted, issue)
-    return converted
-  }
-
-  getLastRenderIssue(): string | null {
-    if (this.lastCachedRenderIssue !== undefined) {
-      return this.lastCachedRenderIssue
-    }
-    return this.readWasmLastRenderIssue()
-  }
-
   getMetadata(): SubtitleParserMetadata {
     return {
       format: 'vobsub',
@@ -1038,75 +910,32 @@ export class VobSubParserLowLevel {
     }
   }
 
-  getCueMetadata(
+  protected buildCueMetadata(
+    parser: WasmVobSubParser,
     index: number,
-    optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null
-  ): SubtitleCueMetadata | null {
-    if (!this.parser || index < 0 || index >= this.count) return null
-    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
-    if (cached !== undefined) return cached
-
-    const { includeBounds, hasExplicitFrame, explicitFrame } = resolveCueMetadataArgs(optionsOrFrame)
-    const startTime = index < this.timestamps.length ? this.timestamps[index] : this.parser.getCueStartTime(index)
-    const endTime = this.parser.getCueEndTime(index)
-    const duration = startTime >= 0 && endTime >= 0 ? Math.max(0, endTime - startTime) : -1
-    const cachedFrame = hasExplicitFrame ? undefined : this.frameCache.peek(index)
-    const frame = hasExplicitFrame
-      ? (explicitFrame ?? undefined)
-      : includeBounds
-        ? this.renderAtIndex(index)
-        : (cachedFrame ?? undefined)
-
-    const cueMetadata: SubtitleCueMetadata = {
+    startTime: number,
+    endTime: number,
+    frame: SubtitleData | undefined,
+    includeBounds: boolean
+  ): SubtitleCueMetadata {
+    return {
       index,
       format: 'vobsub',
       startTime,
       endTime,
-      duration,
-      screenWidth: this.parser.screenWidth,
-      screenHeight: this.parser.screenHeight,
+      duration: startTime >= 0 && endTime >= 0 ? Math.max(0, endTime - startTime) : -1,
+      screenWidth: parser.screenWidth,
+      screenHeight: parser.screenHeight,
       bounds: frame ? getSubtitleBounds(frame) : null,
       compositionCount: frame ? frame.compositionData.length : includeBounds ? 0 : 1,
-      language: this.parser.language || null,
-      trackId: this.parser.trackId || null,
-      filePosition: this.parser.getCueFilePosition(index)
+      language: parser.language || null,
+      trackId: parser.trackId || null,
+      filePosition: parser.getCueFilePosition(index)
     }
-
-    if (hasExplicitFrame || includeBounds || cachedFrame !== undefined) {
-      setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
-    }
-    return cueMetadata
   }
 
-  /**
-   * Render subtitle at the given timestamp in seconds.
-   */
-  renderAtTimestamp(timeSeconds: number): SubtitleData | undefined {
-    const index = this.findIndexAtTimestamp(timeSeconds)
-    if (index < 0) return undefined
-    return this.renderAtIndex(index)
-  }
-
-  /**
-   * Render flattened frame pixels at the given index.
-   */
-  renderFrameDataAtIndex(
-    index: number,
-    options: SubtitleFrameRenderOptions = {}
-  ): SubtitleRenderedFrameData | undefined {
-    const frame = this.renderAtIndex(index)
-    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
-  }
-
-  /**
-   * Render flattened frame pixels at the given timestamp in seconds.
-   */
-  renderFrameDataAtTimestamp(
-    timeSeconds: number,
-    options: SubtitleFrameRenderOptions = {}
-  ): SubtitleRenderedFrameData | undefined {
-    const frame = this.renderAtTimestamp(timeSeconds)
-    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
+  protected convertWasmFrame(frame: VobSubFrame): SubtitleData {
+    return this.convertFrame(frame)
   }
 
   private convertFrame(frame: VobSubFrame): SubtitleData {
@@ -1155,7 +984,7 @@ export class VobSubParserLowLevel {
         height: screenHeight,
         compositionData: [
           {
-            pixelData: rgbaToImageData(rgba, width, height),
+            pixelData: new ImageData(toClampedView(rgba), width, height),
             x: frame.x,
             y: frame.y
           }
@@ -1164,11 +993,6 @@ export class VobSubParserLowLevel {
     } finally {
       freeWasmHandle(frame)
     }
-  }
-
-  clearCache(): void {
-    this.parser?.clearCache()
-    this.invalidateCaches()
   }
 
   setDebandEnabled(enabled: boolean): void {
@@ -1195,53 +1019,38 @@ export class VobSubParserLowLevel {
   get debandEnabled(): boolean {
     return this.parser?.debandEnabled ?? true
   }
-
-  dispose(): void {
-    this.parser?.free()
-    this.parser = null
-    this.timestamps = new Float64Array(0)
-    this.invalidateCaches()
-  }
-
-  private emitWarning(warning: SubtitleDiagnosticWarning): void {
-    this.onWarning?.(warning)
-
-    if (this.debug && !this.onWarning) {
-      console.warn(formatSubtitleWarningForConsole(warning), warning.details ?? {})
-    }
-  }
 }
 
 /**
  * Unified subtitle parser that handles PGS, VobSub, and DVB formats.
  */
-export class UnifiedSubtitleParser {
+export class UnifiedSubtitleParser extends BaseSubtitleParser<WasmSubtitleRenderer, RenderResult> {
   private renderer: WasmSubtitleRenderer | null = null
-  private timestamps: Float64Array = new Float64Array(0)
-  private frameCache = new ParserFrameCache()
-  private cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
-  private lastTimestampInterval: CachedTimestampInterval | null = null
-  private lastCachedRenderIssue: string | null | undefined = undefined
-  private readonly debug: boolean
-  private readonly onWarning?: (warning: SubtitleDiagnosticWarning) => void
 
   constructor(options: SubtitleDiagnosticsOptions = {}) {
+    super(options)
     const wasm = getWasm()
     this.renderer = new wasm.SubtitleRenderer()
-    this.debug = Boolean(options.debug)
-    this.onWarning = options.onWarning
   }
 
-  private invalidateCaches(): void {
-    this.frameCache.clear()
-    this.cueMetadataCache.clear()
-    this.lastTimestampInterval = null
-    this.lastCachedRenderIssue = undefined
+  protected getHandle(): WasmSubtitleRenderer | null {
+    return this.renderer
   }
 
-  private readWasmLastRenderIssue(): string | null {
-    const issue = this.renderer?.lastRenderIssue?.trim()
-    return issue ? issue : null
+  protected clearHandle(): void {
+    this.renderer = null
+  }
+
+  protected getDiagnosticFormat(): SubtitleFormatName | undefined {
+    return this.format ?? undefined
+  }
+
+  protected override canReadCueMetadata(): boolean {
+    return this.format !== null
+  }
+
+  protected override getIntervalEndMs(index: number, renderer: WasmSubtitleRenderer): number {
+    return this.format === 'pgs' ? this.getNextTimestampOrInfinity(index) : renderer.getCueEndTime(index)
   }
 
   loadPgs(data: Uint8Array): number {
@@ -1359,90 +1168,6 @@ export class UnifiedSubtitleParser {
     return null
   }
 
-  /**
-   * Get all timestamps in milliseconds.
-   */
-  getTimestamps(): Float64Array {
-    return this.timestamps
-  }
-
-  /**
-   * Get the number of subtitle entries.
-   */
-  get count(): number {
-    return this.renderer?.count ?? 0
-  }
-
-  /**
-   * Find the subtitle index for a given timestamp in seconds.
-   */
-  findIndexAtTimestamp(timeSeconds: number): number {
-    if (!this.renderer) return -1
-    const timeMs = timeSeconds * 1000
-    const cached = this.lastTimestampInterval
-    if (cached && timeMs >= cached.startMs && timeMs < cached.endMs) {
-      return cached.index
-    }
-
-    const index = this.renderer.findIndexAtTimestamp(timeMs)
-    if (index >= 0 && index < this.timestamps.length) {
-      const startMs = this.timestamps[index]
-      const endMs =
-        this.format === 'pgs'
-          ? index + 1 < this.timestamps.length
-            ? this.timestamps[index + 1]
-            : Number.POSITIVE_INFINITY
-          : this.renderer.getCueEndTime(index)
-      this.lastTimestampInterval = startMs >= 0 && startMs < endMs ? { index, startMs, endMs } : null
-    } else {
-      this.lastTimestampInterval = null
-    }
-    return index
-  }
-
-  /**
-   * Get the cue end time in milliseconds without decoding pixels.
-   */
-  getCueEndTime(index: number): number {
-    if (!this.renderer || index < 0 || index >= this.count) return -1
-    return this.renderer.getCueEndTime(index)
-  }
-
-  renderAtIndex(index: number): SubtitleData | undefined {
-    if (!this.renderer) return undefined
-
-    const cached = this.frameCache.get(index)
-    if (cached.hit) {
-      this.lastCachedRenderIssue = cached.issue
-      return cached.frame
-    }
-
-    this.lastCachedRenderIssue = undefined
-    const result = this.renderer.renderAtIndex(index)
-    if (!result) {
-      const issue = this.readWasmLastRenderIssue()
-      const warning = warningFromRenderIssue(issue, {
-        format: this.format ?? undefined,
-        cueIndex: index
-      })
-      if (warning) this.emitWarning(warning)
-      this.frameCache.set(index, undefined, issue)
-      return undefined
-    }
-
-    const converted = this.convertResult(result)
-    const issue = this.readWasmLastRenderIssue()
-    this.frameCache.set(index, converted, issue)
-    return converted
-  }
-
-  getLastRenderIssue(): string | null {
-    if (this.lastCachedRenderIssue !== undefined) {
-      return this.lastCachedRenderIssue
-    }
-    return this.readWasmLastRenderIssue()
-  }
-
   getMetadata(): SubtitleParserMetadata | null {
     if (!this.renderer || !this.format) return null
 
@@ -1457,146 +1182,52 @@ export class UnifiedSubtitleParser {
     }
   }
 
-  getCueMetadata(
+  protected buildCueMetadata(
+    renderer: WasmSubtitleRenderer,
     index: number,
-    optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null
-  ): SubtitleCueMetadata | null {
-    if (!this.renderer || !this.format || index < 0 || index >= this.count) return null
-    const cached = getBoundedCueMetadata(this.cueMetadataCache, index)
-    if (cached !== undefined) return cached
-
-    const { includeBounds, hasExplicitFrame, explicitFrame } = resolveCueMetadataArgs(optionsOrFrame)
-    const startTime = index < this.timestamps.length ? this.timestamps[index] : this.renderer.getCueStartTime(index)
-    const endTime = this.renderer.getCueEndTime(index)
-    const duration = startTime >= 0 && endTime >= 0 ? Math.max(0, endTime - startTime) : -1
-    const cachedFrame = hasExplicitFrame ? undefined : this.frameCache.peek(index)
-    const frame = hasExplicitFrame
-      ? (explicitFrame ?? undefined)
-      : includeBounds
-        ? this.renderAtIndex(index)
-        : (cachedFrame ?? undefined)
-
+    startTime: number,
+    endTime: number,
+    frame: SubtitleData | undefined,
+    includeBounds: boolean
+  ): SubtitleCueMetadata {
+    const format = this.format!
     const compositionCount = frame
       ? frame.compositionData.length
       : includeBounds
         ? 0
-        : this.renderer.getCueCompositionCount(index)
+        : renderer.getCueCompositionCount(index)
 
-    const cueMetadata: SubtitleCueMetadata = {
+    return {
       index,
-      format: this.format,
+      format,
       startTime,
       endTime,
-      duration,
-      screenWidth: this.renderer.screenWidth,
-      screenHeight: this.renderer.screenHeight,
+      duration: startTime >= 0 && endTime >= 0 ? Math.max(0, endTime - startTime) : -1,
+      screenWidth: renderer.screenWidth,
+      screenHeight: renderer.screenHeight,
       bounds: frame ? getSubtitleBounds(frame) : null,
       compositionCount,
-      language: this.format === 'vobsub' ? this.renderer.language || null : null,
-      trackId: this.format === 'vobsub' ? this.renderer.trackId || null : null
+      language: format === 'vobsub' ? renderer.language || null : null,
+      trackId: format === 'vobsub' ? renderer.trackId || null : null
     }
-
-    if (hasExplicitFrame || includeBounds || cachedFrame !== undefined) {
-      setBoundedCueMetadata(this.cueMetadataCache, index, cueMetadata)
-    }
-    return cueMetadata
   }
 
-  /**
-   * Render subtitle at the given timestamp in seconds.
-   */
-  renderAtTimestamp(timeSeconds: number): SubtitleData | undefined {
-    const index = this.findIndexAtTimestamp(timeSeconds)
-    if (index < 0) return undefined
-    return this.renderAtIndex(index)
-  }
-
-  /**
-   * Render flattened frame pixels at the given index.
-   */
-  renderFrameDataAtIndex(
-    index: number,
-    options: SubtitleFrameRenderOptions = {}
-  ): SubtitleRenderedFrameData | undefined {
-    const frame = this.renderAtIndex(index)
-    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
-  }
-
-  /**
-   * Render flattened frame pixels at the given timestamp in seconds.
-   */
-  renderFrameDataAtTimestamp(
-    timeSeconds: number,
-    options: SubtitleFrameRenderOptions = {}
-  ): SubtitleRenderedFrameData | undefined {
-    const frame = this.renderAtTimestamp(timeSeconds)
-    return frame ? (renderFrameData(frame, options) ?? undefined) : undefined
+  protected convertWasmFrame(result: RenderResult): SubtitleData {
+    return this.convertResult(result)
   }
 
   private convertResult(result: RenderResult): SubtitleData {
-    try {
-      const compositionData: SubtitleCompositionData[] = []
-
-      for (let i = 0; i < result.compositionCount; i++) {
-        const rgba = result.getCompositionRgba(i)
-        const width = result.getCompositionWidth(i)
-        const height = result.getCompositionHeight(i)
-        const expectedLength = width * height * 4
-
-        if (width > 0 && height > 0 && rgba.length === expectedLength) {
-          compositionData.push({
-            pixelData: rgbaToImageData(rgba, width, height),
-            x: result.getCompositionX(i),
-            y: result.getCompositionY(i)
-          })
-        } else if (width > 0 && height > 0) {
-          this.emitWarning(
-            createSubtitleWarning(
-              'INVALID_FRAME_DATA',
-              'Invalid unified subtitle render buffer dimensions during frame conversion.',
-              {
-                format: this.format ?? undefined,
-                details: {
-                  expectedLength,
-                  actualLength: rgba.length,
-                  width,
-                  height
-                }
-              }
-            )
-          )
-        }
-      }
-
-      return {
-        width: result.screenWidth,
-        height: result.screenHeight,
-        compositionData
-      }
-    } finally {
-      freeWasmHandle(result)
-    }
+    return convertCompositionFrame(result, result.screenWidth, result.screenHeight, result.compositionCount, {
+      format: this.format ?? undefined,
+      invalidDimensionsMessage: 'Invalid unified subtitle render buffer dimensions during frame conversion.',
+      warnOnZeroDimensions: false,
+      emitWarning: (warning) => this.emitWarning(warning)
+    })
   }
 
-  clearCache(): void {
-    this.renderer?.clearCache()
-    this.invalidateCaches()
-  }
-
-  dispose(): void {
+  override dispose(): void {
     this.renderer?.dispose()
-    this.renderer?.free()
-    this.renderer = null
-    this.timestamps = new Float64Array(0)
-    this.invalidateCaches()
-  }
-
-  private emitWarning(warning: SubtitleDiagnosticWarning): void {
-    this.onWarning?.(warning)
-
-    if (this.debug && !this.onWarning) {
-      console.warn(formatSubtitleWarningForConsole(warning), warning.details ?? {})
-    }
+    super.dispose()
   }
 }
 

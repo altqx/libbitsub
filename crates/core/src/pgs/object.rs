@@ -20,45 +20,72 @@ pub struct ObjectDefinitionSegment {
     pub data: Vec<u8>,
 }
 
+struct OdsHeader {
+    id: u16,
+    version: u8,
+    sequence_flag: u8,
+    data_length: u32,
+    width: u16,
+    height: u16,
+    data_offset: usize,
+}
+
+#[inline]
+fn parse_ods_header(payload: &[u8]) -> Option<OdsHeader> {
+    if payload.len() < 4 {
+        return None;
+    }
+
+    let id = u16::from_be_bytes([payload[0], payload[1]]);
+    let version = payload[2];
+    let sequence_flag = payload[3];
+    let is_first = (sequence_flag & 0x80) != 0;
+
+    let (data_length, width, height, data_offset) = if is_first {
+        if payload.len() < 11 {
+            return None;
+        }
+        let data_length =
+            ((payload[4] as u32) << 16) | ((payload[5] as u32) << 8) | (payload[6] as u32);
+        if data_length == 0 {
+            return None;
+        }
+        let width = u16::from_be_bytes([payload[7], payload[8]]);
+        let height = u16::from_be_bytes([payload[9], payload[10]]);
+        (data_length, width, height, 11usize)
+    } else {
+        (0, 0, 0, 4usize)
+    };
+
+    Some(OdsHeader {
+        id,
+        version,
+        sequence_flag,
+        data_length,
+        width,
+        height,
+        data_offset,
+    })
+}
+
 impl ObjectDefinitionSegment {
     /// Parse an object definition segment from binary data.
     pub fn parse(reader: &mut BigEndianReader, length: usize) -> Option<Self> {
-        let id = reader.read_u16()?;
-        let version = reader.read_u8()?;
-        let sequence_flag = reader.read_u8()?;
-
-        let is_first = (sequence_flag & 0x80) != 0;
-
-        let (data_length, width, height, data) = if is_first {
-            if length < 11 {
-                return None;
-            }
-
-            let data_length = reader.read_u24()?;
-            if data_length == 0 {
-                return None;
-            }
-            let width = reader.read_u16()?;
-            let height = reader.read_u16()?;
-            let data = reader.read_bytes(length - 11)?;
-            (data_length, width, height, data)
-        } else {
-            if length < 4 {
-                return None;
-            }
-
-            let data = reader.read_bytes(length - 4)?;
-            (0, 0, 0, data)
-        };
+        if length < 4 {
+            return None;
+        }
+        let mut payload = reader.read_bytes(length)?;
+        let header = parse_ods_header(&payload)?;
+        payload.drain(..header.data_offset);
 
         Some(Self {
-            id,
-            version,
-            sequence_flag,
-            data_length,
-            width,
-            height,
-            data,
+            id: header.id,
+            version: header.version,
+            sequence_flag: header.sequence_flag,
+            data_length: header.data_length,
+            width: header.width,
+            height: header.height,
+            data: payload,
         })
     }
 
@@ -120,44 +147,21 @@ impl IndexedObjectSegment {
     ) -> Option<Self> {
         let payload_end = payload_start.checked_add(length)?;
         let payload = buf.get(payload_start..payload_end)?;
-        if length < 4 {
-            return None;
-        }
-
-        let id = u16::from_be_bytes([payload[0], payload[1]]);
-        let version = payload[2];
-        let sequence_flag = payload[3];
-        let is_first = (sequence_flag & 0x80) != 0;
-
-        let (data_length, width, height, data_offset) = if is_first {
-            if length < 11 {
-                return None;
-            }
-            let data_length =
-                ((payload[4] as u32) << 16) | ((payload[5] as u32) << 8) | (payload[6] as u32);
-            if data_length == 0 {
-                return None;
-            }
-            let width = u16::from_be_bytes([payload[7], payload[8]]);
-            let height = u16::from_be_bytes([payload[9], payload[10]]);
-            (data_length, width, height, 11usize)
-        } else {
-            (0, 0, 0, 4usize)
-        };
+        let header = parse_ods_header(payload)?;
 
         let data = if zero_copy {
-            OdsData::Range(payload_start + data_offset, payload_end)
+            OdsData::Range(payload_start + header.data_offset, payload_end)
         } else {
-            OdsData::Owned(payload[data_offset..].to_vec())
+            OdsData::Owned(payload[header.data_offset..].to_vec())
         };
 
         Some(Self {
-            id,
-            version,
-            sequence_flag,
-            data_length,
-            width,
-            height,
+            id: header.id,
+            version: header.version,
+            sequence_flag: header.sequence_flag,
+            data_length: header.data_length,
+            width: header.width,
+            height: header.height,
             data,
         })
     }
@@ -268,6 +272,53 @@ mod tests {
         let mut reader = BigEndianReader::new(&data);
 
         assert!(ObjectDefinitionSegment::parse(&mut reader, 5).is_none());
+        assert!(IndexedObjectSegment::parse_from_buffer(&data, 0, 5, true).is_none());
+    }
+
+    #[test]
+    fn test_parse_handles_first_continuation_and_invalid_ods() {
+        let first_bytes = [
+            0x00, 0x07, 0x02, 0xC0, 0x00, 0x00, 0x07, 0x00, 0x20, 0x00, 0x10, 0xAA, 0xBB, 0xCC,
+        ];
+        let mut reader = BigEndianReader::new(&first_bytes);
+        let seg = ObjectDefinitionSegment::parse(&mut reader, first_bytes.len()).expect("first");
+        assert_eq!(reader.position(), first_bytes.len());
+        assert_eq!(
+            (
+                seg.id,
+                seg.version,
+                seg.sequence_flag,
+                seg.data_length,
+                seg.width,
+                seg.height
+            ),
+            (7, 2, 0xC0, 7, 32, 16)
+        );
+        assert_eq!(seg.data, vec![0xAA, 0xBB, 0xCC]);
+
+        let indexed =
+            IndexedObjectSegment::parse_from_buffer(&first_bytes, 0, first_bytes.len(), true)
+                .expect("indexed first");
+        assert_eq!(indexed.data.as_slice(&first_bytes), &[0xAA, 0xBB, 0xCC]);
+
+        let cont_bytes = [0x00, 0x07, 0x02, 0x40, 0xDD, 0xEE];
+        let mut reader = BigEndianReader::new(&cont_bytes);
+        let cont = ObjectDefinitionSegment::parse(&mut reader, cont_bytes.len()).expect("cont");
+        assert_eq!(reader.position(), cont_bytes.len());
+        assert_eq!((cont.data_length, cont.width, cont.height), (0, 0, 0));
+        assert_eq!(cont.data, vec![0xDD, 0xEE]);
+
+        let zero_len = [
+            0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+        ];
+        let mut reader = BigEndianReader::new(&zero_len);
+        assert!(ObjectDefinitionSegment::parse(&mut reader, zero_len.len()).is_none());
+        assert!(
+            IndexedObjectSegment::parse_from_buffer(&zero_len, 0, zero_len.len(), false).is_none()
+        );
+
+        let mut reader = BigEndianReader::new(&[0x00, 0x01, 0x00]);
+        assert!(ObjectDefinitionSegment::parse(&mut reader, 3).is_none());
     }
 
     #[test]

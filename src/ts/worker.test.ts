@@ -8,7 +8,7 @@ class MockWorker {
     type: 'initComplete',
     success: true
   }
-  static requestResponse: { type: 'error'; message: string } | null = null
+  static requestResponse: { type: 'error'; message: string } | { type: 'cacheCleared'; sessionId: string } | null = null
   static failWithNativeError = false
   static instances: MockWorker[] = []
   static initMessages: { type: string; wasmUrl?: string; glueUrl?: string }[] = []
@@ -97,23 +97,36 @@ test('recovers from a native initialization error', async () => {
   expect(isWorkerReady()).toBe(true)
 })
 
-test('waits for an in-flight worker WASM initialization', async () => {
+test('waits for an in-flight worker WASM initialization before sending requests', async () => {
+  expect(isWorkerReady()).toBe(false)
+  MockWorker.requestResponse = { type: 'cacheCleared', sessionId: 'init-wait' }
+
   const first = getOrCreateWorker()
   const second = getOrCreateWorker()
 
   expect(second).toBe(first)
+  expect(isWorkerReady()).toBe(false)
+  await expect(sendToWorker({ type: 'clearPgsCache', sessionId: 'init-wait' })).rejects.toThrow(
+    'Worker not initialized'
+  )
+
   expect(await second).toBe(await first)
   expect(isWorkerReady()).toBe(true)
+  expect(await sendToWorker({ type: 'clearPgsCache', sessionId: 'init-wait' })).toEqual({
+    type: 'cacheCleared',
+    sessionId: 'init-wait'
+  })
+  expect(MockWorker.initMessages).toHaveLength(1)
 })
 
 test('warmup and ready share a single worker-init promise', async () => {
   expect(isWorkerReady()).toBe(false)
 
-  const warm = warmup()
-  const wait = ready()
-  const viaGet = getOrCreateWorker()
+  const [warm, wait, viaGet] = await Promise.all([warmup(), ready(), getOrCreateWorker()])
 
-  await Promise.all([warm, wait, viaGet])
+  expect(warm).toBeUndefined()
+  expect(wait).toBeUndefined()
+  expect(viaGet).toBeInstanceOf(MockWorker)
   expect(isWorkerReady()).toBe(true)
   await expect(ready()).resolves.toBeUndefined()
   expect(MockWorker.initMessages).toHaveLength(1)

@@ -7,85 +7,97 @@
  * @module
  */
 
-export {
-  PgsRenderer,
-  DvbRenderer,
-  VobSubRenderer,
-  createAutoSubtitleRenderer,
-  type VideoSubtitleOptions,
-  type VideoVobSubOptions,
-  type SubtitleRendererStats
-} from './wrapper'
+export type {
+  AssetFetchStrategy,
+  AutoSubtitleSource,
+  AutoVideoSubtitleOptions,
+  LiveSubtitleRenderer,
+  OpenedSubtitles,
+  SubtitleAspectMode,
+  SubtitleCacheStats,
+  SubtitleFrameCanvasOptions,
+  SubtitleFrameCanvasTarget,
+  SubtitleFrameCropMode,
+  SubtitleFrameRenderOptions,
+  SubtitleRenderedFrameData,
+  SubtitleCueBounds,
+  SubtitleCueMetadata,
+  SubtitleCueMetadataOptions,
+  SubtitleData,
+  SubtitleDiagnosticDetailValue,
+  SubtitleDiagnosticErrorCode,
+  SubtitleDiagnosticErrorLike,
+  SubtitleDiagnosticsOptions,
+  SubtitleDiagnosticWarning,
+  SubtitleDiagnosticWarningCode,
+  SubtitleCompositionData,
+  SubtitleDisplaySettings,
+  SubtitleFormatName,
+  SubtitleHorizontalAlign,
+  SubtitleLastRenderInfo,
+  SubtitleParserMetadata,
+  SubtitleRendererBackend,
+  SubtitleRendererEvent,
+  SubtitleRendererStatsSnapshot,
+  SubtitleSynchronizationMode,
+  SubtitleStreamChunk,
+  RuntimeCapabilities,
+  SubtitlePresentPath,
+  VideoSubtitleOptions,
+  VideoVobSubOptions,
+  RenderResult,
+  SubtitleFrame,
+  VobSubFrame
+} from './ts/types'
 
-export { PgsParser, DvbParser, VobSubParserLowLevel, UnifiedSubtitleParser, openSubtitles } from './wrapper'
+export { SubtitleDiagnosticError, createSubtitleDiagnosticError, normalizeSubtitleError } from './ts/diagnostics'
+
+export { initWasm, isWasmInitialized, getWasmVariant, type WasmVariant } from './ts/wasm'
+
+export { warmup, ready, isWorkerAvailable, isWorkerReady } from './ts/worker'
+
+export { isWebGPUSupported } from './ts/webgpu-renderer'
 
 export {
-  initWasm,
-  isWasmInitialized,
-  getWasmVariant,
-  type WasmVariant,
-  isWebGPUSupported,
-  isWorkerAvailable,
-  isWorkerReady,
-  warmup,
-  ready,
   getRuntimeCapabilities,
   canUseWorkerOffscreenRender,
   isOffscreenCanvasSupported,
   isOffscreenCanvas2DSupported,
   isTransferControlToOffscreenSupported,
-  isCanvas2DSupported,
-  detectSubtitleFormat,
+  isCanvas2DSupported
+} from './ts/capabilities'
+
+export { PgsParser, DvbParser, VobSubParserLowLevel, UnifiedSubtitleParser, openSubtitles } from './ts/parsers'
+
+export { renderFrameData, toBlob, toCanvas, toImageBitmap } from './ts/frame-export'
+
+export {
+  PgsRenderer,
+  DvbRenderer,
+  VobSubRenderer,
+  createAutoSubtitleRenderer,
+  type SubtitleRendererStats
+} from './ts/renderers'
+
+export { detectSubtitleFormat } from './ts/utils'
+
+export {
   fetchSubtitleAsset,
   fetchSubtitleText,
   probeRangeSupport,
-  renderFrameData,
-  toBlob,
-  toCanvas,
-  toImageBitmap,
-  createSubtitleDiagnosticError,
-  normalizeSubtitleError,
-  SubtitleDiagnosticError,
   type AssetFetchOptions,
   type AssetFetchProgress,
-  type AssetFetchStrategy,
-  type AutoSubtitleSource,
-  type AutoVideoSubtitleOptions,
-  type LiveSubtitleRenderer,
-  type OpenedSubtitles,
-  type RangeProbeResult,
-  type RuntimeCapabilities,
-  type SubtitleAspectMode,
-  type SubtitleCacheStats,
-  type SubtitleCueBounds,
-  type SubtitleCueMetadata,
-  type SubtitleCueMetadataOptions,
-  type SubtitleData,
-  type SubtitleDiagnosticDetailValue,
-  type SubtitleDiagnosticErrorCode,
-  type SubtitleDiagnosticErrorLike,
-  type SubtitleDiagnosticsOptions,
-  type SubtitleDiagnosticWarning,
-  type SubtitleDiagnosticWarningCode,
-  type SubtitleCompositionData,
-  type SubtitleDisplaySettings,
-  type SubtitleFrameCanvasOptions,
-  type SubtitleFrameCanvasTarget,
-  type SubtitleFrameCropMode,
-  type SubtitleFrameRenderOptions,
-  type SubtitleRenderedFrameData,
-  type SubtitleFormatName,
-  type SubtitleHorizontalAlign,
-  type SubtitleLastRenderInfo,
-  type SubtitleParserMetadata,
-  type SubtitlePresentPath,
-  type SubtitleRendererBackend,
-  type SubtitleRendererEvent,
-  type SubtitleRendererStatsSnapshot,
-  type SubtitleStreamChunk,
-  type SubtitleSynchronizationMode
-} from './wrapper'
+  type RangeProbeResult
+} from './ts/range-loader'
 
-export type { RenderResult, SubtitleFrame, VobSubFrame } from './wrapper'
+import { PgsRenderer as _PgsRenderer, VobSubRenderer as _VobSubRenderer } from './ts/renderers'
+import { UnifiedSubtitleParser as _UnifiedSubtitleParser } from './ts/parsers'
 
-export { PGSRenderer, VobsubRenderer, UnifiedSubtitleRenderer } from './wrapper'
+/** @deprecated Use PgsRenderer instead */
+export const PGSRenderer = _PgsRenderer
+
+/** @deprecated Use VobSubRenderer instead */
+export const VobsubRenderer = _VobSubRenderer
+
+/** @deprecated Use UnifiedSubtitleParser instead */
+export const UnifiedSubtitleRenderer = _UnifiedSubtitleParser

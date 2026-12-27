@@ -58,6 +58,106 @@ interface RegionTarget {
   addIndexedRegion(x: number, y: number, w: number, h: number, indices: Uint8Array, paletteRgba: Uint8Array): void
 }
 
+interface CueEncoderTarget extends RegionTarget {
+  commitCue(): void
+  free(): void
+}
+
+function createWasmPgsEncoder(o: ReturnType<typeof resolvePgsOptions>): WasmPgsEncoder {
+  const wasm = getEncodeWasm()
+  return new wasm.WasmPgsEncoder(
+    o.screenWidth,
+    o.screenHeight,
+    o.fpsCode,
+    o.matrixCode,
+    o.ditherCode,
+    o.timelineCode,
+    o.strictBluray,
+    o.paletteFadeFps
+  )
+}
+
+function createWasmVobSubEncoder(o: ReturnType<typeof resolveVobSubOptions>): WasmVobSubEncoder {
+  const wasm = getEncodeWasm()
+  return new wasm.WasmVobSubEncoder(
+    o.screenWidth,
+    o.screenHeight,
+    o.language,
+    o.trackIndex,
+    o.paletteRgb,
+    o.ditherCode,
+    o.timelineCode,
+    o.allowChgColcon,
+    o.evenHeight,
+    o.maxSpuBytes
+  )
+}
+
+function createWasmDvbEncoder(o: ReturnType<typeof resolveDvbOptions>): WasmDvbEncoder {
+  const wasm = getEncodeWasm()
+  return new wasm.WasmDvbEncoder(
+    o.screenWidth,
+    o.screenHeight,
+    o.bitDepth,
+    o.framingCode,
+    o.pageId,
+    o.emitDdsMode,
+    o.matrixCode,
+    o.ditherCode,
+    o.timelineCode,
+    o.evenHeight
+  )
+}
+
+function runCueEncoderMainThread<E extends CueEncoderTarget, R>(
+  enc: E,
+  cues: readonly NormalizedCue[],
+  beginCue: (enc: E, cue: NormalizedCue) => void,
+  finalize: (enc: E) => R,
+  exec?: EncodeExecutionOptions
+): R {
+  try {
+    const total = Math.max(cues.length, 1)
+    emitProgress(exec?.onProgress, 'prepare', 0, total)
+    for (let i = 0; i < cues.length; i++) {
+      throwIfAborted(exec?.signal)
+      const c = cues[i]
+      beginCue(enc, c)
+      pushRegionsToWasm(enc, c.regions)
+      enc.commitCue()
+      emitProgress(exec?.onProgress, 'encode', i + 1, total)
+    }
+    throwIfAborted(exec?.signal)
+    const result = finalize(enc)
+    emitProgress(exec?.onProgress, 'finalize', total, total)
+    return result
+  } finally {
+    enc.free()
+  }
+}
+
+async function runTextEngineMainThread<R>(
+  fonts: readonly Uint8Array[],
+  exec: EncodeExecutionOptions | undefined,
+  encode: (engine: TextSubtitleEngine) => R
+): Promise<R> {
+  await initEncodeWasm()
+  throwIfAborted(exec?.signal)
+  emitProgress(exec?.onProgress, 'rasterize', 0, 2)
+  const engine = new TextSubtitleEngine()
+  try {
+    for (const font of fonts) {
+      engine.addFontData(font)
+    }
+    throwIfAborted(exec?.signal)
+    const result = encode(engine)
+    emitProgress(exec?.onProgress, 'finalize', 2, 2)
+    return result
+  } finally {
+    engine.dispose()
+  }
+}
+
 function pushRegionsToWasm(target: RegionTarget, regions: readonly NormalizedRegion[]): void {
   for (const r of regions) {
     if (r.kind === 'indexed') {
@@ -189,18 +289,8 @@ export class PgsEncoder {
   private inner: WasmPgsEncoder | null
 
   constructor(options?: PgsEncodeOptions) {
-    const wasm = getEncodeWasm()
-    const o = resolvePgsOptions(options)
-    this.inner = new wasm.WasmPgsEncoder(
-      o.screenWidth,
-      o.screenHeight,
-      o.fpsCode,
-      o.matrixCode,
-      o.ditherCode,
-      o.timelineCode,
-      o.strictBluray,
-      o.paletteFadeFps
-    )
+    getEncodeWasm()
+    this.inner = createWasmPgsEncoder(resolvePgsOptions(options))
   }
 
   private requireInner(): WasmPgsEncoder {
@@ -254,20 +344,8 @@ export class VobSubEncoder {
   private inner: WasmVobSubEncoder | null
 
   constructor(options?: VobSubEncodeOptions) {
-    const wasm = getEncodeWasm()
-    const o = resolveVobSubOptions(options)
-    this.inner = new wasm.WasmVobSubEncoder(
-      o.screenWidth,
-      o.screenHeight,
-      o.language,
-      o.trackIndex,
-      o.paletteRgb,
-      o.ditherCode,
-      o.timelineCode,
-      o.allowChgColcon,
-      o.evenHeight,
-      o.maxSpuBytes
-    )
+    getEncodeWasm()
+    this.inner = createWasmVobSubEncoder(resolveVobSubOptions(options))
   }
 
   private requireInner(): WasmVobSubEncoder {
@@ -392,20 +470,8 @@ export class DvbEncoder {
   private inner: WasmDvbEncoder | null
 
   constructor(options?: DvbEncodeOptions) {
-    const wasm = getEncodeWasm()
-    const o = resolveDvbOptions(options)
-    this.inner = new wasm.WasmDvbEncoder(
-      o.screenWidth,
-      o.screenHeight,
-      o.bitDepth,
-      o.framingCode,
-      o.pageId,
-      o.emitDdsMode,
-      o.matrixCode,
-      o.ditherCode,
-      o.timelineCode,
-      o.evenHeight
-    )
+    getEncodeWasm()
+    this.inner = createWasmDvbEncoder(resolveDvbOptions(options))
   }
 
   private requireInner(): WasmDvbEncoder {
@@ -824,35 +890,13 @@ function runPgsMainThread(
   o: ReturnType<typeof resolvePgsOptions>,
   exec?: EncodeExecutionOptions
 ): Uint8Array {
-  const wasm = getEncodeWasm()
-  const enc = new wasm.WasmPgsEncoder(
-    o.screenWidth,
-    o.screenHeight,
-    o.fpsCode,
-    o.matrixCode,
-    o.ditherCode,
-    o.timelineCode,
-    o.strictBluray,
-    o.paletteFadeFps
+  return runCueEncoderMainThread(
+    createWasmPgsEncoder(o),
+    cues,
+    (enc, c) => enc.beginCue(c.startMs, c.endMs, c.forced, c.fadeInMs, c.fadeOutMs),
+    (enc) => enc.finish(),
+    exec
   )
-  try {
-    const total = Math.max(cues.length, 1)
-    emitProgress(exec?.onProgress, 'prepare', 0, total)
-    for (let i = 0; i < cues.length; i++) {
-      throwIfAborted(exec?.signal)
-      const c = cues[i]
-      enc.beginCue(c.startMs, c.endMs, c.forced, c.fadeInMs, c.fadeOutMs)
-      pushRegionsToWasm(enc, c.regions)
-      enc.commitCue()
-      emitProgress(exec?.onProgress, 'encode', i + 1, total)
-    }
-    throwIfAborted(exec?.signal)
-    const result = enc.finish()
-    emitProgress(exec?.onProgress, 'finalize', total, total)
-    return result
-  } finally {
-    enc.free()
-  }
 }
 
 /** Encode timed bitmap cues to VobSub (`.idx` + `.sub` + 16-entry RGB palette). */
@@ -873,45 +917,22 @@ export async function encodeVobSub(
 
   await initEncodeWasm()
   throwIfAborted(options?.signal)
-  return runVobSubMainThread(normCues, resolved, options)
+  return runVobSubMainThread(normCues, resolved, (enc) => extractEncodedVobSub(enc.finish()), options)
 }
 
-function runVobSubMainThread(
+function runVobSubMainThread<R>(
   cues: readonly NormalizedCue[],
   o: ReturnType<typeof resolveVobSubOptions>,
+  finalize: (enc: WasmVobSubEncoder) => R,
   exec?: EncodeExecutionOptions
-): EncodedVobSub {
-  const wasm = getEncodeWasm()
-  const enc = new wasm.WasmVobSubEncoder(
-    o.screenWidth,
-    o.screenHeight,
-    o.language,
-    o.trackIndex,
-    o.paletteRgb,
-    o.ditherCode,
-    o.timelineCode,
-    o.allowChgColcon,
-    o.evenHeight,
-    o.maxSpuBytes
+): R {
+  return runCueEncoderMainThread(
+    createWasmVobSubEncoder(o),
+    cues,
+    (enc, c) => enc.beginCue(c.startMs, c.endMs, c.forced),
+    finalize,
+    exec
   )
-  try {
-    const total = Math.max(cues.length, 1)
-    emitProgress(exec?.onProgress, 'prepare', 0, total)
-    for (let i = 0; i < cues.length; i++) {
-      throwIfAborted(exec?.signal)
-      const c = cues[i]
-      enc.beginCue(c.startMs, c.endMs, c.forced)
-      pushRegionsToWasm(enc, c.regions)
-      enc.commitCue()
-      emitProgress(exec?.onProgress, 'encode', i + 1, total)
-    }
-    throwIfAborted(exec?.signal)
-    const result = extractEncodedVobSub(enc.finish())
-    emitProgress(exec?.onProgress, 'finalize', total, total)
-    return result
-  } finally {
-    enc.free()
-  }
 }
 
 /** Encode timed bitmap cues to a container-ready raw `S_VOBSUB` track (`CodecPrivate` + raw SPU packets). */
@@ -932,37 +953,7 @@ export async function encodeVobSubRawTrack(
 
   await initEncodeWasm()
   throwIfAborted(options?.signal)
-  const wasm = getEncodeWasm()
-  const enc = new wasm.WasmVobSubEncoder(
-    resolved.screenWidth,
-    resolved.screenHeight,
-    resolved.language,
-    resolved.trackIndex,
-    resolved.paletteRgb,
-    resolved.ditherCode,
-    resolved.timelineCode,
-    resolved.allowChgColcon,
-    resolved.evenHeight,
-    resolved.maxSpuBytes
-  )
-  try {
-    const total = Math.max(normCues.length, 1)
-    emitProgress(options?.onProgress, 'prepare', 0, total)
-    for (let i = 0; i < normCues.length; i++) {
-      throwIfAborted(options?.signal)
-      const c = normCues[i]
-      enc.beginCue(c.startMs, c.endMs, c.forced)
-      pushRegionsToWasm(enc, c.regions)
-      enc.commitCue()
-      emitProgress(options?.onProgress, 'encode', i + 1, total)
-    }
-    throwIfAborted(options?.signal)
-    const result = extractRawVobSubTrack(enc.finishRawTrack())
-    emitProgress(options?.onProgress, 'finalize', total, total)
-    return result
-  } finally {
-    enc.free()
-  }
+  return runVobSubMainThread(normCues, resolved, (enc) => extractRawVobSubTrack(enc.finishRawTrack()), options)
 }
 
 /** Encode timed bitmap cues to a single-track Matroska `.mks` (`S_VOBSUB`) container. */
@@ -1082,45 +1073,22 @@ export async function encodeDvb(
 
   await initEncodeWasm()
   throwIfAborted(options?.signal)
-  return runDvbMainThread(normCues, resolved, options)
+  return runDvbMainThread(normCues, resolved, (enc) => enc.finish(), options)
 }
 
-function runDvbMainThread(
+function runDvbMainThread<R>(
   cues: readonly NormalizedCue[],
   o: ReturnType<typeof resolveDvbOptions>,
+  finalize: (enc: WasmDvbEncoder) => R,
   exec?: EncodeExecutionOptions
-): Uint8Array {
-  const wasm = getEncodeWasm()
-  const enc = new wasm.WasmDvbEncoder(
-    o.screenWidth,
-    o.screenHeight,
-    o.bitDepth,
-    o.framingCode,
-    o.pageId,
-    o.emitDdsMode,
-    o.matrixCode,
-    o.ditherCode,
-    o.timelineCode,
-    o.evenHeight
+): R {
+  return runCueEncoderMainThread(
+    createWasmDvbEncoder(o),
+    cues,
+    (enc, c) => enc.beginCue(c.startMs, c.endMs, c.forced),
+    finalize,
+    exec
   )
-  try {
-    const total = Math.max(cues.length, 1)
-    emitProgress(exec?.onProgress, 'prepare', 0, total)
-    for (let i = 0; i < cues.length; i++) {
-      throwIfAborted(exec?.signal)
-      const c = cues[i]
-      enc.beginCue(c.startMs, c.endMs, c.forced)
-      pushRegionsToWasm(enc, c.regions)
-      enc.commitCue()
-      emitProgress(exec?.onProgress, 'encode', i + 1, total)
-    }
-    throwIfAborted(exec?.signal)
-    const result = enc.finish()
-    emitProgress(exec?.onProgress, 'finalize', total, total)
-    return result
-  } finally {
-    enc.free()
-  }
 }
 
 /** Encode timed bitmap cues to per-Display-Set timed raw DVB-SUB PES data-field packets. */
@@ -1141,37 +1109,7 @@ export async function encodeDvbRawPackets(
 
   await initEncodeWasm()
   throwIfAborted(options?.signal)
-  const wasm = getEncodeWasm()
-  const enc = new wasm.WasmDvbEncoder(
-    resolved.screenWidth,
-    resolved.screenHeight,
-    resolved.bitDepth,
-    resolved.framingCode,
-    resolved.pageId,
-    resolved.emitDdsMode,
-    resolved.matrixCode,
-    resolved.ditherCode,
-    resolved.timelineCode,
-    resolved.evenHeight
-  )
-  try {
-    const total = Math.max(normCues.length, 1)
-    emitProgress(options?.onProgress, 'prepare', 0, total)
-    for (let i = 0; i < normCues.length; i++) {
-      throwIfAborted(options?.signal)
-      const c = normCues[i]
-      enc.beginCue(c.startMs, c.endMs, c.forced)
-      pushRegionsToWasm(enc, c.regions)
-      enc.commitCue()
-      emitProgress(options?.onProgress, 'encode', i + 1, total)
-    }
-    throwIfAborted(options?.signal)
-    const result = extractDvbRawPackets(enc.finishRawPackets())
-    emitProgress(options?.onProgress, 'finalize', total, total)
-    return result
-  } finally {
-    enc.free()
-  }
+  return runDvbMainThread(normCues, resolved, (enc) => extractDvbRawPackets(enc.finishRawPackets()), options)
 }
 
 /** Parse SRT/WebVTT/ASS text, rasterize with loaded fonts, and encode to Blu-ray PGS (`.sup`). */
@@ -1193,21 +1131,9 @@ export async function encodeTextToPgs(input: string, options?: TextToPgsOptions)
     )
   }
 
-  await initEncodeWasm()
-  throwIfAborted(options?.signal)
-  emitProgress(options?.onProgress, 'rasterize', 0, 2)
-  const engine = new TextSubtitleEngine()
-  try {
-    for (const font of fonts) {
-      engine.addFontData(font)
-    }
-    throwIfAborted(options?.signal)
-    const result = engine.encodeTextToPgs(input, options?.format ?? 'auto', options?.render, options?.pgs)
-    emitProgress(options?.onProgress, 'finalize', 2, 2)
-    return result
-  } finally {
-    engine.dispose()
-  }
+  return runTextEngineMainThread(fonts, options, (engine) =>
+    engine.encodeTextToPgs(input, options?.format ?? 'auto', options?.render, options?.pgs)
+  )
 }
 
 /** Parse SRT/WebVTT/ASS text, rasterize with loaded fonts, and encode to VobSub (`.idx` + `.sub`). */
@@ -1229,21 +1155,9 @@ export async function encodeTextToVobSub(input: string, options?: TextToVobSubOp
     )
   }
 
-  await initEncodeWasm()
-  throwIfAborted(options?.signal)
-  emitProgress(options?.onProgress, 'rasterize', 0, 2)
-  const engine = new TextSubtitleEngine()
-  try {
-    for (const font of fonts) {
-      engine.addFontData(font)
-    }
-    throwIfAborted(options?.signal)
-    const result = engine.encodeTextToVobSub(input, options?.format ?? 'auto', options?.render, options?.vobsub)
-    emitProgress(options?.onProgress, 'finalize', 2, 2)
-    return result
-  } finally {
-    engine.dispose()
-  }
+  return runTextEngineMainThread(fonts, options, (engine) =>
+    engine.encodeTextToVobSub(input, options?.format ?? 'auto', options?.render, options?.vobsub)
+  )
 }
 
 /** Parse SRT/WebVTT/ASS text, rasterize with loaded fonts, and encode to Matroska `.mks` (`S_VOBSUB`). */
@@ -1280,16 +1194,8 @@ export async function encodeTextToMks(input: string, options?: TextToMksOptions)
     )
   }
 
-  await initEncodeWasm()
-  throwIfAborted(options?.signal)
-  emitProgress(options?.onProgress, 'rasterize', 0, 2)
-  const engine = new TextSubtitleEngine()
-  try {
-    for (const font of fonts) {
-      engine.addFontData(font)
-    }
-    throwIfAborted(options?.signal)
-    const result = engine.encodeTextToMks(input, options?.format ?? 'auto', options?.render, options?.vobsub, {
+  return runTextEngineMainThread(fonts, options, (engine) =>
+    engine.encodeTextToMks(input, options?.format ?? 'auto', options?.render, options?.vobsub, {
       ...options?.mks,
       trackName: options?.trackName,
       languageBcp47: options?.languageBcp47,
@@ -1297,11 +1203,7 @@ export async function encodeTextToMks(input: string, options?: TextToMksOptions)
       isForced: options?.isForced,
       compression: options?.compression
     })
-    emitProgress(options?.onProgress, 'finalize', 2, 2)
-    return result
-  } finally {
-    engine.dispose()
-  }
+  )
 }
 
 /** Parse SRT/WebVTT/ASS text, rasterize with loaded fonts, and encode to DVB-SUB (ETSI EN 300 743). */
@@ -1323,21 +1225,9 @@ export async function encodeTextToDvb(input: string, options?: TextToDvbOptions)
     )
   }
 
-  await initEncodeWasm()
-  throwIfAborted(options?.signal)
-  emitProgress(options?.onProgress, 'rasterize', 0, 2)
-  const engine = new TextSubtitleEngine()
-  try {
-    for (const font of fonts) {
-      engine.addFontData(font)
-    }
-    throwIfAborted(options?.signal)
-    const result = engine.encodeTextToDvb(input, options?.format ?? 'auto', options?.render, options?.dvb)
-    emitProgress(options?.onProgress, 'finalize', 2, 2)
-    return result
-  } finally {
-    engine.dispose()
-  }
+  return runTextEngineMainThread(fonts, options, (engine) =>
+    engine.encodeTextToDvb(input, options?.format ?? 'auto', options?.render, options?.dvb)
+  )
 }
 
 /**
@@ -1419,12 +1309,12 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
   const overrideWidth = (options as { screenWidth?: number } | undefined)?.screenWidth ?? 0
   const overrideHeight = (options as { screenHeight?: number } | undefined)?.screenHeight ?? 0
 
-  const workerSource =
-    source.format === 'vobsub'
-      ? { format: 'vobsub' as const, idxContent: source.idxContent, subData: toUint8Array(source.subData) }
-      : { format: source.format, data: toUint8Array(source.data) }
-
   if (options?.useWorker && isEncodeWorkerAvailable()) {
+    const workerSource =
+      source.format === 'vobsub'
+        ? { format: 'vobsub' as const, idxContent: source.idxContent, subData: toUint8Array(source.subData) }
+        : { format: source.format, data: toUint8Array(source.data) }
+
     if (target === 'pgs') {
       return (await getSharedEncodeWorker().run<Uint8Array>(
         {
@@ -1493,100 +1383,53 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
   throwIfAborted(options?.signal)
   emitProgress(options?.onProgress, 'transcode', 0, 2)
   const wasm = getEncodeWasm()
+  const sourceBytes = toUint8Array(source.format === 'vobsub' ? source.subData : source.data)
 
   let result: unknown
   if (target === 'pgs') {
     const p = resolvePgsOptions(options as TranscodeOptionsByTarget['pgs'])
+    const args = [
+      p.fpsCode,
+      p.matrixCode,
+      p.ditherCode,
+      p.timelineCode,
+      p.strictBluray,
+      p.paletteFadeFps,
+      overrideWidth,
+      overrideHeight
+    ] as const
     if (source.format === 'vobsub') {
-      result = wasm.transcodeVobSubToPgs(
-        source.idxContent,
-        toUint8Array(source.subData),
-        p.fpsCode,
-        p.matrixCode,
-        p.ditherCode,
-        p.timelineCode,
-        p.strictBluray,
-        p.paletteFadeFps,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodeVobSubToPgs(source.idxContent, sourceBytes, ...args)
     } else if (source.format === 'mks') {
-      result = wasm.transcodeVobSubMksToPgs(
-        toUint8Array(source.data),
-        p.fpsCode,
-        p.matrixCode,
-        p.ditherCode,
-        p.timelineCode,
-        p.strictBluray,
-        p.paletteFadeFps,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodeVobSubMksToPgs(sourceBytes, ...args)
     } else if (source.format === 'dvb') {
-      result = wasm.transcodeDvbToPgs(
-        toUint8Array(source.data),
-        p.fpsCode,
-        p.matrixCode,
-        p.ditherCode,
-        p.timelineCode,
-        p.strictBluray,
-        p.paletteFadeFps,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodeDvbToPgs(sourceBytes, ...args)
     }
   } else if (target === 'vobsub') {
     const o = options as TranscodeOptionsByTarget['vobsub'] | undefined
     const v = resolveVobSubOptions(o)
     const lang = o?.language ?? ''
+    const args = [
+      v.trackIndex,
+      v.paletteRgb,
+      v.ditherCode,
+      v.timelineCode,
+      v.allowChgColcon,
+      v.evenHeight,
+      v.maxSpuBytes,
+      overrideWidth,
+      overrideHeight
+    ] as const
+    let encoded: WasmEncodedVobSub | undefined
     if (source.format === 'pgs') {
-      result = extractEncodedVobSub(
-        wasm.transcodePgsToVobSub(
-          toUint8Array(source.data),
-          lang || 'en',
-          v.trackIndex,
-          v.paletteRgb,
-          v.ditherCode,
-          v.timelineCode,
-          v.allowChgColcon,
-          v.evenHeight,
-          v.maxSpuBytes,
-          overrideWidth,
-          overrideHeight
-        )
-      )
+      encoded = wasm.transcodePgsToVobSub(sourceBytes, lang || 'en', ...args)
     } else if (source.format === 'mks') {
-      result = extractEncodedVobSub(
-        wasm.transcodeVobSubMksToVobSub(
-          toUint8Array(source.data),
-          lang,
-          v.trackIndex,
-          v.paletteRgb,
-          v.ditherCode,
-          v.timelineCode,
-          v.allowChgColcon,
-          v.evenHeight,
-          v.maxSpuBytes,
-          overrideWidth,
-          overrideHeight
-        )
-      )
+      encoded = wasm.transcodeVobSubMksToVobSub(sourceBytes, lang, ...args)
     } else if (source.format === 'dvb') {
-      result = extractEncodedVobSub(
-        wasm.transcodeDvbToVobSub(
-          toUint8Array(source.data),
-          lang || 'en',
-          v.trackIndex,
-          v.paletteRgb,
-          v.ditherCode,
-          v.timelineCode,
-          v.allowChgColcon,
-          v.evenHeight,
-          v.maxSpuBytes,
-          overrideWidth,
-          overrideHeight
-        )
-      )
+      encoded = wasm.transcodeDvbToVobSub(sourceBytes, lang || 'en', ...args)
+    }
+    if (encoded) {
+      result = extractEncodedVobSub(encoded)
     }
   } else if (target === 'mks') {
     const o = options as TranscodeOptionsByTarget['mks'] | undefined
@@ -1594,113 +1437,50 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
     const m = resolveMksOptions(o)
     const lang = o?.language ?? ''
     const useZlib = o?.compression !== undefined ? o.compression === 'zlib' : m.zlibDefault
+    const args = [
+      o?.trackName,
+      o?.languageBcp47,
+      o?.isDefault ?? true,
+      o?.isForced ?? false,
+      useZlib,
+      v.paletteRgb,
+      v.ditherCode,
+      v.timelineCode,
+      v.allowChgColcon,
+      v.evenHeight,
+      v.maxSpuBytes,
+      m.muxingApp,
+      m.writingApp,
+      overrideWidth,
+      overrideHeight
+    ] as const
     if (source.format === 'pgs') {
-      result = wasm.transcodePgsToMks(
-        toUint8Array(source.data),
-        lang || 'en',
-        o?.trackName,
-        o?.languageBcp47,
-        o?.isDefault ?? true,
-        o?.isForced ?? false,
-        useZlib,
-        v.paletteRgb,
-        v.ditherCode,
-        v.timelineCode,
-        v.allowChgColcon,
-        v.evenHeight,
-        v.maxSpuBytes,
-        m.muxingApp,
-        m.writingApp,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodePgsToMks(sourceBytes, lang || 'en', ...args)
     } else if (source.format === 'vobsub') {
-      result = wasm.transcodeVobSubToMks(
-        source.idxContent,
-        toUint8Array(source.subData),
-        lang,
-        o?.trackName,
-        o?.languageBcp47,
-        o?.isDefault ?? true,
-        o?.isForced ?? false,
-        useZlib,
-        v.paletteRgb,
-        v.ditherCode,
-        v.timelineCode,
-        v.allowChgColcon,
-        v.evenHeight,
-        v.maxSpuBytes,
-        m.muxingApp,
-        m.writingApp,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodeVobSubToMks(source.idxContent, sourceBytes, lang, ...args)
     } else if (source.format === 'dvb') {
-      result = wasm.transcodeDvbToMks(
-        toUint8Array(source.data),
-        lang || 'en',
-        o?.trackName,
-        o?.languageBcp47,
-        o?.isDefault ?? true,
-        o?.isForced ?? false,
-        useZlib,
-        v.paletteRgb,
-        v.ditherCode,
-        v.timelineCode,
-        v.allowChgColcon,
-        v.evenHeight,
-        v.maxSpuBytes,
-        m.muxingApp,
-        m.writingApp,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodeDvbToMks(sourceBytes, lang || 'en', ...args)
     }
   } else {
     const d = resolveDvbOptions(options as TranscodeOptionsByTarget['dvb'])
+    const args = [
+      d.bitDepth,
+      d.framingCode,
+      d.pageId,
+      d.emitDdsMode,
+      d.matrixCode,
+      d.ditherCode,
+      d.timelineCode,
+      d.evenHeight,
+      overrideWidth,
+      overrideHeight
+    ] as const
     if (source.format === 'pgs') {
-      result = wasm.transcodePgsToDvb(
-        toUint8Array(source.data),
-        d.bitDepth,
-        d.framingCode,
-        d.pageId,
-        d.emitDdsMode,
-        d.matrixCode,
-        d.ditherCode,
-        d.timelineCode,
-        d.evenHeight,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodePgsToDvb(sourceBytes, ...args)
     } else if (source.format === 'vobsub') {
-      result = wasm.transcodeVobSubToDvb(
-        source.idxContent,
-        toUint8Array(source.subData),
-        d.bitDepth,
-        d.framingCode,
-        d.pageId,
-        d.emitDdsMode,
-        d.matrixCode,
-        d.ditherCode,
-        d.timelineCode,
-        d.evenHeight,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodeVobSubToDvb(source.idxContent, sourceBytes, ...args)
     } else if (source.format === 'mks') {
-      result = wasm.transcodeVobSubMksToDvb(
-        toUint8Array(source.data),
-        d.bitDepth,
-        d.framingCode,
-        d.pageId,
-        d.emitDdsMode,
-        d.matrixCode,
-        d.ditherCode,
-        d.timelineCode,
-        d.evenHeight,
-        overrideWidth,
-        overrideHeight
-      )
+      result = wasm.transcodeVobSubMksToDvb(sourceBytes, ...args)
     }
   }
 
