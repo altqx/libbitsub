@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
+    "target": "ES2017",
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM"],
@@ -15,6 +15,12 @@
     "outDir": "./dist",
     "rootDir": "./src"
   },
-  "include": ["src/wrapper.ts", "src/index.ts", "src/encode/**/*.ts", "src/integrations/**/*.ts", "src/integrations/**/*.tsx"],
+  "include": [
+    "src/wrapper.ts",
+    "src/index.ts",
+    "src/encode/**/*.ts",
+    "src/integrations/**/*.ts",
+    "src/integrations/**/*.tsx"
+  ],
   "exclude": ["node_modules", "pkg", "pkg-encode", "target", "src/**/*.test.ts"]
 }

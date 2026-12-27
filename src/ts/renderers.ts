@@ -38,6 +38,7 @@ import {
   type RangeProbeResult
 } from './range-loader'
 import { initWasm } from './wasm'
+import { createAbortController, getGlobalObject, promiseFinally, scheduleMicrotask } from './compat'
 import { getOrCreateWorker, sendToWorker } from './worker'
 import { canUseWorkerOffscreenRender } from './capabilities'
 import {
@@ -270,7 +271,7 @@ abstract class BaseVideoSubtitleRenderer {
   protected allowRangeResume: boolean = true
   protected maxSubtitleBytes?: number
   private hasEmittedLoaded = false
-  protected readonly lifecycle: AbortController = new AbortController()
+  protected readonly lifecycle: AbortController = createAbortController()
   protected onEvent?: (event: SubtitleRendererEvent) => void
   protected onWarning?: (warning: SubtitleDiagnosticWarning) => void
   protected currentRendererBackend: SubtitleRendererBackend | null = null
@@ -904,7 +905,7 @@ abstract class BaseVideoSubtitleRenderer {
     this.offscreenTransferPending = true
 
     let attachPromise: Promise<void>
-    attachPromise = this.attachWorkerOffscreen(sessionId).finally(() => {
+    attachPromise = promiseFinally(this.attachWorkerOffscreen(sessionId), () => {
       this.offscreenTransferPending = false
       if (this.offscreenAttachPromise === attachPromise) {
         this.offscreenAttachPromise = null
@@ -1435,7 +1436,7 @@ abstract class BaseVideoSubtitleRenderer {
   }
 
   protected yieldToMain(): Promise<void> {
-    const globalScheduler = (globalThis as unknown as { scheduler?: { yield?: () => Promise<void> } }).scheduler
+    const globalScheduler = (getGlobalObject() as { scheduler?: { yield?: () => Promise<void> } }).scheduler
     if (globalScheduler && typeof globalScheduler.yield === 'function') {
       return globalScheduler.yield()
     }
@@ -1564,7 +1565,7 @@ abstract class BaseVideoSubtitleRenderer {
     const state = this.getWorkerRendererState()
     if (!state.useWorker || !state.workerReady || !state.sessionId) return
     this.pendingSessionEpochSync = true
-    queueMicrotask(() => {
+    scheduleMicrotask(() => {
       this.pendingSessionEpochSync = false
       if (this.disposed) return
       const currentState = this.getWorkerRendererState()
@@ -1649,8 +1650,8 @@ abstract class BaseVideoSubtitleRenderer {
       }
     }
 
-    void dispatchWorker(index, generation)
-      .then(
+    void promiseFinally(
+      dispatchWorker(index, generation).then(
         ({ frame, renderIssue, skipped }) => {
           const valid = !this.disposed && generation === this.seekGeneration && !skipped
           if (valid) {
@@ -1663,8 +1664,9 @@ abstract class BaseVideoSubtitleRenderer {
           clearPending()
           resolve(null)
         }
-      )
-      .finally(onFinally)
+      ),
+      onFinally
+    )
   }
 
   private dispatchUrgentWorkerRender(
@@ -1927,7 +1929,7 @@ abstract class BaseVideoSubtitleRenderer {
   private renderFrameWorkerOffscreen(time: number, index: number): RenderFrameOutcome {
     const state = this.getWorkerRendererState()
     if (!state.sessionId || !state.workerReady) {
-      queueMicrotask(() => this.fallbackFromWorkerOffscreen('Worker session is not ready.'))
+      scheduleMicrotask(() => this.fallbackFromWorkerOffscreen('Worker session is not ready.'))
       return { status: 'pending', data: null, warning: null }
     }
 
@@ -1974,108 +1976,107 @@ abstract class BaseVideoSubtitleRenderer {
         displaySettings
       })
 
-    void (
-      prepPromise ? prepPromise.then(() => (this.isCurrentPresentation(token) ? runPresent() : null)) : runPresent()
-    )
-      .then((response) => {
-        if (!response || !this.isCurrentPresentation(token)) return
-        if (response.type === 'offscreenPresented' && response.skipped) return
-        if (response.type === 'error') {
-          this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
-          this.fallbackFromWorkerOffscreen(response.message)
-          return
-        }
-        if (response.type !== 'offscreenPresented') {
-          this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
-          this.fallbackFromWorkerOffscreen(`Unexpected worker response: ${response.type}`)
-          return
-        }
-        if (response.status === 'failed') {
-          const rawIssue = response.renderIssue?.trim() || ''
-          const emitFailure = () => {
-            const warning = warningFromRenderIssue(rawIssue || null, {
-              format: this.format,
-              cueIndex: index
-            })
-            if (warning) {
-              this.emitWarning(warning)
-            }
-            this.recordOffscreenRenderCompletion(
-              time,
-              index,
-              'failed',
-              response.width ?? null,
-              response.height ?? null,
-              response.compositionCount ?? 0,
-              startedAt
-            )
-            if (response.fatal) {
-              this.fallbackFromWorkerOffscreen(response.renderIssue || 'Offscreen presentation failed.')
-            }
+    void promiseFinally(
+      (prepPromise ? prepPromise.then(() => (this.isCurrentPresentation(token) ? runPresent() : null)) : runPresent())
+        .then((response) => {
+          if (!response || !this.isCurrentPresentation(token)) return
+          if (response.type === 'offscreenPresented' && response.skipped) return
+          if (response.type === 'error') {
+            this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
+            this.fallbackFromWorkerOffscreen(response.message)
+            return
           }
-          if (index >= 0 && (rawIssue === 'RANGE_MISSING' || rawIssue === 'RANGE_TRUNCATED')) {
-            const recovery = this.handleOffscreenRangeMiss(index, rawIssue)
-            if (recovery) {
-              void recovery.then(
-                (recovered) => {
-                  if (!this.isCurrentPresentation(token)) return
-                  if (!recovered) {
-                    emitFailure()
-                    return
-                  }
-                  this.lastRenderedIndex = FORCE_RENDER_INDEX
-                  this.renderAtMediaTime(this.getCurrentSynchronizationTime() - this.timeOffset)
-                },
-                () => {
-                  if (!this.isCurrentPresentation(token)) return
-                  emitFailure()
-                }
+          if (response.type !== 'offscreenPresented') {
+            this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
+            this.fallbackFromWorkerOffscreen(`Unexpected worker response: ${response.type}`)
+            return
+          }
+          if (response.status === 'failed') {
+            const rawIssue = response.renderIssue?.trim() || ''
+            const emitFailure = () => {
+              const warning = warningFromRenderIssue(rawIssue || null, {
+                format: this.format,
+                cueIndex: index
+              })
+              if (warning) {
+                this.emitWarning(warning)
+              }
+              this.recordOffscreenRenderCompletion(
+                time,
+                index,
+                'failed',
+                response.width ?? null,
+                response.height ?? null,
+                response.compositionCount ?? 0,
+                startedAt
               )
-              return
+              if (response.fatal) {
+                this.fallbackFromWorkerOffscreen(response.renderIssue || 'Offscreen presentation failed.')
+              }
             }
+            if (index >= 0 && (rawIssue === 'RANGE_MISSING' || rawIssue === 'RANGE_TRUNCATED')) {
+              const recovery = this.handleOffscreenRangeMiss(index, rawIssue)
+              if (recovery) {
+                void recovery.then(
+                  (recovered) => {
+                    if (!this.isCurrentPresentation(token)) return
+                    if (!recovered) {
+                      emitFailure()
+                      return
+                    }
+                    this.lastRenderedIndex = FORCE_RENDER_INDEX
+                    this.renderAtMediaTime(this.getCurrentSynchronizationTime() - this.timeOffset)
+                  },
+                  () => {
+                    if (!this.isCurrentPresentation(token)) return
+                    emitFailure()
+                  }
+                )
+                return
+              }
+            }
+            emitFailure()
+            return
           }
-          emitFailure()
-          return
-        }
 
-        if (response.status === 'cleared' || response.status === 'empty' || response.compositionCount === 0) {
-          this.lastRenderedData = null
-        }
+          if (response.status === 'cleared' || response.status === 'empty' || response.compositionCount === 0) {
+            this.lastRenderedData = null
+          }
 
-        if (index >= 0) {
-          this.onOffscreenPresentSuccess(index)
-          this.setOffscreenFrameMetadata(index, {
-            width: response.width ?? null,
-            height: response.height ?? null,
-            bounds: response.bounds ?? null,
-            compositionCount: response.compositionCount ?? 0
+          if (index >= 0) {
+            this.onOffscreenPresentSuccess(index)
+            this.setOffscreenFrameMetadata(index, {
+              width: response.width ?? null,
+              height: response.height ?? null,
+              bounds: response.bounds ?? null,
+              compositionCount: response.compositionCount ?? 0
+            })
+          }
+
+          const warning = warningFromRenderIssue(response.renderIssue?.trim() || null, {
+            format: this.format,
+            cueIndex: index
           })
-        }
+          if (warning) {
+            this.emitWarning(warning)
+          }
 
-        const warning = warningFromRenderIssue(response.renderIssue?.trim() || null, {
-          format: this.format,
-          cueIndex: index
+          this.recordOffscreenRenderCompletion(
+            time,
+            index,
+            response.status,
+            response.width ?? null,
+            response.height ?? null,
+            response.compositionCount ?? 0,
+            startedAt
+          )
         })
-        if (warning) {
-          this.emitWarning(warning)
-        }
-
-        this.recordOffscreenRenderCompletion(
-          time,
-          index,
-          response.status,
-          response.width ?? null,
-          response.height ?? null,
-          response.compositionCount ?? 0,
-          startedAt
-        )
-      })
-      .catch((error) => {
-        if (!this.isCurrentPresentation(token)) return
-        this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
-        this.fallbackFromWorkerOffscreen(error instanceof Error ? error.message : String(error))
-      })
-      .finally(() => {
+        .catch((error) => {
+          if (!this.isCurrentPresentation(token)) return
+          this.recordOffscreenRenderCompletion(time, index, 'failed', null, null, 0, startedAt)
+          this.fallbackFromWorkerOffscreen(error instanceof Error ? error.message : String(error))
+        }),
+      () => {
         this.offscreenPresentInFlight = false
         if (this.disposed || !this.useWorkerOffscreen || !this.queuedOffscreenPresent) return
         const next = this.queuedOffscreenPresent
@@ -2083,7 +2084,8 @@ abstract class BaseVideoSubtitleRenderer {
         if (this.isCurrentPresentation(next.token)) {
           this.dispatchOffscreenPresent(next)
         }
-      })
+      }
+    )
   }
 
   protected computeLayout(data: SubtitleData): SubtitleRenderLayout {
@@ -3439,7 +3441,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       throw createSubtitleDiagnosticError('MISSING_INPUT', 'No SUB content or URL provided.', { format: 'vobsub' })
     }
 
-    const parallelAbort = new AbortController()
+    const parallelAbort = createAbortController()
     const onDisposeAbort = () => parallelAbort.abort(this.lifecycle.signal.reason)
     if (this.lifecycle.signal.aborted) {
       parallelAbort.abort(this.lifecycle.signal.reason)
@@ -3969,70 +3971,75 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     if (!this.onDemandActive && !this.onDemandFallbackPromise) return Promise.resolve()
     if (this.onDemandFallbackPromise) return this.onDemandFallbackPromise
 
-    this.onDemandFallbackPromise = (async () => {
-      this.emitWarning(
-        createSubtitleWarning('RANGE_FALLBACK', 'VobSub on-demand range loading fell back to full .sub download.', {
-          format: 'vobsub',
-          details: { reason }
-        })
-      )
+    this.onDemandFallbackPromise = promiseFinally(
+      (async () => {
+        this.emitWarning(
+          createSubtitleWarning('RANGE_FALLBACK', 'VobSub on-demand range loading fell back to full .sub download.', {
+            format: 'vobsub',
+            details: { reason }
+          })
+        )
 
-      if (!this.subUrl) {
-        this.onDemandActive = false
-        return
-      }
+        if (!this.subUrl) {
+          this.onDemandActive = false
+          return
+        }
 
-      const fetched = await fetchSubtitleAsset(
-        this.subUrl,
-        this.fetchOptions(false, (progress) => this.emitLoadProgress('vobsub', progress, this.state.timestamps.length))
-      )
-      if (this.disposed) return
-
-      const subData = fetched.data
-      if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
-        const transferable = createTransferableBuffer(subData, false)
-        const attachResponse = await sendToWorker({
-          type: 'attachVobSubData',
-          sessionId: this.state.sessionId,
-          subData: transferable
-        })
+        const fetched = await fetchSubtitleAsset(
+          this.subUrl,
+          this.fetchOptions(false, (progress) =>
+            this.emitLoadProgress('vobsub', progress, this.state.timestamps.length)
+          )
+        )
         if (this.disposed) return
-        if (attachResponse.type === 'error') {
-          throw new Error(attachResponse.message)
-        }
-        this.onDemandActive = false
-        this.onDemandFetchedRanges = []
-        this.onDemandInFlight = []
-        this.offscreenRangeRetryStage.clear()
-        await this.loadCueTable()
-      } else {
-        if (!this.vobsubParser && this.onDemandIdxData) {
-          this.vobsubParser = this.createVobSubParser()
-          this.vobsubParser.loadFromIdx(this.onDemandIdxData)
-        }
-        this.vobsubParser?.attachSubData(subData)
-        this.onDemandActive = false
-        this.onDemandFetchedRanges = []
-        this.onDemandInFlight = []
-        this.offscreenRangeRetryStage.clear()
-      }
 
-      this.emitLoadProgress(
-        'vobsub',
-        {
-          loaded: subData.byteLength,
-          total: fetched.total ?? subData.byteLength,
-          ratio: 1,
-          rangeSupported: false,
-          strategy: fetched.strategy
-        },
-        this.state.timestamps.length
-      )
-      this.lastRenderedIndex = FORCE_RENDER_INDEX
-      this.renderPausedFrame()
-    })().finally(() => {
-      this.onDemandFallbackPromise = null
-    })
+        const subData = fetched.data
+        if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
+          const transferable = createTransferableBuffer(subData, false)
+          const attachResponse = await sendToWorker({
+            type: 'attachVobSubData',
+            sessionId: this.state.sessionId,
+            subData: transferable
+          })
+          if (this.disposed) return
+          if (attachResponse.type === 'error') {
+            throw new Error(attachResponse.message)
+          }
+          this.onDemandActive = false
+          this.onDemandFetchedRanges = []
+          this.onDemandInFlight = []
+          this.offscreenRangeRetryStage.clear()
+          await this.loadCueTable()
+        } else {
+          if (!this.vobsubParser && this.onDemandIdxData) {
+            this.vobsubParser = this.createVobSubParser()
+            this.vobsubParser.loadFromIdx(this.onDemandIdxData)
+          }
+          this.vobsubParser?.attachSubData(subData)
+          this.onDemandActive = false
+          this.onDemandFetchedRanges = []
+          this.onDemandInFlight = []
+          this.offscreenRangeRetryStage.clear()
+        }
+
+        this.emitLoadProgress(
+          'vobsub',
+          {
+            loaded: subData.byteLength,
+            total: fetched.total ?? subData.byteLength,
+            ratio: 1,
+            rangeSupported: false,
+            strategy: fetched.strategy
+          },
+          this.state.timestamps.length
+        )
+        this.lastRenderedIndex = FORCE_RENDER_INDEX
+        this.renderPausedFrame()
+      })(),
+      () => {
+        this.onDemandFallbackPromise = null
+      }
+    )
 
     return this.onDemandFallbackPromise
   }

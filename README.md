@@ -76,8 +76,8 @@ If your app serves package files in a way that does not expose that emitted WASM
 
 ```bash
 mkdir -p public/libbitsub/compat
-cp node_modules/libbitsub/pkg/libbitsub_bg.wasm node_modules/libbitsub/pkg/libbitsub.js public/libbitsub/
-cp node_modules/libbitsub/pkg-compat/libbitsub_bg.wasm node_modules/libbitsub/pkg-compat/libbitsub.js public/libbitsub/compat/
+cp node_modules/libbitsub/pkg/libbitsub_bg.wasm node_modules/libbitsub/pkg/libbitsub.js node_modules/libbitsub/pkg/libbitsub.classic.js public/libbitsub/
+cp node_modules/libbitsub/pkg-compat/libbitsub_bg.wasm node_modules/libbitsub/pkg-compat/libbitsub.js node_modules/libbitsub/pkg-compat/libbitsub.classic.js public/libbitsub/compat/
 ```
 
 The package ships two decode WASM builds. `pkg/` is compiled with `opt-level = 3` and WebAssembly SIMD128, requiring reference types, multi-value, and SIMD128 (Chrome 96+, Firefox 89+, Safari 16.4+). `pkg-compat/` is a WebAssembly MVP build (`0` SIMD instructions) for older engines (Safari 15–16.3, Firefox 79–88, and Chromium 57–95, covering Tizen 5.0–7.0 and webOS 5–23). libbitsub validates these features at runtime and picks the right build automatically; `getWasmVariant()` returns `'modern'` or `'compat'`.

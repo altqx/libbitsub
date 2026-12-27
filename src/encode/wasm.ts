@@ -17,7 +17,7 @@ export function setCompiledEncodeWasmModule(module: WebAssembly.Module): void {
 }
 
 function getRuntimeLocation(): { href?: string; origin?: string } | undefined {
-  if (typeof globalThis.location === 'object' && globalThis.location !== null) {
+  if (typeof globalThis !== 'undefined' && typeof globalThis.location === 'object' && globalThis.location !== null) {
     return globalThis.location
   }
   if (typeof window !== 'undefined' && typeof window.location === 'object' && window.location !== null) {
@@ -60,7 +60,7 @@ interface BunGlobal {
 }
 
 async function readLocalFileBytes(url: URL): Promise<Uint8Array<ArrayBuffer>> {
-  const bun = (globalThis as { Bun?: BunGlobal }).Bun
+  const bun = typeof globalThis !== 'undefined' ? (globalThis as { Bun?: BunGlobal }).Bun : undefined
   if (bun && typeof bun.file === 'function') {
     return new Uint8Array(await bun.file(url).arrayBuffer())
   }

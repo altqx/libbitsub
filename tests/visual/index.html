@@ -255,7 +255,11 @@
           }
           probeDevice = await adapter.requestDevice()
         } catch (error) {
-          return { status: 'skip', libbitsub: true, reason: `WebGPU device unavailable in browser environment: ${error}` }
+          return {
+            status: 'skip',
+            libbitsub: true,
+            reason: `WebGPU device unavailable in browser environment: ${error}`
+          }
         } finally {
           probeDevice?.destroy()
         }
@@ -319,6 +323,88 @@
         }
       }
 
+      async function runClassicWorker() {
+        let workerMod
+        try {
+          workerMod = await import('../../dist/ts/worker.js')
+        } catch (error) {
+          return { status: 'fail', libbitsub: true, reason: `worker import failed: ${error}` }
+        }
+
+        const script = workerMod.createWorkerScript('classic')
+        const blobUrl = URL.createObjectURL(new Blob([script], { type: 'application/javascript' }))
+        const worker = new Worker(blobUrl)
+        let nextId = 1
+
+        function send(request, transfer) {
+          return new Promise((resolve, reject) => {
+            const id = nextId++
+            const onMessage = (event) => {
+              if (!event.data || event.data._id !== id) return
+              cleanup()
+              resolve(event.data)
+            }
+            const onError = (event) => {
+              cleanup()
+              reject(new Error(event.message || 'Classic worker error'))
+            }
+            const cleanup = () => {
+              worker.removeEventListener('message', onMessage)
+              worker.removeEventListener('error', onError)
+            }
+            worker.addEventListener('message', onMessage)
+            worker.addEventListener('error', onError)
+            const payload = Object.assign({}, request, { _id: id })
+            if (transfer && transfer.length > 0) {
+              worker.postMessage(payload, transfer)
+            } else {
+              worker.postMessage(payload)
+            }
+          })
+        }
+
+        try {
+          const wasmUrl = new URL('../../pkg-compat/libbitsub_bg.wasm', window.location.href).href
+          const glueUrl = new URL('../../pkg-compat/libbitsub.classic.js', window.location.href).href
+          const initRes = await send({ type: 'init', wasmUrl, glueUrl })
+          if (initRes.type !== 'initComplete' || !initRes.success) {
+            return { status: 'fail', libbitsub: true, reason: `classic worker init failed: ${JSON.stringify(initRes)}` }
+          }
+
+          const pgsBytes = new Uint8Array([
+            0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x13, 0x07, 0x80, 0x04, 0x38, 0x10,
+            0x00, 0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x20, 0x50, 0x47, 0x00, 0x01,
+            0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x10, 0x80, 0x80, 0x00, 0x01, 0xeb,
+            0x80, 0x80, 0xff, 0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x13, 0x00, 0x01,
+            0x00, 0xc0, 0x00, 0x00, 0x0c, 0x00, 0x04, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x50,
+            0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00
+          ])
+          const loaded = await send({ type: 'loadPgs', sessionId: 'classic-e2e', data: pgsBytes.buffer }, [
+            pgsBytes.buffer
+          ])
+          if (loaded.type !== 'pgsLoaded' || loaded.count !== 1) {
+            return {
+              status: 'fail',
+              libbitsub: true,
+              reason: `classic worker loadPgs failed: ${JSON.stringify(loaded)}`
+            }
+          }
+
+          const rendered = await send({ type: 'renderPgsAtIndex', sessionId: 'classic-e2e', index: 0 })
+          const comp = rendered.type === 'pgsFrame' && rendered.frame && rendered.frame.compositions[0]
+          if (!comp || comp.width !== 4 || comp.height !== 2 || comp.rgba.length !== 32 || comp.rgba[3] !== 255) {
+            return { status: 'fail', libbitsub: true, reason: 'classic worker rendered unexpected PGS frame' }
+          }
+
+          return { status: 'ok', libbitsub: true, cueCount: loaded.count, width: comp.width, height: comp.height }
+        } catch (error) {
+          return { status: 'fail', libbitsub: true, reason: `classic worker error: ${error}` }
+        } finally {
+          worker.terminate()
+          URL.revokeObjectURL(blobUrl)
+        }
+      }
+
       async function run() {
         const frame = buildFrame()
         const reference = referenceCompose(frame)
@@ -327,12 +413,13 @@
         const software = runSoftware(frame, reference, frameExportMod)
         const canvas2d = runCanvas2D(frame, reference, frameExportMod)
 
-        const [webgl2, webgpu] = await Promise.all([
+        const [webgl2, webgpu, classicWorker] = await Promise.all([
           withTimeout(runWebGL2(frame, reference), GPU_TIMEOUT_MS, 'WebGL2'),
-          withTimeout(runWebGPU(frame, reference), GPU_TIMEOUT_MS, 'WebGPU')
+          withTimeout(runWebGPU(frame, reference), GPU_TIMEOUT_MS, 'WebGPU'),
+          withTimeout(runClassicWorker(), GPU_TIMEOUT_MS, 'ClassicWorker')
         ])
 
-        const results = { software, canvas2d, webgl2, webgpu }
+        const results = { software, canvas2d, webgl2, webgpu, classicWorker }
         const failed = Object.values(results).some((result) => result.status === 'fail')
         const libbitsubPassed = Object.values(results).filter(
           (result) => result.libbitsub === true && result.status === 'ok'
@@ -340,7 +427,8 @@
         const gpuPassed = results.webgl2.status === 'ok' || results.webgpu.status === 'ok'
 
         const ok = !failed && libbitsubPassed > 0 && gpuPassed
-        const error = !failed && !gpuPassed ? 'No libbitsub GPU backend ran (webgl2 and webgpu both skipped)' : undefined
+        const error =
+          !failed && !gpuPassed ? 'No libbitsub GPU backend ran (webgl2 and webgpu both skipped)' : undefined
         await postResults({ ok, ...(error ? { error } : {}), results })
       }
 

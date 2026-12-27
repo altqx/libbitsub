@@ -1,4 +1,5 @@
 import type { AssetFetchStrategy } from './types'
+import { allSettled, createAbortController, toFetchSignal } from './compat'
 
 export type { AssetFetchStrategy }
 
@@ -343,7 +344,7 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
     const response = await fetch(url, {
       method: 'GET',
       headers,
-      signal: options.signal
+      signal: toFetchSignal(options.signal)
     })
 
     if (response.status === 206) {
@@ -380,7 +381,7 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
     const head = await fetch(url, {
       method: 'HEAD',
       headers: mergeHeaders(options.headers),
-      signal: options.signal
+      signal: toFetchSignal(options.signal)
     })
     if (!head.ok) {
       return { supportsRange: false, size: null, acceptRanges: null, etag: null, confirmedPartial: false }
@@ -575,7 +576,7 @@ async function fetchStreamingWithResume(
       response = await fetch(url, {
         method: 'GET',
         headers,
-        signal: options.signal
+        signal: toFetchSignal(options.signal)
       })
     } catch (error) {
       if (isAbortError(error, options.signal) || retriesUsed >= maxRetries) {
@@ -706,9 +707,7 @@ async function fetchStreamingWithResume(
       }
 
       if (skipBytes > buffer.byteLength) {
-        await restartFromZero(
-          `Retry response shorter than already-loaded offset (${buffer.byteLength} < ${skipBytes})`
-        )
+        await restartFromZero(`Retry response shorter than already-loaded offset (${buffer.byteLength} < ${skipBytes})`)
         continue
       }
       const effective = skipBytes > 0 ? buffer.subarray(skipBytes) : buffer
@@ -853,7 +852,7 @@ async function fetchRangeSliceWithRetry(
       const response = await fetch(url, {
         method: 'GET',
         headers: mergeHeaders(options.headers, { Range: `bytes=${start}-${end}` }),
-        signal
+        signal: toFetchSignal(signal)
       })
 
       if (response.status !== 206 && !(response.ok && start === 0 && end >= size - 1)) {
@@ -918,7 +917,7 @@ async function fetchByRangeChunks(
   const chunkCount = Math.ceil(size / chunkSize)
   const assembled = assemble ? new Uint8Array(size) : null
 
-  const windowAbort = new AbortController()
+  const windowAbort = createAbortController()
   const onParentAbort = () => windowAbort.abort(options.signal?.reason)
   if (options.signal) {
     if (options.signal.aborted) {
@@ -1020,7 +1019,7 @@ async function fetchByRangeChunks(
     throw error
   } finally {
     options.signal?.removeEventListener('abort', onParentAbort)
-    await Promise.allSettled(inFlight.values())
+    await allSettled(inFlight.values())
   }
 }
 

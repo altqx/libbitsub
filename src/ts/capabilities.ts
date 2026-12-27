@@ -119,7 +119,7 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
   const webgpu = isWebGPUSupported()
   const webgl2 = isWebGL2Supported()
   const canvas2d = isCanvas2DSupported(offscreenCanvas2d)
-  const createImageBitmap = typeof globalThis.createImageBitmap === 'function'
+  const createImageBitmapSupported = typeof createImageBitmap === 'function'
   const workerOffscreenRender = worker && offscreenCanvas && transferControlToOffscreen && offscreenCanvas2d
 
   const base = {
@@ -131,7 +131,7 @@ export function getRuntimeCapabilities(): RuntimeCapabilities {
     webgpu,
     webgl2,
     canvas2d,
-    createImageBitmap
+    createImageBitmap: createImageBitmapSupported
   }
 
   const { preferredPresentPath, reasons } = resolvePreferredPresentPath(base)

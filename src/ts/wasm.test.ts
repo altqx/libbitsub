@@ -23,6 +23,7 @@ describe('WASM variant selection', () => {
     expect(wasmApi.getWasmVariant()).toBe('modern')
     expect(wasmApi.getWasmUrl()).toEndWith('/pkg/libbitsub_bg.wasm')
     expect(wasmApi.getWasmGlueUrl()).toEndWith('/pkg/libbitsub.js')
+    expect(wasmApi.getWasmClassicGlueUrl()).toEndWith('/pkg/libbitsub.classic.js')
   })
 
   test('falls back to the compat build when SIMD128 validation fails despite reference types and multi-value', () => {
@@ -56,6 +57,7 @@ describe('WASM variant selection', () => {
     }
     expect(wasmApi.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
     expect(wasmApi.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
+    expect(wasmApi.getWasmClassicGlueUrl()).toEndWith('/pkg-compat/libbitsub.classic.js')
 
     await wasmApi.initWasm()
     const parser = new (wasmApi.getWasm().PgsParser)()
@@ -72,6 +74,7 @@ describe('WASM variant selection', () => {
     }
     expect(wasmApi.getWasmUrl()).toEndWith('/pkg-compat/libbitsub_bg.wasm')
     expect(wasmApi.getWasmGlueUrl()).toEndWith('/pkg-compat/libbitsub.js')
+    expect(wasmApi.getWasmClassicGlueUrl()).toEndWith('/pkg-compat/libbitsub.classic.js')
 
     await wasmApi.initWasm()
     const parser = new (wasmApi.getWasm().VobSubParser)()
@@ -130,12 +133,11 @@ describe('compat build parity', () => {
   test('compat and modern builds decode PGS identically via zero-clone SubtitleFrame accessors', () => {
     const pgsBytes = new Uint8Array([
       0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x13, 0x07, 0x80, 0x04, 0x38, 0x10, 0x00,
-      0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x20,
-      0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x10, 0x80, 0x80,
-      0x00, 0x01, 0xeb, 0x80, 0x80, 0xff,
+      0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x20, 0x50, 0x47, 0x00, 0x01, 0x5f, 0x90,
+      0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x10, 0x80, 0x80, 0x00, 0x01, 0xeb, 0x80, 0x80, 0xff,
       0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x13, 0x00, 0x01, 0x00, 0xc0, 0x00, 0x00,
-      0x0c, 0x00, 0x04, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-      0x50, 0x47, 0x00, 0x01, 0x5f, 0x90, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00
+      0x0c, 0x00, 0x04, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x50, 0x47, 0x00, 0x01, 0x5f, 0x90,
+      0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00
     ])
 
     function snapshotPgs(glue: Glue, wasmPath: string) {
@@ -169,5 +171,22 @@ describe('compat build parity', () => {
     expect(modern.compositionCount).toBe(1)
     expect(modern.rgba.length).toBe(4 * 2 * 4)
     expect(compat).toEqual(modern)
+  })
+
+  test('classic no-modules glue matches ESM glue for both modern and compat builds', () => {
+    const expected = snapshot(modernGlue, 'pkg/libbitsub_bg.wasm')
+
+    for (const [gluePath, wasmPath] of [
+      ['pkg/libbitsub.classic.js', 'pkg/libbitsub_bg.wasm'],
+      ['pkg-compat/libbitsub.classic.js', 'pkg-compat/libbitsub_bg.wasm']
+    ] as const) {
+      const glueSource = readBytes(gluePath).toString('utf8')
+      const bindgen = new Function(`${glueSource}\nreturn wasm_bindgen;`)() as Glue &
+        ((input: { module_or_path: unknown }) => Promise<unknown>)
+      expect(typeof bindgen).toBe('function')
+      expect(typeof bindgen.initSync).toBe('function')
+      const actual = snapshot(bindgen, wasmPath)
+      expect(actual).toEqual(expected)
+    }
   })
 })

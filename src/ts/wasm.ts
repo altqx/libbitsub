@@ -83,8 +83,19 @@ export function getWasm(): WasmModule {
 
 function getPublicFallbackUrl(fileName: string): string {
   const path = getWasmVariant() === 'modern' ? `/libbitsub/${fileName}` : `/libbitsub/compat/${fileName}`
-  if (typeof window !== 'undefined') {
-    return new URL(path, window.location.origin).href
+  if (typeof window !== 'undefined' && window.location) {
+    const origin = window.location.origin
+    if (typeof origin === 'string' && origin.length > 0 && origin !== 'null') {
+      try {
+        return new URL(path, origin).href
+      } catch {}
+    }
+    const href = window.location.href
+    if (typeof href === 'string' && href.length > 0) {
+      try {
+        return new URL(path, href).href
+      } catch {}
+    }
   }
 
   return path
@@ -109,6 +120,16 @@ export function getWasmGlueUrl(): string {
       : new URL('../../pkg-compat/libbitsub.js', import.meta.url).href
   } catch {
     return getPublicFallbackUrl('libbitsub.js')
+  }
+}
+
+export function getWasmClassicGlueUrl(): string {
+  try {
+    return getWasmVariant() === 'modern'
+      ? new URL('../../pkg/libbitsub.classic.js', import.meta.url).href
+      : new URL('../../pkg-compat/libbitsub.classic.js', import.meta.url).href
+  } catch {
+    return getPublicFallbackUrl('libbitsub.classic.js')
   }
 }
 

@@ -16,7 +16,8 @@ worker correctness fixes into durable guarantees.
 | Zero-length RLE         | PGS count-0 color/transparent runs do not hang; VobSub EOL uses the code color                                                           |
 | Alternate display sizes | 720×480, 1280×720, 1920×1080, 3840×2160 screen metrics round-trip                                                                        |
 | Slow worker startup     | Concurrent `warmup()` / `ready()` / `getOrCreateWorker()` share one init; failures do not publish a ready worker                         |
-| Golden pixels           | Software compositor fingerprints + Canvas2D/WebGL2/WebGPU parity                                                                         |
+| Support floor & workers | ES2017 syntax + Chromium 57+ API gates, classic worker `importScripts()` fallback, and simulated Chromium 57 runtime                     |
+| Golden pixels           | Software compositor fingerprints + Canvas2D/WebGL2/WebGPU parity + real Chromium classic worker decode                                   |
 
 ## How to run
 
@@ -36,12 +37,12 @@ bun run test:visual
 
 ### Suite layout
 
-| Path                               | Role                                                    |
-| ---------------------------------- | ------------------------------------------------------- |
-| `crates/core/src/compatibility.rs` | Rust fixtures + golden decoder tests                    |
+| Path                               | Role                                                                |
+| ---------------------------------- | ------------------------------------------------------------------- |
+| `crates/core/src/compatibility.rs` | Rust fixtures + golden decoder tests                                |
 | `src/ts/compatibility/`            | TS pixel helpers, ImageData polyfill, golden & worker startup tests |
-| `tests/visual/`                    | Headless Chromium runner for Canvas2D / WebGL2 / WebGPU |
-| `docs/COMPATIBILITY.md`            | This matrix                                             |
+| `tests/visual/`                    | Headless Chromium runner for Canvas2D / WebGL2 / WebGPU             |
+| `docs/COMPATIBILITY.md`            | This matrix                                                         |
 
 Synthetic fixtures are generated in-process (no large binary blobs). Real
 sample assets remain under `src/testfiles/` and `crates/core/src/testfiles/`.
@@ -92,15 +93,19 @@ to WebGL2, then Canvas2D.
 Decoding always needs WASM, so the backend ladder cannot help when the engine
 rejects the WASM binary. Two builds ship side by side:
 
-| Build         | Required WASM features                                   | Engines                             |
-| ------------- | -------------------------------------------------------- | ----------------------------------- |
-| `pkg/`        | Rust defaults, including reference types and multi-value | Chrome 96+, Firefox 79+, Safari 15+ |
-| `pkg-compat/` | WebAssembly MVP only                                     | Chromium 57+ (Tizen 5.0+, webOS 5+) |
+| Build         | Required WASM features                                 | Engines                                                        |
+| ------------- | ------------------------------------------------------ | -------------------------------------------------------------- |
+| `pkg/`        | Rust defaults + SIMD128 (reference types, multi-value) | Chrome 96+, Firefox 89+, Safari 16.4+                          |
+| `pkg-compat/` | WebAssembly MVP only                                   | Chromium 57+ (Tizen 5.0+, webOS 5+), Firefox 79–88, Safari 15+ |
 
-`getWasmVariant()` picks the build by validating two tiny probe modules (one
-multi-value, one reference types). The main thread and the worker always load
-the same build. Engines without WebAssembly (Chromium < 57, e.g. Tizen 4.0,
-webOS 4) are unsupported.
+`getWasmVariant()` picks the build by validating three tiny probe modules
+(multi-value, reference types, and SIMD128). The main thread and the worker
+always load the same build. Engines without WebAssembly (Chromium < 57, e.g.
+Tizen 4.0, webOS 4) are unsupported.
+
+Both `pkg/` and `pkg-compat/` also ship a `--target no-modules` classic glue
+script (`libbitsub.classic.js`) sharing the same `.wasm` binary so classic Web
+Workers can load WASM via `importScripts()`.
 
 `bun run build:wasm:compat` (`scripts/build-wasm-compat.ts`) builds
 `pkg-compat/`:
@@ -108,17 +113,27 @@ webOS 4) are unsupported.
 1. Compiles with `target-cpu=mvp` and an empty linker `target_features`
    section. The precompiled Rust standard library marks reference types and
    multi-value as used, and wasm-bindgen picks its glue ABI from that section.
-2. Lowers the standard library's sign-ext, bulk-memory and non-trapping
+2. Emits `libbitsub.classic.js` via `--target no-modules` and asserts its
+   pre-opt `.wasm` matches `--target web` byte-for-byte.
+3. Lowers the standard library's sign-ext, bulk-memory and non-trapping
    float-to-int instructions to MVP with Binaryen (`binaryen` dev dependency).
-3. Validates the result as pure MVP, so a regression fails the build.
+4. Validates the result as pure MVP, so a regression fails the build.
 
-On old engines the rest of the runtime degrades too:
+On old engines down to the Chromium 57 support floor, the runtime adapts:
 
-- Below Chromium 80 there are no module workers, so worker startup fails and
-  parsing falls back to the main thread (`WORKER_FALLBACK`).
+- Below Chromium 80 (e.g. Tizen 5.0–6.0, webOS 5–6) and Firefox < 114 there are
+  no module workers; `libbitsub` automatically falls back to a classic worker
+  using an ES2017 worker script and `importScripts()` with
+  `libbitsub.classic.js` so decoding stays off the main thread. Parsing only
+  falls back to the main thread (`WORKER_FALLBACK`) if both module and classic
+  worker startup fail.
 - Below Chromium 64 there is no `ResizeObserver`, so the overlay resizes on
   window `resize` events instead.
-- Below Chromium 66 the host app must polyfill `AbortController`.
+- Below Chromium 66 there is no native `AbortController`; `libbitsub` uses an
+  internal cancellation fallback so no host polyfill is required.
+- Published `dist/` output targets ES2017 and avoids unguarded post-Chromium-57
+  runtime APIs (`globalThis`, `queueMicrotask`, `Promise.prototype.finally`,
+  `Promise.allSettled`, `Array.prototype.flatMap`).
 
 ### webOS-specific notes
 

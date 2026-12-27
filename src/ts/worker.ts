@@ -1,8 +1,11 @@
 import type { WorkerRequest, WorkerResponse } from './types'
-import { getWasmGlueUrl, getWasmUrl } from './wasm'
+import { getWasmClassicGlueUrl, getWasmGlueUrl, getWasmUrl } from './wasm'
+
+export type WorkerScriptMode = 'module' | 'classic'
 
 let sharedWorker: Worker | null = null
 let workerInitPromise: Promise<Worker> | null = null
+let preferClassicWorker = false
 let messageId = 0
 
 const pendingCallbacks = new Map<
@@ -19,7 +22,50 @@ export function isWorkerAvailable(): boolean {
   return typeof Worker !== 'undefined' && typeof window !== 'undefined' && typeof Blob !== 'undefined'
 }
 
-export function createWorkerScript(): string {
+function createInitWasmScript(mode: WorkerScriptMode): string {
+  if (mode === 'classic') {
+    return `
+async function initWasm(wasmUrl, glueUrl) {
+    if (wasmModule) return;
+
+    let jsGlueUrl = glueUrl;
+    if (!jsGlueUrl) {
+        const derivedUrl = new URL(wasmUrl);
+        derivedUrl.pathname = derivedUrl.pathname.replace(/_bg\\.wasm$/, '.classic.js');
+        jsGlueUrl = derivedUrl.href;
+    }
+    if (typeof wasm_bindgen === 'undefined') {
+        importScripts(jsGlueUrl);
+    }
+    const bindgen = typeof wasm_bindgen !== 'undefined' ? wasm_bindgen : self.wasm_bindgen;
+    if (typeof bindgen !== 'function') {
+        throw new Error('Classic WASM glue did not define wasm_bindgen');
+    }
+    const wasmExports = await bindgen({ module_or_path: wasmUrl });
+    wasmModule = bindgen;
+    wasmMemory = wasmExports && wasmExports.memory ? wasmExports.memory : null;
+}`
+  }
+
+  return `
+async function initWasm(wasmUrl, glueUrl) {
+    if (wasmModule) return;
+
+    let jsGlueUrl = glueUrl;
+    if (!jsGlueUrl) {
+        const derivedUrl = new URL(wasmUrl);
+        derivedUrl.pathname = derivedUrl.pathname.replace(/_bg\\.wasm$/, '.js');
+        jsGlueUrl = derivedUrl.href;
+    }
+    const mod = await import(jsGlueUrl);
+    const wasmExports = await mod.default({ module_or_path: wasmUrl });
+    wasmModule = mod;
+    wasmMemory = wasmExports && wasmExports.memory ? wasmExports.memory : null;
+}`
+}
+
+export function createWorkerScript(mode: WorkerScriptMode = 'module'): string {
+  const initWasmSource = createInitWasmScript(mode)
   return `
 let wasmModule = null;
 let wasmMemory = null;
@@ -72,12 +118,11 @@ function buildMetadata(format, parser) {
 }
 
 function buildVobSubMetadata(parser) {
-    return {
-        ...buildMetadata('vobsub', parser),
+    return Object.assign(buildMetadata('vobsub', parser), {
         language: parser.language || '',
         trackId: parser.trackId || '',
         hasIdxMetadata: !!parser.hasIdxMetadata
-    };
+    });
 }
 
 function releaseCachedOffscreenEntry(entry) {
@@ -341,8 +386,8 @@ function renderOffscreenCompositions(surface, frame, canvasWidth, canvasHeight, 
     if (!frame || !frame.compositions || frame.compositions.length === 0) {
         return {
             status: frame ? 'empty' : 'cleared',
-            width: frame?.width || 0,
-            height: frame?.height || 0,
+            width: frame ? frame.width || 0 : 0,
+            height: frame ? frame.height || 0 : 0,
             compositionCount: 0,
             bounds: null
         };
@@ -533,20 +578,7 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
     }
 }
 
-async function initWasm(wasmUrl, glueUrl) {
-    if (wasmModule) return;
-
-    let jsGlueUrl = glueUrl;
-    if (!jsGlueUrl) {
-        const derivedUrl = new URL(wasmUrl);
-        derivedUrl.pathname = derivedUrl.pathname.replace(/_bg\.wasm$/, '.js');
-        jsGlueUrl = derivedUrl.href;
-    }
-    const mod = await import(jsGlueUrl);
-    const wasmExports = await mod.default({ module_or_path: wasmUrl });
-    wasmModule = mod;
-    wasmMemory = wasmExports && wasmExports.memory ? wasmExports.memory : null;
-}
+${initWasmSource}
 
 function convertFrame(frame, isVobSub) {
     try {
@@ -588,7 +620,11 @@ function convertFrame(frame, isVobSub) {
 
 function postResponse(response, transfer, id) {
     if (id !== undefined) response._id = id;
-    self.postMessage(response, transfer && transfer.length > 0 ? transfer : undefined);
+    if (transfer && transfer.length > 0) {
+        self.postMessage(response, transfer);
+    } else {
+        self.postMessage(response);
+    }
 }
 
 function handleLoadVobSub(request, _id, loadFn) {
@@ -631,7 +667,8 @@ function handleRenderAtIndex(format, responseType, request, _id) {
 }
 
 self.onmessage = async function(event) {
-    const { _id, ...request } = event.data;
+    const request = event.data;
+    const _id = request._id;
 
     try {
         switch (request.type) {
@@ -948,7 +985,8 @@ self.onmessage = async function(event) {
             case 'clearDvbCache':
             case 'clearVobSubCache': {
                 const format = request.type === 'clearPgsCache' ? 'pgs' : request.type === 'clearDvbCache' ? 'dvb' : 'vobsub';
-                parsersByFormat[format].get(request.sessionId)?.clearCache();
+                const parser = parsersByFormat[format].get(request.sessionId);
+                if (parser) parser.clearCache();
                 clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'cleared' }, [], _id);
                 break;
@@ -964,19 +1002,22 @@ self.onmessage = async function(event) {
                 break;
             }
             case 'setVobSubDebandEnabled': {
-                vobSubParsers.get(request.sessionId)?.setDebandEnabled(request.enabled);
+                const parser = vobSubParsers.get(request.sessionId);
+                if (parser) parser.setDebandEnabled(request.enabled);
                 clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'debandSet' }, [], _id);
                 break;
             }
             case 'setVobSubDebandThreshold': {
-                vobSubParsers.get(request.sessionId)?.setDebandThreshold(request.threshold);
+                const parser = vobSubParsers.get(request.sessionId);
+                if (parser) parser.setDebandThreshold(request.threshold);
                 clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'debandSet' }, [], _id);
                 break;
             }
             case 'setVobSubDebandRange': {
-                vobSubParsers.get(request.sessionId)?.setDebandRange(request.range);
+                const parser = vobSubParsers.get(request.sessionId);
+                if (parser) parser.setDebandRange(request.range);
                 clearOffscreenSurfaceCache(request.sessionId);
                 postResponse({ type: 'debandSet' }, [], _id);
                 break;
@@ -1165,15 +1206,21 @@ export async function ready(): Promise<void> {
   await getOrCreateWorker()
 }
 
-async function initializeWorker(): Promise<Worker> {
-  const blob = new Blob([createWorkerScript()], { type: 'application/javascript' })
+interface WorkerStartAttemptError {
+  error: Error
+  constructorFailed: boolean
+}
+
+async function startWorker(mode: WorkerScriptMode): Promise<Worker> {
+  const blob = new Blob([createWorkerScript(mode)], { type: 'application/javascript' })
   const workerUrl = URL.createObjectURL(blob)
   let worker: Worker
   try {
-    worker = new Worker(workerUrl, { type: 'module' })
+    worker = mode === 'module' ? new Worker(workerUrl, { type: 'module' }) : new Worker(workerUrl)
   } catch (error) {
     URL.revokeObjectURL(workerUrl)
-    throw error instanceof Error ? error : new Error(String(error))
+    const err = error instanceof Error ? error : new Error(String(error))
+    throw { error: err, constructorFailed: true } satisfies WorkerStartAttemptError
   }
 
   worker.onmessage = (event: MessageEvent<WorkerResponse & { _id?: number }>) => {
@@ -1200,7 +1247,7 @@ async function initializeWorker(): Promise<Worker> {
     const initResponse = await sendToWorkerInstance(worker, {
       type: 'init',
       wasmUrl: getWasmUrl(),
-      glueUrl: getWasmGlueUrl()
+      glueUrl: mode === 'module' ? getWasmGlueUrl() : getWasmClassicGlueUrl()
     })
     if (initResponse.type === 'error') {
       throw new Error(initResponse.message)
@@ -1217,9 +1264,46 @@ async function initializeWorker(): Promise<Worker> {
     try {
       worker.terminate()
     } catch {}
-    throw workerError
+    throw { error: workerError, constructorFailed: false } satisfies WorkerStartAttemptError
   } finally {
     URL.revokeObjectURL(workerUrl)
+  }
+}
+
+function unwrapAttemptError(error: unknown): WorkerStartAttemptError {
+  if (error && typeof error === 'object' && 'error' in error && 'constructorFailed' in error) {
+    return error as WorkerStartAttemptError
+  }
+  return {
+    error: error instanceof Error ? error : new Error(String(error)),
+    constructorFailed: false
+  }
+}
+
+async function initializeWorker(): Promise<Worker> {
+  if (preferClassicWorker) {
+    try {
+      return await startWorker('classic')
+    } catch (error) {
+      throw unwrapAttemptError(error).error
+    }
+  }
+
+  try {
+    return await startWorker('module')
+  } catch (moduleFailure) {
+    const moduleAttempt = unwrapAttemptError(moduleFailure)
+    try {
+      const worker = await startWorker('classic')
+      preferClassicWorker = true
+      return worker
+    } catch (classicFailure) {
+      const classicAttempt = unwrapAttemptError(classicFailure)
+      if (moduleAttempt.constructorFailed || /module|import|syntax/i.test(moduleAttempt.error.message)) {
+        throw classicAttempt.error
+      }
+      throw moduleAttempt.error
+    }
   }
 }
 
@@ -1263,7 +1347,12 @@ function sendToWorkerInstance(
     if ('canvas' in request && request.canvas) transfers.push(request.canvas)
 
     try {
-      worker.postMessage({ ...request, _id: id }, transfers)
+      const payload = { ...request, _id: id }
+      if (transfers.length > 0) {
+        worker.postMessage(payload, transfers)
+      } else {
+        worker.postMessage(payload)
+      }
     } catch (error) {
       pendingCallbacks.delete(id)
       clearTimeout(timeoutId)
@@ -1288,6 +1377,7 @@ export function resetWorkerForTests(): void {
   }
   sharedWorker = null
   workerInitPromise = null
+  preferClassicWorker = false
   for (const [, callback] of pendingCallbacks) {
     callback.reject(new Error('Worker reset for tests'))
   }

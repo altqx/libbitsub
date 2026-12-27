@@ -202,7 +202,7 @@ function evaluatePayload(payload) {
     return 1
   }
 
-  for (const name of ['software', 'canvas2d']) {
+  for (const name of ['software', 'canvas2d', 'classicWorker']) {
     if (results[name]?.status !== 'ok' || results[name]?.libbitsub !== true) {
       console.error(`Required libbitsub backend did not pass: ${name}`)
       return 1

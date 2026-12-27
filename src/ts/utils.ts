@@ -356,29 +356,30 @@ export function binarySearchTimestamp(timestamps: Float64Array, timeMs: number):
 }
 
 export function convertFrameData(frame: FrameData): SubtitleData {
-  const compositionData: SubtitleCompositionData[] = frame.compositions.flatMap((comp) => {
+  const compositionData: SubtitleCompositionData[] = []
+  for (const comp of frame.compositions) {
     if (frame.preTrimmed) {
       const clampedPixels = toClampedView(comp.rgba)
       if (comp.width <= 0 || comp.height <= 0 || clampedPixels.length !== comp.width * comp.height * 4) {
-        return []
+        continue
       }
-      return {
+      compositionData.push({
         pixelData: new ImageData(clampedPixels, comp.width, comp.height),
         x: comp.x,
         y: comp.y
-      }
+      })
+      continue
     }
 
     const trimmed = trimTransparentImageData(comp.rgba, comp.width, comp.height)
+    if (!trimmed) continue
 
-    if (!trimmed) return []
-
-    return {
+    compositionData.push({
       pixelData: trimmed.pixelData,
       x: comp.x + trimmed.offsetX,
       y: comp.y + trimmed.offsetY
-    }
-  })
+    })
+  }
 
   return { width: frame.width, height: frame.height, compositionData }
 }
