@@ -2,7 +2,9 @@
  * Optional player integrations for libbitsub.
  *
  * Prefer deep imports (`libbitsub/videojs`, `libbitsub/shaka`, `libbitsub/hlsjs`,
- * `libbitsub/react`) so unused peer dependencies stay out of your bundle.
+ * `libbitsub/react`) so unused adapters stay out of your bundle. React bindings
+ * (`useBitSub`, `BitSubOverlay`) live under `libbitsub/react` so this barrel
+ * remains free of peer dependencies.
  *
  * @module
  */
@@ -28,12 +30,3 @@ export {
 export { attachBitSubToShaka, type BitSubShakaHandle, type BitSubShakaOptions, type ShakaPlayerLike } from './shaka'
 
 export { attachBitSubToHls, type BitSubHlsHandle, type BitSubHlsOptions, type HlsLike } from './hlsjs'
-
-export {
-  BitSubOverlay,
-  useBitSub,
-  type BitSubOverlayProps,
-  type BitSubReactSource,
-  type UseBitSubOptions,
-  type UseBitSubResult
-} from './react'

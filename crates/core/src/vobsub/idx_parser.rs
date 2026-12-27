@@ -122,30 +122,36 @@ pub fn parse_idx(idx_content: &str) -> IdxParseResult {
                 .strip_prefix("filepos:")
                 .map(|s| s.trim());
 
-            if let Some(filepos_hex) = filepos_str {
-                let parts: Vec<&str> = time_str.split(':').collect();
-                if parts.len() == 4
-                    && let (Ok(h), Ok(m), Ok(s), Ok(ms)) = (
-                        parts[0].parse::<u32>(),
-                        parts[1].parse::<u32>(),
-                        parts[2].parse::<u32>(),
-                        parts[3].parse::<u32>(),
-                    )
-                {
-                    let timestamp_ms = h * 3600000 + m * 60000 + s * 1000 + ms;
-
-                    if let Ok(file_position) = u64::from_str_radix(filepos_hex, 16) {
-                        result.timestamps.push(VobSubTimestamp {
-                            timestamp_ms,
-                            file_position,
-                        });
-                    }
-                }
+            if let Some(filepos_hex) = filepos_str
+                && let Some(timestamp_ms) = parse_idx_timestamp_ms(time_str)
+                && let Ok(file_position) = u64::from_str_radix(filepos_hex, 16)
+            {
+                result.timestamps.push(VobSubTimestamp {
+                    timestamp_ms,
+                    file_position,
+                });
             }
         }
     }
 
     result
+}
+
+fn parse_idx_timestamp_ms(time_str: &str) -> Option<u32> {
+    let mut parts = time_str.split(':');
+    let h = parts.next()?.parse::<u64>().ok()?;
+    let m = parts.next()?.parse::<u64>().ok()?;
+    let s = parts.next()?.parse::<u64>().ok()?;
+    let ms = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let total_ms = h
+        .checked_mul(3_600_000)?
+        .checked_add(m.checked_mul(60_000)?)?
+        .checked_add(s.checked_mul(1_000)?)?
+        .checked_add(ms)?;
+    u32::try_from(total_ms).ok()
 }
 
 #[cfg(test)]
@@ -171,6 +177,27 @@ timestamp: 00:00:05:500, filepos: 00001000
         assert_eq!(result.timestamps.len(), 2);
         assert_eq!(result.timestamps[0].timestamp_ms, 1000);
         assert_eq!(result.timestamps[1].timestamp_ms, 5500);
+    }
+
+    #[test]
+    fn test_parse_idx_skips_overflowing_timestamps() {
+        let idx = "\
+timestamp: 00:00:01:000, filepos: 00000000
+timestamp: 1193:02:47:295, filepos: 00000100
+timestamp: 1193:02:47:296, filepos: 00000200
+timestamp: 1194:00:00:000, filepos: 00000300
+timestamp: 00:71583:00:000, filepos: 00000400
+timestamp: 00:00:4294968:000, filepos: 00000500
+timestamp: 99999999999999999999:00:00:000, filepos: 00000600
+timestamp: 00:00:05:000, filepos: 00000700
+";
+
+        let result = parse_idx(idx);
+
+        assert_eq!(result.timestamps.len(), 3);
+        assert_eq!(result.timestamps[0].timestamp_ms, 1000);
+        assert_eq!(result.timestamps[1].timestamp_ms, u32::MAX);
+        assert_eq!(result.timestamps[2].timestamp_ms, 5000);
     }
 
     #[test]

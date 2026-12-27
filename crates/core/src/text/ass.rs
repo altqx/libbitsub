@@ -19,8 +19,7 @@ use crate::encode::EncodeError;
 use crate::text::ir::{
     AnimatedTransform, AssColor, BorderStyle, ClipShape, ClipSpec, DrawingCommand, EmbeddedFont,
     EventEffect, FadeEffect, KaraokeKind, KaraokeTiming, MoveEffect, OverrideOp,
-    ParsedTextDocument, ScriptInfo, SpanContent, StyledSpan, TextFormat, TextStyle,
-    TimedTextEvent,
+    ParsedTextDocument, ScriptInfo, SpanContent, StyledSpan, TextFormat, TextStyle, TimedTextEvent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +152,11 @@ pub fn parse_ass(input: &str) -> Result<ParsedTextDocument, EncodeError> {
         // Handle `[Fonts]` separately because UUencoded payloads may start with `;` (ASCII 59)!
         if section == Section::Fonts {
             if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "fontname:") {
-                flush_embedded_font(&mut cur_font_name, &mut cur_font_encoded, &mut embedded_fonts);
+                flush_embedded_font(
+                    &mut cur_font_name,
+                    &mut cur_font_encoded,
+                    &mut embedded_fonts,
+                );
                 cur_font_name = Some(rest.trim().to_string());
             } else if cur_font_name.is_some() {
                 cur_font_encoded.push_str(trimmed);
@@ -200,7 +203,11 @@ pub fn parse_ass(input: &str) -> Result<ParsedTextDocument, EncodeError> {
     }
 
     if section == Section::Fonts {
-        flush_embedded_font(&mut cur_font_name, &mut cur_font_encoded, &mut embedded_fonts);
+        flush_embedded_font(
+            &mut cur_font_name,
+            &mut cur_font_encoded,
+            &mut embedded_fonts,
+        );
     }
 
     Ok(ParsedTextDocument {
@@ -628,7 +635,7 @@ fn parse_ass_style_color(raw: &str) -> Option<AssColor> {
         .or_else(|| s.strip_prefix("h"))
     {
         let hex = hex_raw.trim_end_matches('&').trim();
-        if hex.is_empty() {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         // Take up to the last 8 hex digits (matching libass/strtoul wrapping behavior).
@@ -776,8 +783,7 @@ fn parse_ass_timestamp(raw: &str) -> Option<u32> {
         let ms = match frac.len() {
             1 => (frac.as_bytes()[0] - b'0') as u32 * 100,
             2 => {
-                ((frac.as_bytes()[0] - b'0') as u32 * 10 + (frac.as_bytes()[1] - b'0') as u32)
-                    * 10
+                ((frac.as_bytes()[0] - b'0') as u32 * 10 + (frac.as_bytes()[1] - b'0') as u32) * 10
             }
             _ => {
                 (frac.as_bytes()[0] - b'0') as u32 * 100
@@ -985,8 +991,7 @@ impl AssInlineState {
             }
             other => {
                 let disc = std::mem::discriminant(other);
-                self.overrides
-                    .retain(|o| std::mem::discriminant(o) != disc);
+                self.overrides.retain(|o| std::mem::discriminant(o) != disc);
             }
         }
         self.overrides.push(op);
@@ -1020,40 +1025,38 @@ fn parse_ass_dialogue_text(text: &str, event: &mut TimedTextEvent) {
                 buf.push('{');
                 pos += 1;
             }
-            b'\\' if state.drawing_scale == 0 && pos + 1 < bytes.len() => {
-                match bytes[pos + 1] {
-                    b'N' => {
-                        flush_ass_buffer(&mut buf, &state, &mut event.spans);
-                        event.spans.push(StyledSpan {
-                            content: SpanContent::HardBreak,
-                            overrides: Vec::new(),
-                            transforms: Vec::new(),
-                            karaoke: None,
-                            reveal_offset_ms: None,
-                        });
-                        pos += 2;
-                    }
-                    b'n' => {
-                        flush_ass_buffer(&mut buf, &state, &mut event.spans);
-                        event.spans.push(StyledSpan {
-                            content: SpanContent::SoftBreak,
-                            overrides: Vec::new(),
-                            transforms: Vec::new(),
-                            karaoke: None,
-                            reveal_offset_ms: None,
-                        });
-                        pos += 2;
-                    }
-                    b'h' => {
-                        buf.push('\u{00A0}');
-                        pos += 2;
-                    }
-                    _ => {
-                        buf.push('\\');
-                        pos += 1;
-                    }
+            b'\\' if state.drawing_scale == 0 && pos + 1 < bytes.len() => match bytes[pos + 1] {
+                b'N' => {
+                    flush_ass_buffer(&mut buf, &state, &mut event.spans);
+                    event.spans.push(StyledSpan {
+                        content: SpanContent::HardBreak,
+                        overrides: Vec::new(),
+                        transforms: Vec::new(),
+                        karaoke: None,
+                        reveal_offset_ms: None,
+                    });
+                    pos += 2;
                 }
-            }
+                b'n' => {
+                    flush_ass_buffer(&mut buf, &state, &mut event.spans);
+                    event.spans.push(StyledSpan {
+                        content: SpanContent::SoftBreak,
+                        overrides: Vec::new(),
+                        transforms: Vec::new(),
+                        karaoke: None,
+                        reveal_offset_ms: None,
+                    });
+                    pos += 2;
+                }
+                b'h' => {
+                    buf.push('\u{00A0}');
+                    pos += 2;
+                }
+                _ => {
+                    buf.push('\\');
+                    pos += 1;
+                }
+            },
             _ => {
                 let ch = text[pos..].chars().next().unwrap();
                 buf.push(ch);
@@ -1147,11 +1150,7 @@ impl TagTarget<'_> {
         }
     }
 
-    fn clear_override(
-        &self,
-        state: &mut AssInlineState,
-        predicate: impl Fn(&OverrideOp) -> bool,
-    ) {
+    fn clear_override(&self, state: &mut AssInlineState, predicate: impl Fn(&OverrideOp) -> bool) {
         if matches!(self, TagTarget::Event(_)) {
             state.remove_override_matching(predicate);
         }
@@ -2155,16 +2154,31 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an5\\pos(960,540)\\org(100,
 
         let s0 = &ev.spans[0];
         assert_eq!(s0.content, SpanContent::Text("Styled".into()));
-        assert!(s0.overrides.contains(&OverrideOp::FontName("Noto Sans".into())));
+        assert!(
+            s0.overrides
+                .contains(&OverrideOp::FontName("Noto Sans".into()))
+        );
         assert!(s0.overrides.contains(&OverrideOp::FontSize(42.0)));
         assert!(s0.overrides.contains(&OverrideOp::Bold(700)));
         assert!(s0.overrides.contains(&OverrideOp::Italic(true)));
         assert!(s0.overrides.contains(&OverrideOp::Underline(true)));
         assert!(s0.overrides.contains(&OverrideOp::StrikeOut(true)));
-        assert!(s0.overrides.contains(&OverrideOp::PrimaryColor([0x33, 0x22, 0x11])));
-        assert!(s0.overrides.contains(&OverrideOp::SecondaryColor([0x66, 0x55, 0x44])));
-        assert!(s0.overrides.contains(&OverrideOp::OutlineColor([0x99, 0x88, 0x77])));
-        assert!(s0.overrides.contains(&OverrideOp::BackColor([0xCC, 0xBB, 0xAA])));
+        assert!(
+            s0.overrides
+                .contains(&OverrideOp::PrimaryColor([0x33, 0x22, 0x11]))
+        );
+        assert!(
+            s0.overrides
+                .contains(&OverrideOp::SecondaryColor([0x66, 0x55, 0x44]))
+        );
+        assert!(
+            s0.overrides
+                .contains(&OverrideOp::OutlineColor([0x99, 0x88, 0x77]))
+        );
+        assert!(
+            s0.overrides
+                .contains(&OverrideOp::BackColor([0xCC, 0xBB, 0xAA]))
+        );
         assert!(s0.overrides.contains(&OverrideOp::AllAlpha(127)));
         assert!(s0.overrides.contains(&OverrideOp::PrimaryAlpha(255)));
         assert!(s0.overrides.contains(&OverrideOp::Border(3.0)));
@@ -2333,9 +2347,11 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(10,20,300,400,500,2500
                 ],
             }
         );
-        assert!(spans[0]
-            .overrides
-            .contains(&OverrideOp::DrawingBaselineOffset(-10.0)));
+        assert!(
+            spans[0]
+                .overrides
+                .contains(&OverrideOp::DrawingBaselineOffset(-10.0))
+        );
         assert_eq!(spans[1].content, SpanContent::Text("After".into()));
     }
 
@@ -2394,7 +2410,11 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(10,20,300,400,500,2500
         let doc = parse_ass(ass).unwrap();
         let spans = &doc.events[0].spans;
         assert_eq!(spans[0].content, SpanContent::Text("RedBold".into()));
-        assert!(spans[0].overrides.contains(&OverrideOp::PrimaryColor([255, 0, 0])));
+        assert!(
+            spans[0]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([255, 0, 0]))
+        );
         assert!(spans[0].overrides.contains(&OverrideOp::Bold(700)));
 
         assert_eq!(spans[1].content, SpanContent::Text("Plain".into()));
@@ -2440,8 +2460,36 @@ Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(10,20,300,400,500,2500
             doc.events[0].spans[0].content,
             SpanContent::Text(format!("ok{tail}"))
         );
-        assert!(doc.events[0].spans[0]
-            .overrides
-            .contains(&OverrideOp::Bold(700)));
+        assert!(
+            doc.events[0].spans[0]
+                .overrides
+                .contains(&OverrideOp::Bold(700))
+        );
+    }
+
+    #[test]
+    fn ignores_non_ascii_and_malformed_style_colors_without_panicking() {
+        assert_eq!(parse_ass_style_color("&H€€€"), None);
+        assert_eq!(parse_ass_style_color("&H€12345678"), None);
+        assert_eq!(parse_ass_style_color("&H12345678€"), None);
+        assert_eq!(
+            parse_ass_style_color("&H000011223344"),
+            Some(AssColor::rgba(0x44, 0x33, 0x22, 255 - 0x11))
+        );
+
+        let ass = "\
+[V4+ Styles]
+Format: Name, PrimaryColour
+Style: Bad, &H€€€
+
+[Events]
+Dialogue: 0,0:00:00.00,0:00:01.00,Bad,,0,0,0,,Safe
+";
+        let doc = parse_ass(ass).unwrap();
+        assert_eq!(doc.styles.len(), 1);
+        assert_eq!(
+            doc.styles[0].primary_color,
+            TextStyle::default().primary_color
+        );
     }
 }

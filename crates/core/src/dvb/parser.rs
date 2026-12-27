@@ -326,8 +326,7 @@ impl DvbParser {
         }
         self.pending.extend_from_slice(chunk);
         let before = self.cues.len();
-        let (spans, consumed) =
-            scan_timed_stream_spans(&self.pending, TrailingNoiseMode::Discard);
+        let (spans, consumed) = scan_timed_stream_spans(&self.pending, TrailingNoiseMode::Discard);
         if !spans.is_empty() {
             let added_bytes: usize = spans.iter().map(|s| s.end - s.start).sum();
             self.storage.reserve(added_bytes);
@@ -347,8 +346,7 @@ impl DvbParser {
 
     pub fn finish_feed(&mut self) -> usize {
         if !self.pending.is_empty() {
-            let (spans, consumed) =
-                scan_timed_stream_spans(&self.pending, TrailingNoiseMode::Keep);
+            let (spans, consumed) = scan_timed_stream_spans(&self.pending, TrailingNoiseMode::Keep);
             if !spans.is_empty() {
                 let added_bytes: usize = spans.iter().map(|s| s.end - s.start).sum();
                 self.storage.reserve(added_bytes);
@@ -453,7 +451,11 @@ impl DvbParser {
     }
 
     pub fn find_index_at_timestamp(&self, time_ms: f64) -> i32 {
-        if self.timestamps_ms.is_empty() {
+        if self.timestamps_ms.is_empty()
+            || !time_ms.is_finite()
+            || time_ms < 0.0
+            || time_ms > u32::MAX as f64
+        {
             return -1;
         }
 
@@ -689,26 +691,12 @@ mod tests {
         page.extend_from_slice(&[0x01, 0x00, 0x00, 0x0A, 0x00, 0x14]);
 
         let region = vec![
-            0x01,
-            0x08,
-            0x00, 0x04,
-            0x00, 0x02,
-            0x0C,
-            0x00,
-            0x00,
-            0x00,
-            0x00, 0x01,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
+            0x01, 0x08, 0x00, 0x04, 0x00, 0x02, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00,
         ];
 
         let top_field = [0x12, 0x01, 0x02, 0x00, 0x00, 0xF0];
-        let mut object = vec![
-            0x00, 0x01,
-            0x00,
-        ];
+        let mut object = vec![0x00, 0x01, 0x00];
         object.extend_from_slice(&(top_field.len() as u16).to_be_bytes());
         object.extend_from_slice(&0u16.to_be_bytes());
         object.extend_from_slice(&top_field);
@@ -783,6 +771,25 @@ mod tests {
     }
 
     #[test]
+    fn find_index_at_timestamp_rejects_negative_nan_and_overflow_timestamps() {
+        let payload = build_simple_display_set();
+        let framed = encode_dv_frame(0, &payload);
+        let mut parser = DvbParser::new();
+
+        parser.parse(&framed);
+
+        assert_eq!(parser.find_index_at_timestamp(0.0), 0);
+        assert_eq!(parser.find_index_at_timestamp(-0.5), -1);
+        assert_eq!(parser.find_index_at_timestamp(-100.0), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::NAN), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::NEG_INFINITY), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::INFINITY), -1);
+        assert_eq!(parser.find_index_at_timestamp(u32::MAX as f64 + 1.0), -1);
+        assert!(parser.render_at_timestamp(-0.1).is_none());
+        assert!(parser.render_at_timestamp(f64::NAN).is_none());
+    }
+
+    #[test]
     fn clear_screen_is_not_reported_as_a_render_failure() {
         let framed = encode_dv_frame(90_000, &build_page_only(0, false));
         let mut parser = DvbParser::new();
@@ -828,10 +835,8 @@ mod tests {
         let mut payload = build_page_only(0, true);
         payload.truncate(payload.len() - 7);
         let region = vec![
-            0x01, 0x10,
-            0x00, 0x04, 0x00, 0x02,
-            0x0C, 0x00, 0x00, 0x00,
-            0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x10, 0x00, 0x04, 0x00, 0x02, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00,
         ];
         payload.extend(segment(REGION_COMPOSITION, 1, &region));
         payload.extend(segment(END_OF_DISPLAY_SET, 1, &[]));
@@ -958,8 +963,8 @@ mod tests {
             let mut pcs = vec![0x05, (1 << 4) | (PAGE_STATE_NORMAL << 2)];
             pcs.extend_from_slice(&[0x01, 0x00, 0x00, 0x0A, 0x00, 0x14]);
             let rcs = vec![
-                0x01, 0x10,
-                0x00, 0x08, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04, 0x00, 0x00,
+                0x01, 0x10, 0x00, 0x08, 0x00, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x04,
+                0x00, 0x00,
             ];
             let top = [0x11, 0x22, 0x00, 0xF0];
             let mut obj = vec![0x00, 0x02, 0x10];
@@ -990,9 +995,8 @@ mod tests {
             let mut pcs = vec![0x04, (2 << 4) | (PAGE_STATE_ACQUISITION << 2)];
             pcs.extend_from_slice(&[0x02, 0x00, 0x00, 0x20, 0x00, 0x30]);
             let rcs = vec![
-                0x02, 0x08,
-                0x00, 0x08, 0x00, 0x02, 0x04,
-                0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0x08, 0x00, 0x08, 0x00, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+                0x00, 0x00,
             ];
             let top = [0x10, 0x6D, 0x00, 0xF0];
             let mut obj = vec![0x00, 0x03, 0x00];
@@ -1110,12 +1114,7 @@ mod tests {
     fn five_thousand_cues_retained_without_memory_limit_drop() {
         let mut pcs = vec![0x02, PAGE_STATE_MODE_CHANGE << 2];
         pcs.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        let rcs = vec![
-            0x01, 0x08, 0x05, 0x00,
-            0x00, 0xC8,
-            0x08,
-            0x00, 0x00, 0x10,
-        ];
+        let rcs = vec![0x01, 0x08, 0x05, 0x00, 0x00, 0xC8, 0x08, 0x00, 0x00, 0x10];
         let mut payload = vec![0x20, 0x00];
         payload.extend(segment(PAGE_COMPOSITION, 1, &pcs));
         payload.extend(segment(REGION_COMPOSITION, 1, &rcs));

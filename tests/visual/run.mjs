@@ -4,11 +4,12 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { access } from 'node:fs/promises'
 import { constants } from 'node:fs'
-import { extname, join, resolve } from 'node:path'
+import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readFile } from 'node:fs/promises'
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
+const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`
 const timeoutMs = Number(process.env.VISUAL_TIMEOUT_MS || 20000)
 
 const MIME = {
@@ -98,8 +99,8 @@ async function startServer() {
       }
 
       if (pathname === '/') pathname = '/tests/visual/index.html'
-      const filePath = join(root, pathname.replace(/^\//, ''))
-      if (!filePath.startsWith(root)) {
+      const filePath = resolve(root, pathname.replace(/^\/+/, ''))
+      if (!filePath.startsWith(rootPrefix)) {
         res.writeHead(403)
         res.end('forbidden')
         return

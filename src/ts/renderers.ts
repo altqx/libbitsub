@@ -67,6 +67,42 @@ const DEFAULT_DISPLAY_SETTINGS: SubtitleDisplaySettings = {
   opacity: 1.0
 }
 
+function clampFiniteDisplaySetting(value: number | undefined, fallback: number, min: number, max: number): number {
+  const resolved = value !== undefined && Number.isFinite(value) ? value : fallback
+  return Math.max(min, Math.min(max, resolved))
+}
+
+function normalizeDisplaySettings(
+  settings: Partial<SubtitleDisplaySettings> | undefined,
+  base: SubtitleDisplaySettings
+): SubtitleDisplaySettings {
+  if (!settings) return { ...base }
+  const rawAspect = settings.aspectMode ?? base.aspectMode
+  const aspectMode =
+    rawAspect === 'stretch' || rawAspect === 'contain' || rawAspect === 'cover'
+      ? rawAspect
+      : DEFAULT_DISPLAY_SETTINGS.aspectMode
+  const rawAlign = settings.horizontalAlign ?? base.horizontalAlign
+  const horizontalAlign =
+    rawAlign === 'left' || rawAlign === 'center' || rawAlign === 'right'
+      ? rawAlign
+      : DEFAULT_DISPLAY_SETTINGS.horizontalAlign
+  return {
+    scale: clampFiniteDisplaySetting(settings.scale, base.scale, 0.1, 3.0),
+    aspectMode,
+    verticalOffset: clampFiniteDisplaySetting(settings.verticalOffset, base.verticalOffset, -50, 50),
+    horizontalOffset: clampFiniteDisplaySetting(settings.horizontalOffset, base.horizontalOffset, -50, 50),
+    horizontalAlign,
+    bottomPadding: clampFiniteDisplaySetting(settings.bottomPadding, base.bottomPadding, 0, 50),
+    safeArea: clampFiniteDisplaySetting(settings.safeArea, base.safeArea, 0, 25),
+    opacity: clampFiniteDisplaySetting(settings.opacity, base.opacity, 0, 1)
+  }
+}
+
+function toCanvasPixelSize(cssSize: number, pixelRatio: number): number {
+  return Math.max(1, Math.round(cssSize * pixelRatio))
+}
+
 const ON_DEMAND_VOBSUB_MIN_BYTES = 1 * 1024 * 1024
 const ON_DEMAND_VOBSUB_WINDOW_BYTES = 256 * 1024
 const ON_DEMAND_VOBSUB_LAST_CUE_BYTES = 65_536
@@ -98,10 +134,7 @@ interface RenderFrameOutcome {
   warning: SubtitleDiagnosticWarning | null
 }
 
-type CueRenderOutcome =
-  | { status: 'ready'; data: SubtitleData }
-  | { status: 'empty' }
-  | { status: 'pending' }
+type CueRenderOutcome = { status: 'ready'; data: SubtitleData } | { status: 'empty' } | { status: 'pending' }
 
 interface OffscreenFrameMetadata {
   width: number | null
@@ -315,7 +348,7 @@ abstract class BaseVideoSubtitleRenderer {
     this.onEvent = options.onEvent
     this.onWarning = options.onWarning
     this.debug = Boolean(options.debug)
-    this.displaySettings = { ...DEFAULT_DISPLAY_SETTINGS, ...options.displaySettings }
+    this.displaySettings = normalizeDisplaySettings(options.displaySettings, DEFAULT_DISPLAY_SETTINGS)
     this.timeOffset = options.timeOffset ?? 0
     this.cacheLimit = Math.max(0, Math.floor(options.cacheLimit ?? 24))
     this.prefetchBefore = Math.max(0, Math.floor(options.prefetchWindow?.before ?? 0))
@@ -520,42 +553,22 @@ abstract class BaseVideoSubtitleRenderer {
   /** Set display settings and force re-render */
   setDisplaySettings(settings: Partial<SubtitleDisplaySettings>): void {
     const prev = this.displaySettings
-    const scale = Math.max(0.1, Math.min(3.0, settings.scale ?? prev.scale))
-    const rawAspect = settings.aspectMode ?? prev.aspectMode
-    const aspectMode =
-      rawAspect === 'stretch' || rawAspect === 'contain' || rawAspect === 'cover'
-        ? rawAspect
-        : DEFAULT_DISPLAY_SETTINGS.aspectMode
-    const verticalOffset = Math.max(-50, Math.min(50, settings.verticalOffset ?? prev.verticalOffset))
-    const horizontalOffset = Math.max(-50, Math.min(50, settings.horizontalOffset ?? prev.horizontalOffset))
-    const horizontalAlign = settings.horizontalAlign ?? prev.horizontalAlign
-    const bottomPadding = Math.max(0, Math.min(50, settings.bottomPadding ?? prev.bottomPadding))
-    const safeArea = Math.max(0, Math.min(25, settings.safeArea ?? prev.safeArea))
-    const opacity = Math.max(0, Math.min(1, settings.opacity ?? prev.opacity))
+    const next = normalizeDisplaySettings(settings, prev)
 
     if (
-      scale === prev.scale &&
-      aspectMode === prev.aspectMode &&
-      verticalOffset === prev.verticalOffset &&
-      horizontalOffset === prev.horizontalOffset &&
-      horizontalAlign === prev.horizontalAlign &&
-      bottomPadding === prev.bottomPadding &&
-      safeArea === prev.safeArea &&
-      opacity === prev.opacity
+      next.scale === prev.scale &&
+      next.aspectMode === prev.aspectMode &&
+      next.verticalOffset === prev.verticalOffset &&
+      next.horizontalOffset === prev.horizontalOffset &&
+      next.horizontalAlign === prev.horizontalAlign &&
+      next.bottomPadding === prev.bottomPadding &&
+      next.safeArea === prev.safeArea &&
+      next.opacity === prev.opacity
     ) {
       return
     }
 
-    this.displaySettings = {
-      scale,
-      aspectMode,
-      verticalOffset,
-      horizontalOffset,
-      horizontalAlign,
-      bottomPadding,
-      safeArea,
-      opacity
-    }
+    this.displaySettings = next
 
     this.lastDirtyRect = null
     this.canvasNeedsFullClear = true
@@ -1077,8 +1090,8 @@ abstract class BaseVideoSubtitleRenderer {
 
       const bounds = this.getVideoContentBounds()
       const pixelRatio = this.getDevicePixelRatio()
-      const width = Math.max(1, bounds.width * pixelRatio)
-      const height = Math.max(1, bounds.height * pixelRatio)
+      const width = toCanvasPixelSize(bounds.width, pixelRatio)
+      const height = toCanvasPixelSize(bounds.height, pixelRatio)
 
       await renderer.setCanvas(this.canvas, width, height)
       if (this.disposed) {
@@ -1119,8 +1132,8 @@ abstract class BaseVideoSubtitleRenderer {
 
       const bounds = this.getVideoContentBounds()
       const pixelRatio = this.getDevicePixelRatio()
-      const width = Math.max(1, bounds.width * pixelRatio)
-      const height = Math.max(1, bounds.height * pixelRatio)
+      const width = toCanvasPixelSize(bounds.width, pixelRatio)
+      const height = toCanvasPixelSize(bounds.height, pixelRatio)
 
       await renderer.setCanvas(this.canvas, width, height)
       if (this.disposed) {
@@ -1185,16 +1198,25 @@ abstract class BaseVideoSubtitleRenderer {
 
     const rect = videoRect ?? this.video.getBoundingClientRect()
     const containerRect = containerElement.getBoundingClientRect()
+    const rectLeft = rect.left ?? rect.x
+    const rectTop = rect.top ?? rect.y
+    const containerLeft = containerRect.left ?? containerRect.x
+    const containerTop = containerRect.top ?? containerRect.y
     return {
-      x: (rect.left ?? rect.x) - (containerRect.left ?? containerRect.x),
-      y: (rect.top ?? rect.y) - (containerRect.top ?? containerRect.y)
+      x: Number.isFinite(rectLeft) && Number.isFinite(containerLeft) ? rectLeft - containerLeft : 0,
+      y: Number.isFinite(rectTop) && Number.isFinite(containerTop) ? rectTop - containerTop : 0
     }
   }
 
   protected getVideoContentBounds(videoRect?: DOMRect): { x: number; y: number; width: number; height: number } {
     const rect = videoRect ?? this.video.getBoundingClientRect()
-    const videoWidth = this.video.videoWidth || rect.width
-    const videoHeight = this.video.videoHeight || rect.height
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+      return { x: 0, y: 0, width: 0, height: 0 }
+    }
+    const videoWidth =
+      Number.isFinite(this.video.videoWidth) && this.video.videoWidth > 0 ? this.video.videoWidth : rect.width
+    const videoHeight =
+      Number.isFinite(this.video.videoHeight) && this.video.videoHeight > 0 ? this.video.videoHeight : rect.height
 
     const elementAspect = rect.width / rect.height
     const videoAspect = videoWidth / videoHeight
@@ -1229,12 +1251,22 @@ abstract class BaseVideoSubtitleRenderer {
 
     const videoRect = this.video.getBoundingClientRect()
     const bounds = this.getVideoContentBounds(videoRect)
-    const width = bounds.width > 0 ? bounds.width : this.video.videoWidth || 1920
-    const height = bounds.height > 0 ? bounds.height : this.video.videoHeight || 1080
+    const width =
+      bounds.width > 0
+        ? bounds.width
+        : Number.isFinite(this.video.videoWidth) && this.video.videoWidth > 0
+          ? this.video.videoWidth
+          : 1920
+    const height =
+      bounds.height > 0
+        ? bounds.height
+        : Number.isFinite(this.video.videoHeight) && this.video.videoHeight > 0
+          ? this.video.videoHeight
+          : 1080
 
     const pixelRatio = this.getDevicePixelRatio()
-    const pixelWidth = Math.max(1, width * pixelRatio)
-    const pixelHeight = Math.max(1, height * pixelRatio)
+    const pixelWidth = toCanvasPixelSize(width, pixelRatio)
+    const pixelHeight = toCanvasPixelSize(height, pixelRatio)
 
     const mountOffset = this.getCanvasMountOffset(videoRect)
     const styleLeft = `${mountOffset.x + bounds.x}px`
@@ -1315,7 +1347,11 @@ abstract class BaseVideoSubtitleRenderer {
   protected abstract renderAtTime(time: number): SubtitleData | undefined
   protected abstract findCurrentIndex(time: number): number
   protected abstract getRenderOutcome(index: number): CueRenderOutcome
-  protected abstract buildCueMetadata(index: number, frameData?: SubtitleData | null): SubtitleCueMetadata | null
+  protected abstract buildCueMetadata(
+    index: number,
+    frameData?: SubtitleData | null,
+    includeBounds?: boolean
+  ): SubtitleCueMetadata | null
   protected abstract getWorkerRendererState(): WorkerRendererState
 
   protected renderAtIndex(index: number): SubtitleData | undefined {
@@ -1390,7 +1426,11 @@ abstract class BaseVideoSubtitleRenderer {
 
     const cue =
       currentIndex >= 0
-        ? this.buildCueMetadata(currentIndex, outcome.status === 'pending' ? undefined : outcome.data)
+        ? this.buildCueMetadata(
+            currentIndex,
+            outcome.status === 'pending' ? undefined : outcome.data,
+            outcome.status !== 'pending'
+          )
         : null
     this.emitCueChange(cue)
     if (this.debug) {
@@ -1803,6 +1843,8 @@ abstract class BaseVideoSubtitleRenderer {
     return null
   }
 
+  protected onOffscreenPresentSuccess(_index: number): void {}
+
   private renderFrameWorkerOffscreen(time: number, index: number): RenderFrameOutcome {
     const state = this.getWorkerRendererState()
     if (!state.sessionId || !state.workerReady) {
@@ -1871,36 +1913,49 @@ abstract class BaseVideoSubtitleRenderer {
         }
         if (response.status === 'failed') {
           const rawIssue = response.renderIssue?.trim() || ''
+          const emitFailure = () => {
+            const warning = warningFromRenderIssue(rawIssue || null, {
+              format: this.format,
+              cueIndex: index
+            })
+            if (warning) {
+              this.emitWarning(warning)
+            }
+            this.recordOffscreenRenderCompletion(
+              time,
+              index,
+              'failed',
+              response.width ?? null,
+              response.height ?? null,
+              response.compositionCount ?? 0,
+              startedAt
+            )
+            if (response.fatal) {
+              this.fallbackFromWorkerOffscreen(response.renderIssue || 'Offscreen presentation failed.')
+            }
+          }
           if (index >= 0 && (rawIssue === 'RANGE_MISSING' || rawIssue === 'RANGE_TRUNCATED')) {
             const recovery = this.handleOffscreenRangeMiss(index, rawIssue)
             if (recovery) {
-              void recovery.then((recovered) => {
-                if (!recovered || !this.isCurrentPresentation(token)) return
-                this.lastRenderedIndex = FORCE_RENDER_INDEX
-                this.renderAtMediaTime(this.getCurrentSynchronizationTime() - this.timeOffset)
-              })
+              void recovery.then(
+                (recovered) => {
+                  if (!this.isCurrentPresentation(token)) return
+                  if (!recovered) {
+                    emitFailure()
+                    return
+                  }
+                  this.lastRenderedIndex = FORCE_RENDER_INDEX
+                  this.renderAtMediaTime(this.getCurrentSynchronizationTime() - this.timeOffset)
+                },
+                () => {
+                  if (!this.isCurrentPresentation(token)) return
+                  emitFailure()
+                }
+              )
               return
             }
           }
-          const warning = warningFromRenderIssue(rawIssue || null, {
-            format: this.format,
-            cueIndex: index
-          })
-          if (warning) {
-            this.emitWarning(warning)
-          }
-          this.recordOffscreenRenderCompletion(
-            time,
-            index,
-            'failed',
-            response.width ?? null,
-            response.height ?? null,
-            response.compositionCount ?? 0,
-            startedAt
-          )
-          if (response.fatal) {
-            this.fallbackFromWorkerOffscreen(response.renderIssue || 'Offscreen presentation failed.')
-          }
+          emitFailure()
           return
         }
 
@@ -1909,6 +1964,7 @@ abstract class BaseVideoSubtitleRenderer {
         }
 
         if (index >= 0) {
+          this.onOffscreenPresentSuccess(index)
           this.setOffscreenFrameMetadata(index, {
             width: response.width ?? null,
             height: response.height ?? null,
@@ -2276,18 +2332,21 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     try {
       this.emitEvent({ type: 'loading', format: 'pgs' })
       this.onLoading?.()
+      if (this.disposed) return
 
       if (this.subContent) {
         const data = new Uint8Array(this.subContent)
         this.emitLoadProgress('pgs', this.memoryProgress(data.byteLength), 0)
-        await this.loadPgsBuffer(data, true)
+        await this.loadPgsBuffer(data)
         this.subContent = undefined
+        if (this.disposed) return
         this.onLoaded?.()
         return
       }
 
       if (!this.subUrl) {
         await this.beginPgsPushSession()
+        if (this.disposed) return
         this.onLoaded?.()
         return
       }
@@ -2299,17 +2358,20 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
             this.emitLoadProgress('pgs', progress, this.state.timestamps.length)
           )
         )
+        if (this.disposed) return
         this.emitLoadProgress(
           'pgs',
           { loaded: data.byteLength, total: total ?? data.byteLength, ratio: 1, rangeSupported, strategy },
           0
         )
-        await this.loadPgsBuffer(data, false)
+        await this.loadPgsBuffer(data)
+        if (this.disposed) return
         this.onLoaded?.()
         return
       }
 
       await this.loadPgsStreaming(this.subUrl)
+      if (this.disposed) return
       this.onLoaded?.()
     } catch (error) {
       if (this.disposed) return
@@ -2494,18 +2556,20 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     })
   }
 
-  private async loadPgsBuffer(data: Uint8Array, preserveSource: boolean): Promise<void> {
+  private async loadPgsBuffer(data: Uint8Array): Promise<void> {
     if (this.state.useWorker) {
       try {
         this.state.sessionId = createWorkerSessionId()
         await getOrCreateWorker()
+        if (this.disposed) return
         this.emitWorkerState(true, false, this.state.sessionId)
-        const transferableData = createTransferableBuffer(data, preserveSource)
+        const transferableData = createTransferableBuffer(data, true)
         const loadResponse = await sendToWorker({
           type: 'loadPgs',
           sessionId: this.state.sessionId,
           data: transferableData
         })
+        if (this.disposed) return
 
         if (loadResponse.type === 'pgsLoaded') {
           this.state.workerReady = true
@@ -2518,8 +2582,11 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
           return
         } else if (loadResponse.type === 'error') {
           throw new Error(loadResponse.message)
+        } else {
+          throw new Error(`Unexpected PGS worker response: ${loadResponse.type}`)
         }
       } catch (workerError) {
+        if (this.disposed) return
         this.state.useWorker = false
         this.emitWorkerState(false, false, this.state.sessionId, true)
         this.releaseWorkerSession(this.state)
@@ -2770,7 +2837,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
       )
       const { data } = await fetchSubtitleAsset(url, this.fetchOptions(false, undefined, { assemble: true }))
       if (this.disposed) return
-      await this.loadPgsBuffer(data, false)
+      await this.loadPgsBuffer(data)
       if (this.disposed) return
       if (this.hasStartedPresentation()) {
         await this.ensureWorkerOffscreenAttached()
@@ -2789,7 +2856,7 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
     this.pgsParser = new PgsParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
 
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       const scheduleTask =
         typeof requestIdleCallback !== 'undefined'
           ? (cb: () => void) => requestIdleCallback(() => cb(), { timeout: 1000 })
@@ -2800,16 +2867,20 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
           resolve()
           return
         }
-        const count = this.pgsParser.load(data)
-        this.state.timestamps = this.pgsParser.getTimestamps()
-        this.state.metadata = this.pgsParser.getMetadata()
-        this.isLoaded = true
-        this.setParserMetadata(this.state.metadata)
-        this.emitIndexed('pgs', this.state.metadata, false)
-        if (count === 0) {
-          this.state.renderIssues.set(-1, 'INVALID_SUBTITLE_DATA')
+        try {
+          const count = this.pgsParser.load(data)
+          this.state.timestamps = this.pgsParser.getTimestamps()
+          this.state.metadata = this.pgsParser.getMetadata()
+          this.isLoaded = true
+          this.setParserMetadata(this.state.metadata)
+          this.emitIndexed('pgs', this.state.metadata, false)
+          if (count === 0) {
+            this.state.renderIssues.set(-1, 'INVALID_SUBTITLE_DATA')
+          }
+          resolve()
+        } catch (error) {
+          reject(error)
         }
-        resolve()
       })
     })
   }
@@ -2916,15 +2987,19 @@ export class PgsRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     return rendered ? { status: 'ready', data: rendered } : { status: 'empty' }
   }
 
-  protected buildCueMetadata(index: number, frameData?: SubtitleData | null): SubtitleCueMetadata | null {
+  protected buildCueMetadata(
+    index: number,
+    frameData?: SubtitleData | null,
+    includeBounds = true
+  ): SubtitleCueMetadata | null {
     if (this.pgsParser) {
-      const resolvedFrame =
-        frameData !== undefined
-          ? frameData
-          : this.state.frameCache.has(index)
-            ? (this.state.frameCache.get(index) ?? null)
-            : undefined
-      return this.pgsParser.getCueMetadata(index, resolvedFrame)
+      if (frameData !== undefined) {
+        return this.pgsParser.getCueMetadata(index, frameData)
+      }
+      if (this.state.frameCache.has(index)) {
+        return this.pgsParser.getCueMetadata(index, this.state.frameCache.get(index) ?? null)
+      }
+      return this.pgsParser.getCueMetadata(index, includeBounds ? undefined : { includeBounds: false })
     }
 
     const metadata = this.state.metadata
@@ -3063,6 +3138,11 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
   private onDemandFallbackPromise: Promise<void> | null = null
   private onDemandIdxData: string | null = null
   private onDemandBytesFetched = 0
+  private offscreenRangeRetryStage = new Map<number, 'retried' | 'widened' | 'fallback'>()
+  private _debandEnabled = true
+  private debandEnabledConfigured = false
+  private debandThreshold: number | null = null
+  private debandRange: number | null = null
 
   constructor(options: VideoVobSubOptions) {
     super(options, 'vobsub')
@@ -3083,6 +3163,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     try {
       this.emitEvent({ type: 'loading', format: 'vobsub' })
       this.onLoading?.()
+      if (this.disposed) return
 
       const useMksSource =
         !this.idxContent &&
@@ -3096,9 +3177,10 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       if (this.subContent && (useMksSource || this.idxContent)) {
         const subData = new Uint8Array(this.subContent)
         this.emitLoadProgress('vobsub', this.memoryProgress(subData.byteLength), 0)
-        await this.loadVobSubBuffer(subData, this.idxContent, useMksSource, true)
+        await this.loadVobSubBuffer(subData, this.idxContent, useMksSource)
         this.subContent = undefined
         this.idxContent = undefined
+        if (this.disposed) return
         this.onLoaded?.()
         return
       }
@@ -3107,6 +3189,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
         await this.loadVobSubMksStreaming()
         this.subContent = undefined
         this.idxContent = undefined
+        if (this.disposed) return
         this.onLoaded?.()
         return
       }
@@ -3114,6 +3197,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       await this.loadVobSubIdxSubStreaming()
       this.subContent = undefined
       this.idxContent = undefined
+      if (this.disposed) return
       this.onLoaded?.()
     } catch (error) {
       if (this.disposed) return
@@ -3168,15 +3252,50 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     }
   }
 
+  private createVobSubParser(): VobSubParserLowLevel {
+    const parser = new VobSubParserLowLevel({
+      debug: this.debug,
+      onWarning: (warning) => this.emitWarning(warning)
+    })
+    this.applyDebandSettingsToParser(parser)
+    return parser
+  }
+
+  private applyDebandSettingsToParser(parser: VobSubParserLowLevel): void {
+    if (this.debandEnabledConfigured) {
+      parser.setDebandEnabled(this._debandEnabled)
+    }
+    if (this.debandThreshold !== null) {
+      parser.setDebandThreshold(this.debandThreshold)
+    }
+    if (this.debandRange !== null) {
+      parser.setDebandRange(this.debandRange)
+    }
+  }
+
+  private syncDebandSettingsToWorker(): void {
+    if (!this.state.useWorker || !this.state.workerReady || !this.state.sessionId) return
+    const sessionId = this.state.sessionId
+    if (this.debandEnabledConfigured) {
+      sendToWorker({ type: 'setVobSubDebandEnabled', sessionId, enabled: this._debandEnabled }).catch(() => {})
+    }
+    if (this.debandThreshold !== null) {
+      sendToWorker({ type: 'setVobSubDebandThreshold', sessionId, threshold: this.debandThreshold }).catch(() => {})
+    }
+    if (this.debandRange !== null) {
+      sendToWorker({ type: 'setVobSubDebandRange', sessionId, range: this.debandRange }).catch(() => {})
+    }
+  }
+
   private async loadVobSubBuffer(
     subData: Uint8Array,
     idxData: string | undefined,
-    useMksSource: boolean,
-    preserveSource: boolean
+    useMksSource: boolean
   ): Promise<void> {
     if (await this.ensureVobSubWorkerSession()) {
+      if (this.disposed) return
       try {
-        const transferableSubData = createTransferableBuffer(subData, preserveSource)
+        const transferableSubData = createTransferableBuffer(subData, true)
         const loadResponse = await sendToWorker(
           useMksSource
             ? {
@@ -3191,6 +3310,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
                 subData: transferableSubData
               }
         )
+        if (this.disposed) return
 
         if (loadResponse.type === 'vobSubLoaded') {
           if (!useMksSource && idxData && loadResponse.count === 0) {
@@ -3201,7 +3321,9 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
           this.state.workerReady = true
           this.state.metadata = loadResponse.metadata
           this.state.timestamps = loadResponse.timestamps
+          this.syncDebandSettingsToWorker()
           await this.loadCueTable()
+          if (this.disposed) return
           this.isLoaded = true
           this.setParserMetadata(loadResponse.metadata)
           this.emitIndexed('vobsub', loadResponse.metadata, false)
@@ -3209,8 +3331,11 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
           return
         } else if (loadResponse.type === 'error') {
           throw new Error(loadResponse.message)
+        } else {
+          throw new Error(`Unexpected VobSub worker response: ${loadResponse.type}`)
         }
       } catch (workerError) {
+        if (this.disposed) return
         if (workerError instanceof SubtitleDiagnosticError && workerError.code === 'BAD_IDX') {
           throw workerError
         }
@@ -3235,7 +3360,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   private async loadVobSubMksStreaming(): Promise<void> {
     if (this.subContent) {
-      await this.loadVobSubBuffer(new Uint8Array(this.subContent), undefined, true, true)
+      await this.loadVobSubBuffer(new Uint8Array(this.subContent), undefined, true)
       return
     }
     if (!this.subUrl) {
@@ -3248,6 +3373,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
         this.emitLoadProgress('vobsub', progress, this.state.timestamps.length)
       )
     )
+    if (this.disposed) return
     this.emitLoadProgress(
       'vobsub',
       {
@@ -3259,7 +3385,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       },
       0
     )
-    await this.loadVobSubBuffer(data, undefined, true, false)
+    await this.loadVobSubBuffer(data, undefined, true)
   }
 
   private async loadVobSubIdxSubStreaming(): Promise<void> {
@@ -3342,11 +3468,15 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
             filePositions = idxResponse.filePositions ?? new Float64Array(0)
             this.applyVobSubIndexState(idxResponse.metadata, idxResponse.timestamps, true, false, true)
             this.state.workerReady = true
+            this.syncDebandSettingsToWorker()
             this.emitWorkerState(true, true, this.state.sessionId)
           } else if (idxResponse.type === 'error') {
             throw new Error(idxResponse.message)
+          } else {
+            throw new Error(`Unexpected VobSub worker response: ${idxResponse.type}`)
           }
         } catch (error) {
+          if (this.disposed) return
           if (error instanceof SubtitleDiagnosticError && error.code === 'BAD_IDX') {
             throw error
           }
@@ -3372,10 +3502,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
         if (this.disposed) return
         await this.yieldToMain()
         if (this.disposed) return
-        this.vobsubParser = new VobSubParserLowLevel({
-          debug: this.debug,
-          onWarning: (warning) => this.emitWarning(warning)
-        })
+        this.vobsubParser = this.createVobSubParser()
         this.vobsubParser.loadFromIdx(idxData)
         filePositions = this.vobsubParser.getCueFilePositions()
         this.applyVobSubIndexState(
@@ -3492,25 +3619,28 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
           sessionId: this.state.sessionId,
           subData: transferable
         })
+        if (this.disposed) return
         if (attachResponse.type === 'vobSubProgress') {
-          this.applyVobSubIndexState(attachResponse.metadata, attachResponse.timestamps, false, true, true)
           this.state.workerReady = true
+          this.state.metadata = attachResponse.metadata
+          this.state.timestamps = attachResponse.timestamps
           await this.loadCueTable()
+          if (this.disposed) return
           this.isLoaded = true
-          this.emitWorkerState(true, true, this.state.sessionId)
+          this.setParserMetadata(attachResponse.metadata)
+          this.emitIndexed('vobsub', attachResponse.metadata, false)
           return
         } else if (attachResponse.type === 'error') {
           throw new Error(attachResponse.message)
+        } else {
+          throw new Error(`Unexpected VobSub worker response: ${attachResponse.type}`)
         }
       }
 
       if (!this.vobsubParser) {
         await initWasm()
         if (this.disposed) return
-        this.vobsubParser = new VobSubParserLowLevel({
-          debug: this.debug,
-          onWarning: (warning) => this.emitWarning(warning)
-        })
+        this.vobsubParser = this.createVobSubParser()
         this.vobsubParser.loadFromIdx(idxData)
       }
       this.vobsubParser.attachSubData(subData)
@@ -3832,19 +3962,18 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
         this.onDemandActive = false
         this.onDemandFetchedRanges = []
         this.onDemandInFlight = []
+        this.offscreenRangeRetryStage.clear()
         await this.loadCueTable()
       } else {
         if (!this.vobsubParser && this.onDemandIdxData) {
-          this.vobsubParser = new VobSubParserLowLevel({
-            debug: this.debug,
-            onWarning: (warning) => this.emitWarning(warning)
-          })
+          this.vobsubParser = this.createVobSubParser()
           this.vobsubParser.loadFromIdx(this.onDemandIdxData)
         }
         this.vobsubParser?.attachSubData(subData)
         this.onDemandActive = false
         this.onDemandFetchedRanges = []
         this.onDemandInFlight = []
+        this.offscreenRangeRetryStage.clear()
       }
 
       this.emitLoadProgress(
@@ -3876,13 +4005,36 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   protected override handleOffscreenRangeMiss(index: number, issue: string): Promise<boolean> | null {
     if (!this.onDemandActive || index < 0) return null
-    const widened = issue === 'RANGE_TRUNCATED'
+    const stage = this.offscreenRangeRetryStage.get(index)
+    if (issue === 'RANGE_TRUNCATED') {
+      if (stage === 'fallback') return null
+      if (stage === 'widened') {
+        this.offscreenRangeRetryStage.set(index, 'fallback')
+        return this.fallbackToFullSubDownload('Truncated VobSub packet exceeded single-cue range window').then(
+          () => !this.disposed && !this.onDemandActive,
+          () => false
+        )
+      }
+      this.offscreenRangeRetryStage.set(index, 'widened')
+      const span = this.getCueByteSpan(index, false)
+      if (span) this.untrackByteSpan(span.start, span.end)
+      return this.ensureOnDemandCueLoaded(index, true).then(
+        () => !this.disposed,
+        () => false
+      )
+    }
+    if (stage !== undefined) return null
+    this.offscreenRangeRetryStage.set(index, 'retried')
     const span = this.getCueByteSpan(index, false)
     if (span) this.untrackByteSpan(span.start, span.end)
-    return this.ensureOnDemandCueLoaded(index, widened).then(
+    return this.ensureOnDemandCueLoaded(index, false).then(
       () => !this.disposed,
       () => false
     )
+  }
+
+  protected override onOffscreenPresentSuccess(index: number): void {
+    this.offscreenRangeRetryStage.delete(index)
   }
 
   private async loadOnMainThread(subData: Uint8Array, idxData?: string, useMksSource: boolean = false): Promise<void> {
@@ -3891,10 +4043,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     await this.yieldToMain()
     if (this.disposed) return
 
-    this.vobsubParser = new VobSubParserLowLevel({
-      debug: this.debug,
-      onWarning: (warning) => this.emitWarning(warning)
-    })
+    this.vobsubParser = this.createVobSubParser()
 
     await new Promise<void>((resolve, reject) => {
       const scheduleTask =
@@ -4058,6 +4207,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
       const received = (response as { endTimestamps?: Float64Array }).endTimestamps
       if (received && received.length === starts.length) ends = received
     } catch {}
+    if (this.disposed) return
     if (!ends) {
       ends = new Float64Array(starts.length)
       for (let i = 0; i < starts.length; i++) ends[i] = starts[i + 1] ?? starts[i] + 5000
@@ -4170,15 +4320,42 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     return rendered ? { status: 'ready', data: rendered } : { status: 'empty' }
   }
 
-  protected buildCueMetadata(index: number, frameData?: SubtitleData | null): SubtitleCueMetadata | null {
+  private async retryOnDemandMainThreadCue(
+    index: number,
+    initialIssue: string,
+    shouldCancel?: () => boolean
+  ): Promise<{ frame: SubtitleData | null; renderIssue: string | null }> {
+    const span = this.getCueByteSpan(index, false)
+    if (span) this.untrackByteSpan(span.start, span.end)
+    await this.ensureOnDemandCueLoaded(index, initialIssue === 'RANGE_TRUNCATED')
+    if (this.disposed || !this.vobsubParser || shouldCancel?.()) return { frame: null, renderIssue: null }
+    let frame = this.vobsubParser.renderAtIndex(index) ?? null
+    let renderIssue = this.vobsubParser.getLastRenderIssue()
+    if (!frame && this.onDemandActive && renderIssue === 'RANGE_TRUNCATED') {
+      await this.fallbackToFullSubDownload('Truncated VobSub packet exceeded single-cue range window')
+      if (this.disposed || !this.vobsubParser || shouldCancel?.()) return { frame: null, renderIssue: null }
+      frame = this.vobsubParser.renderAtIndex(index) ?? null
+      renderIssue = this.vobsubParser.getLastRenderIssue()
+    }
+    return { frame, renderIssue }
+  }
+
+  protected buildCueMetadata(
+    index: number,
+    frameData?: SubtitleData | null,
+    includeBounds = true
+  ): SubtitleCueMetadata | null {
     if (this.vobsubParser) {
-      const resolvedFrame =
-        frameData !== undefined
-          ? frameData
-          : this.state.frameCache.has(index)
-            ? (this.state.frameCache.get(index) ?? null)
-            : undefined
-      return this.vobsubParser.getCueMetadata(index, resolvedFrame)
+      if (frameData !== undefined) {
+        return this.vobsubParser.getCueMetadata(index, frameData)
+      }
+      if (this.state.frameCache.has(index)) {
+        return this.vobsubParser.getCueMetadata(index, this.state.frameCache.get(index) ?? null)
+      }
+      if (!includeBounds || (this.onDemandActive && !this.vobsubParser.hasSubRangeForCue(index))) {
+        return this.vobsubParser.getCueMetadata(index, { includeBounds: false })
+      }
+      return this.vobsubParser.getCueMetadata(index, undefined)
     }
 
     const metadata = this.state.metadata
@@ -4219,6 +4396,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     this.state.frameCache.clear()
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
+    this.offscreenRangeRetryStage.clear()
     this.clearOffscreenFrameMetadata()
     this.lastRenderedIndex = FORCE_RENDER_INDEX
     if (this.state.useWorker && this.state.workerReady) {
@@ -4233,13 +4411,32 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     if (this.onDemandActive && (!this.state.useWorker || !this.state.workerReady)) {
       const token = ++this.prefetchToken
       const generation = this.seekGeneration
+      const isCancelled = () => this.disposed || token !== this.prefetchToken || generation !== this.seekGeneration
       for (const index of indices) {
-        if (this.disposed || token !== this.prefetchToken || generation !== this.seekGeneration) return
+        if (isCancelled()) return
         if (this.state.frameCache.has(index)) continue
         await this.ensureOnDemandCueLoaded(index, false)
-        if (this.disposed || token !== this.prefetchToken || generation !== this.seekGeneration) return
-        const rendered = this.vobsubParser?.renderAtIndex(index) ?? null
-        setCachedFrame(this.state, index, rendered, this.vobsubParser?.getLastRenderIssue() ?? null)
+        if (isCancelled()) return
+        let rendered = this.vobsubParser?.renderAtIndex(index) ?? null
+        let renderIssue = this.vobsubParser?.getLastRenderIssue() ?? null
+        if (
+          !rendered &&
+          this.onDemandActive &&
+          (renderIssue === 'RANGE_MISSING' || renderIssue === 'RANGE_TRUNCATED')
+        ) {
+          const retried = await this.retryOnDemandMainThreadCue(index, renderIssue, isCancelled)
+          if (isCancelled()) return
+          rendered = retried.frame
+          renderIssue = retried.renderIssue
+        }
+        if (
+          !rendered &&
+          this.onDemandActive &&
+          (renderIssue === 'RANGE_MISSING' || renderIssue === 'RANGE_TRUNCATED')
+        ) {
+          continue
+        }
+        setCachedFrame(this.state, index, rendered, renderIssue)
         this.emitCacheChange(this.state.frameCache.size, this.state.pendingRenders.size)
       }
       return
@@ -4286,10 +4483,15 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   /** Enable or disable debanding filter */
   setDebandEnabled(enabled: boolean): void {
-    if (this.state.useWorker && this.state.workerReady) {
-      sendToWorker({ type: 'setVobSubDebandEnabled', sessionId: this.state.sessionId!, enabled }).catch(() => {})
+    const normalized = Boolean(enabled)
+    this._debandEnabled = normalized
+    this.debandEnabledConfigured = true
+    if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
+      sendToWorker({ type: 'setVobSubDebandEnabled', sessionId: this.state.sessionId, enabled: normalized }).catch(
+        () => {}
+      )
     }
-    this.vobsubParser?.setDebandEnabled(enabled)
+    this.vobsubParser?.setDebandEnabled(normalized)
     this.invalidatePresentation()
     this.cancelSeekWork()
     this.state.frameCache.clear()
@@ -4301,8 +4503,9 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   /** Set debanding threshold (0-255, default: 64) */
   setDebandThreshold(threshold: number): void {
-    if (this.state.useWorker && this.state.workerReady) {
-      sendToWorker({ type: 'setVobSubDebandThreshold', sessionId: this.state.sessionId!, threshold }).catch(() => {})
+    this.debandThreshold = threshold
+    if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
+      sendToWorker({ type: 'setVobSubDebandThreshold', sessionId: this.state.sessionId, threshold }).catch(() => {})
     }
     this.vobsubParser?.setDebandThreshold(threshold)
     this.invalidatePresentation()
@@ -4316,8 +4519,9 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   /** Set debanding sample range in pixels (1-64, default: 15) */
   setDebandRange(range: number): void {
-    if (this.state.useWorker && this.state.workerReady) {
-      sendToWorker({ type: 'setVobSubDebandRange', sessionId: this.state.sessionId!, range }).catch(() => {})
+    this.debandRange = range
+    if (this.state.useWorker && this.state.workerReady && this.state.sessionId) {
+      sendToWorker({ type: 'setVobSubDebandRange', sessionId: this.state.sessionId, range }).catch(() => {})
     }
     this.vobsubParser?.setDebandRange(range)
     this.invalidatePresentation()
@@ -4331,7 +4535,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
 
   /** Check if debanding is enabled */
   get debandEnabled(): boolean {
-    return this.vobsubParser?.debandEnabled ?? true
+    return this.vobsubParser ? this.vobsubParser.debandEnabled : this._debandEnabled
   }
 
   protected override cleanupDisposedResources(): void {
@@ -4350,6 +4554,7 @@ export class VobSubRenderer extends BaseVideoSubtitleRenderer {
     this.onDemandFallbackPromise = null
     this.onDemandIdxData = null
     this.onDemandBytesFetched = 0
+    this.offscreenRangeRetryStage.clear()
     this.state.frameCache.clear()
     this.state.renderIssues.clear()
     this.state.pendingRenders.clear()
@@ -4390,18 +4595,21 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     try {
       this.emitEvent({ type: 'loading', format: 'dvb' })
       this.onLoading?.()
+      if (this.disposed) return
 
       if (this.subContent) {
         const data = new Uint8Array(this.subContent)
         this.emitLoadProgress('dvb', this.memoryProgress(data.byteLength), 0)
-        await this.loadDvbBuffer(data, true)
+        await this.loadDvbBuffer(data)
         this.subContent = undefined
+        if (this.disposed) return
         this.onLoaded?.()
         return
       }
 
       if (!this.subUrl) {
         await this.beginDvbPushSession()
+        if (this.disposed) return
         this.onLoaded?.()
         return
       }
@@ -4413,17 +4621,20 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
             this.emitLoadProgress('dvb', progress, this.state.timestamps.length)
           )
         )
+        if (this.disposed) return
         this.emitLoadProgress(
           'dvb',
           { loaded: data.byteLength, total: total ?? data.byteLength, ratio: 1, rangeSupported, strategy },
           0
         )
-        await this.loadDvbBuffer(data, false)
+        await this.loadDvbBuffer(data)
+        if (this.disposed) return
         this.onLoaded?.()
         return
       }
 
       await this.loadDvbStreaming(this.subUrl)
+      if (this.disposed) return
       this.onLoaded?.()
     } catch (error) {
       if (this.disposed) return
@@ -4638,18 +4849,20 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     })
   }
 
-  private async loadDvbBuffer(data: Uint8Array, preserveSource: boolean): Promise<void> {
+  private async loadDvbBuffer(data: Uint8Array): Promise<void> {
     if (this.state.useWorker) {
       try {
         this.state.sessionId = createWorkerSessionId()
         await getOrCreateWorker()
+        if (this.disposed) return
         this.emitWorkerState(true, false, this.state.sessionId)
-        const transferableData = createTransferableBuffer(data, preserveSource)
+        const transferableData = createTransferableBuffer(data, true)
         const loadResponse = await sendToWorker({
           type: 'loadDvb',
           sessionId: this.state.sessionId,
           data: transferableData
         })
+        if (this.disposed) return
 
         if (loadResponse.type === 'dvbLoaded') {
           this.state.workerReady = true
@@ -4663,8 +4876,11 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
           return
         } else if (loadResponse.type === 'error') {
           throw new Error(loadResponse.message)
+        } else {
+          throw new Error(`Unexpected DVB worker response: ${loadResponse.type}`)
         }
       } catch (workerError) {
+        if (this.disposed) return
         this.state.useWorker = false
         this.emitWorkerState(false, false, this.state.sessionId, true)
         this.releaseWorkerSession(this.state)
@@ -4926,7 +5142,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
       )
       const { data } = await fetchSubtitleAsset(url, this.fetchOptions(false, undefined, { assemble: true }))
       if (this.disposed) return
-      await this.loadDvbBuffer(data, false)
+      await this.loadDvbBuffer(data)
       if (this.disposed) return
       if (this.hasStartedPresentation()) {
         await this.ensureWorkerOffscreenAttached()
@@ -4945,7 +5161,7 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
 
     this.dvbParser = new DvbParser({ debug: this.debug, onWarning: (warning) => this.emitWarning(warning) })
 
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       const scheduleTask =
         typeof requestIdleCallback !== 'undefined'
           ? (cb: () => void) => requestIdleCallback(() => cb(), { timeout: 1000 })
@@ -4956,17 +5172,21 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
           resolve()
           return
         }
-        const count = this.dvbParser.load(data)
-        this.state.timestamps = this.dvbParser.getTimestamps()
-        this.endTimestamps = this.dvbParser.getEndTimestamps()
-        this.state.metadata = this.dvbParser.getMetadata()
-        this.isLoaded = true
-        this.setParserMetadata(this.state.metadata)
-        this.emitIndexed('dvb', this.state.metadata, false)
-        if (count === 0) {
-          this.state.renderIssues.set(-1, 'INVALID_SUBTITLE_DATA')
+        try {
+          const count = this.dvbParser.load(data)
+          this.state.timestamps = this.dvbParser.getTimestamps()
+          this.endTimestamps = this.dvbParser.getEndTimestamps()
+          this.state.metadata = this.dvbParser.getMetadata()
+          this.isLoaded = true
+          this.setParserMetadata(this.state.metadata)
+          this.emitIndexed('dvb', this.state.metadata, false)
+          if (count === 0) {
+            this.state.renderIssues.set(-1, 'INVALID_SUBTITLE_DATA')
+          }
+          resolve()
+        } catch (error) {
+          reject(error)
         }
-        resolve()
       })
     })
   }
@@ -5081,15 +5301,19 @@ export class DvbRenderer extends BaseVideoSubtitleRenderer implements LiveSubtit
     return rendered ? { status: 'ready', data: rendered } : { status: 'empty' }
   }
 
-  protected buildCueMetadata(index: number, frameData?: SubtitleData | null): SubtitleCueMetadata | null {
+  protected buildCueMetadata(
+    index: number,
+    frameData?: SubtitleData | null,
+    includeBounds = true
+  ): SubtitleCueMetadata | null {
     if (this.dvbParser) {
-      const resolvedFrame =
-        frameData !== undefined
-          ? frameData
-          : this.state.frameCache.has(index)
-            ? (this.state.frameCache.get(index) ?? null)
-            : undefined
-      return this.dvbParser.getCueMetadata(index, resolvedFrame)
+      if (frameData !== undefined) {
+        return this.dvbParser.getCueMetadata(index, frameData)
+      }
+      if (this.state.frameCache.has(index)) {
+        return this.dvbParser.getCueMetadata(index, this.state.frameCache.get(index) ?? null)
+      }
+      return this.dvbParser.getCueMetadata(index, includeBounds ? undefined : { includeBounds: false })
     }
 
     const metadata = this.state.metadata

@@ -6,19 +6,23 @@ import type { WorkerRequest } from './types'
 type RendererModule = typeof import('./renderers')
 type WorkerModule = typeof import('./worker')
 
-const originalWorker = globalThis.Worker
-const originalWindow = globalThis.window
-const originalDocument = globalThis.document
-const originalResizeObserver = globalThis.ResizeObserver
-const originalRequestAnimationFrame = globalThis.requestAnimationFrame
-const originalCancelAnimationFrame = globalThis.cancelAnimationFrame
-const originalImageData = globalThis.ImageData
+const GLOBAL_KEYS = [
+  'Worker',
+  'window',
+  'document',
+  'ResizeObserver',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'ImageData'
+] as const
+
+let originalGlobals: Array<readonly [(typeof GLOBAL_KEYS)[number], PropertyDescriptor | undefined]> | undefined
 
 const CUE_COUNT = 60
 const STARTS = Float64Array.from({ length: CUE_COUNT }, (_, i) => i * 1000)
 
 let renderers: RendererModule
-let workerModule: WorkerModule
+let workerModule: WorkerModule | undefined
 
 const context2d = {
   clearRect() {},
@@ -156,6 +160,7 @@ function createVideo(): TestVideo {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
 
 beforeAll(async () => {
+  originalGlobals = GLOBAL_KEYS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   await initWasm()
   Object.assign(globalThis, {
     Worker: CoalescingFakeWorker,
@@ -195,16 +200,15 @@ beforeAll(async () => {
 })
 
 afterAll(() => {
-  workerModule.resetWorkerForTests()
-  Object.assign(globalThis, {
-    Worker: originalWorker,
-    window: originalWindow,
-    document: originalDocument,
-    ResizeObserver: originalResizeObserver,
-    requestAnimationFrame: originalRequestAnimationFrame,
-    cancelAnimationFrame: originalCancelAnimationFrame,
-    ImageData: originalImageData
-  })
+  workerModule?.resetWorkerForTests()
+  if (!originalGlobals) return
+  for (const [key, descriptor] of originalGlobals) {
+    if (descriptor) {
+      Object.defineProperty(globalThis, key, descriptor)
+    } else {
+      Reflect.deleteProperty(globalThis, key)
+    }
+  }
 })
 
 describe('WASM handle .free() cleanup and parser metadata bounds', () => {

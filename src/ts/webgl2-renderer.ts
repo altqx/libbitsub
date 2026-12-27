@@ -176,12 +176,50 @@ export class WebGL2Renderer {
     }
   }
 
+  private _resetGLHandles(): void {
+    this.textures = []
+    this.premulScratch = null
+    this.program = null
+    this.vao = null
+    this.uResolution = null
+    this.uDestRect = null
+    this.uUvScale = null
+    this.uUvBounds = null
+    this.uTexture = null
+    this.uOpacity = null
+  }
+
+  private _releaseGLResources(): void {
+    const gl = this.gl
+    if (gl && !this._isContextLost()) {
+      for (const info of this.textures) {
+        if (info) gl.deleteTexture(info.texture)
+      }
+      if (this.program) gl.deleteProgram(this.program)
+      if (this.vao) gl.deleteVertexArray(this.vao)
+    }
+
+    this._resetGLHandles()
+    this._useUnpackPremultiply = false
+    this._maxTextureSize = Number.POSITIVE_INFINITY
+  }
+
   private _initGLState(gl: WebGL2RenderingContext, width: number, height: number): void {
     const vertShader = this._compileShader(gl.VERTEX_SHADER, VERTEX_SHADER_SRC)
-    const fragShader = this._compileShader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)
+    let fragShader: WebGLShader
+    try {
+      fragShader = this._compileShader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)
+    } catch (error) {
+      gl.deleteShader(vertShader)
+      throw error
+    }
 
     const program = gl.createProgram()
-    if (!program) throw new Error('Failed to create WebGL2 program')
+    if (!program) {
+      gl.deleteShader(vertShader)
+      gl.deleteShader(fragShader)
+      throw new Error('Failed to create WebGL2 program')
+    }
 
     gl.attachShader(program, vertShader)
     gl.attachShader(program, fragShader)
@@ -209,6 +247,7 @@ export class WebGL2Renderer {
     this.vao = gl.createVertexArray()
     gl.bindVertexArray(this.vao)
 
+    this._maxTextureSize = Number.POSITIVE_INFINITY
     if (typeof gl.getParameter === 'function' && typeof gl.MAX_TEXTURE_SIZE === 'number') {
       const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE)
       if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) {
@@ -244,13 +283,10 @@ export class WebGL2Renderer {
   }
 
   async setCanvas(canvas: HTMLCanvasElement, width: number, height: number): Promise<void> {
-    this._detachContextListeners()
-    this._canvas = canvas
+    this.destroy()
+
     canvas.width = width
     canvas.height = height
-    this._width = width
-    this._height = height
-    this._contextLost = false
 
     const gl = canvas.getContext('webgl2', {
       alpha: true,
@@ -264,23 +300,24 @@ export class WebGL2Renderer {
       throw new Error('Could not get WebGL2 context')
     }
 
+    this._canvas = canvas
+    this._width = width
+    this._height = height
+    this._contextLost = false
     this.gl = gl
-    this._initGLState(gl, width, height)
+
+    try {
+      this._initGLState(gl, width, height)
+    } catch (error) {
+      this.destroy()
+      throw error
+    }
 
     if (typeof canvas.addEventListener === 'function') {
       this._onContextLost = (event: Event) => {
         if (typeof event?.preventDefault === 'function') event.preventDefault()
         this._contextLost = true
-        this.textures = []
-        this.premulScratch = null
-        this.program = null
-        this.vao = null
-        this.uResolution = null
-        this.uDestRect = null
-        this.uUvScale = null
-        this.uUvBounds = null
-        this.uTexture = null
-        this.uOpacity = null
+        this._resetGLHandles()
       }
       this._onContextRestored = () => {
         if (!this.gl || !this._canvas) return
@@ -473,12 +510,15 @@ export class WebGL2Renderer {
   }
 
   readPixels(): { data: Uint8ClampedArray; width: number; height: number } {
-    if (!this.gl || !this._canvas) {
+    if (!this.gl || !this._canvas || this._isContextLost()) {
       return { data: new Uint8ClampedArray(0), width: 0, height: 0 }
     }
 
     const width = this._canvas.width
     const height = this._canvas.height
+    if (width <= 0 || height <= 0) {
+      return { data: new Uint8ClampedArray(0), width: 0, height: 0 }
+    }
     const gl = this.gl
     const raw = new Uint8Array(width * height * 4)
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1)
@@ -512,25 +552,7 @@ export class WebGL2Renderer {
 
   destroy(): void {
     this._detachContextListeners()
-    const gl = this.gl
-    if (gl && !this._isContextLost()) {
-      for (const info of this.textures) {
-        if (info) gl.deleteTexture(info.texture)
-      }
-      if (this.program) gl.deleteProgram(this.program)
-      if (this.vao) gl.deleteVertexArray(this.vao)
-    }
-
-    this.textures = []
-    this.premulScratch = null
-    this.program = null
-    this.vao = null
-    this.uResolution = null
-    this.uDestRect = null
-    this.uUvScale = null
-    this.uUvBounds = null
-    this.uTexture = null
-    this.uOpacity = null
+    this._releaseGLResources()
     this.gl = null
     this._canvas = null
     this._initialized = false

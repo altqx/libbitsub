@@ -73,7 +73,7 @@ pub(crate) struct MksCue {
     pub(crate) timestamp_ms: u32,
     pub(crate) duration_ms: Option<u32>,
     pub(crate) range: Range<usize>,
-    pub(crate) apply_header_strip: bool,
+    pub(crate) header_strip_range: Range<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +90,7 @@ struct RawMksCue {
     timestamp_ticks: u64,
     duration_ticks: Option<u64>,
     range: Range<usize>,
-    apply_header_strip: bool,
+    header_strip_range: Range<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -104,7 +104,10 @@ impl RawMksCues {
         if self.cues.len() >= MAX_TRACK_FRAMES {
             return Err("Matroska subtitle track exceeds supported frame count".to_string());
         }
-        self.raw_bytes = self.raw_bytes.saturating_add(cue.range.len());
+        self.raw_bytes = self
+            .raw_bytes
+            .saturating_add(cue.header_strip_range.len())
+            .saturating_add(cue.range.len());
         if self.raw_bytes > MAX_EXTRACTED_SUB_SIZE {
             return Err("Extracted VobSub output exceeds supported size limit".to_string());
         }
@@ -283,7 +286,7 @@ pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
             timestamp_ms,
             duration_ms,
             range: raw.range,
-            apply_header_strip: raw.apply_header_strip,
+            header_strip_range: raw.header_strip_range,
         });
     }
 
@@ -332,8 +335,8 @@ pub(crate) fn decode_mks_cue_packet(
                 select_trailing_complete_spu(&inflated, &ranges, cue.timestamp_ms)
             }
         }
-        TrackCompression::HeaderStrip(prefix) => {
-            if !cue.apply_header_strip {
+        TrackCompression::HeaderStrip(_) => {
+            if cue.header_strip_range.is_empty() {
                 return super::parse_subtitle_data(
                     super::SubtitlePacketData::SharedRange {
                         start: cue.range.start,
@@ -343,7 +346,17 @@ pub(crate) fn decode_mks_cue_packet(
                     cue.timestamp_ms,
                 );
             }
-            let prefix_slice = mks_data.get(prefix.clone())?;
+            if cue.range.is_empty() {
+                return super::parse_subtitle_data(
+                    super::SubtitlePacketData::SharedRange {
+                        start: cue.header_strip_range.start,
+                        end: cue.header_strip_range.end,
+                    },
+                    mks_data,
+                    cue.timestamp_ms,
+                );
+            }
+            let prefix_slice = mks_data.get(cue.header_strip_range.clone())?;
             let total_len = prefix_slice.len().checked_add(payload.len())?;
             if total_len > MAX_BLOCK_PAYLOAD_SIZE {
                 return None;
@@ -351,12 +364,6 @@ pub(crate) fn decode_mks_cue_packet(
             let mut out = Vec::with_capacity(total_len);
             out.extend_from_slice(prefix_slice);
             out.extend_from_slice(payload);
-            if out.len() >= 4 {
-                let packet_size = u16::from_be_bytes([out[0], out[1]]) as usize;
-                if packet_size >= 4 && packet_size < out.len() {
-                    out.truncate(packet_size);
-                }
-            }
             super::parse_subtitle_data(super::SubtitlePacketData::Owned(out), &[], cue.timestamp_ms)
         }
     }
@@ -475,11 +482,7 @@ pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
     frames.frames.reserve(raw_cues.cues.len());
     for raw in raw_cues.cues {
         let timestamp_ms = timestamp_to_ms(raw.timestamp_ticks, timescale_ns)?;
-        let payload_slice = &data[raw.range.clone()];
-        let decoded = match (&selected_track.compression, raw.apply_header_strip) {
-            (TrackCompression::HeaderStrip(_), false) => TrackPayload::BorrowedRange(raw.range),
-            _ => decode_track_payload(payload_slice, raw.range, data, &selected_track.compression)?,
-        };
+        let decoded = decode_raw_cue_payload(&raw, data, &selected_track.compression)?;
         let ranges = split_vobsub_packets(decoded.as_slice(data))?;
         if ranges.len() == 1 {
             let range = &ranges[0];
@@ -578,8 +581,9 @@ fn find_segment(data: &[u8]) -> Result<SegmentBounds, String> {
             .ok_or_else(|| "Invalid EBML element size".to_string())?;
         let data_start = size_pos + size_len;
         let data_end = match size {
-            Some(size) => data_start
-                .checked_add(size as usize)
+            Some(size) => usize::try_from(size)
+                .ok()
+                .and_then(|size| data_start.checked_add(size))
                 .filter(|end| *end <= data.len())
                 .ok_or_else(|| "Truncated Matroska element payload".to_string())?,
             None => data.len(),
@@ -656,6 +660,8 @@ fn parse_tracks_first_vobsub(
 fn parse_track_entry(data: &[u8], start: usize, end: usize) -> Result<ParsedTrack, String> {
     let mut track = ParsedTrack::default();
     let mut track_type = 0u64;
+    let mut language: Option<String> = None;
+    let mut language_ietf: Option<String> = None;
     let mut content_encodings_range: Option<Range<usize>> = None;
     let mut pos = start;
 
@@ -669,8 +675,8 @@ fn parse_track_entry(data: &[u8], start: usize, end: usize) -> Result<ParsedTrac
             EBML_ID_CODEC_PRIVATE => {
                 track.codec_private = Some(data_start..data_end);
             }
-            EBML_ID_LANGUAGE => track.language = Some(read_string(data, data_start, data_end)),
-            EBML_ID_LANGUAGE_IETF => track.language = Some(read_string(data, data_start, data_end)),
+            EBML_ID_LANGUAGE => language = Some(read_string(data, data_start, data_end)),
+            EBML_ID_LANGUAGE_IETF => language_ietf = Some(read_string(data, data_start, data_end)),
             EBML_ID_NAME => track.name = Some(read_string(data, data_start, data_end)),
             EBML_ID_CONTENT_ENCODINGS => {
                 content_encodings_range = Some(data_start..data_end);
@@ -680,6 +686,10 @@ fn parse_track_entry(data: &[u8], start: usize, end: usize) -> Result<ParsedTrac
 
         pos = data_end;
     }
+
+    // Per Matroska RFC 9559 Section 5.1.4.1.24, LanguageBCP47/LanguageIETF
+    // supersedes legacy Language regardless of element order.
+    track.language = language_ietf.or(language);
 
     if track_type != MATROSKA_SUBTITLE_TRACK_TYPE
         || track.track_num == 0
@@ -846,7 +856,7 @@ fn index_block(
                 timestamp_ticks,
                 duration_ticks,
                 range: payload_start..payload_end,
-                apply_header_strip: false,
+                header_strip_range: 0..0,
             })?;
         }
         TrackCompression::None => {
@@ -858,7 +868,7 @@ fn index_block(
                         timestamp_ticks,
                         duration_ticks,
                         range: payload_start..payload_end,
-                        apply_header_strip: false,
+                        header_strip_range: 0..0,
                     })?;
                     return Ok(());
                 }
@@ -868,13 +878,14 @@ fn index_block(
                     timestamp_ticks,
                     duration_ticks,
                     range: payload_start + range.start..payload_start + range.end,
-                    apply_header_strip: false,
+                    header_strip_range: 0..0,
                 })?;
             }
         }
         TrackCompression::HeaderStrip(prefix) => {
             let prefix_slice = &source_data[prefix.clone()];
-            let total_len = prefix_slice.len().saturating_add(payload.len());
+            let prefix_len = prefix_slice.len();
+            let total_len = prefix_len.saturating_add(payload.len());
             if total_len > MAX_BLOCK_PAYLOAD_SIZE {
                 return Err(
                     "Header-stripped Matroska subtitle block exceeds supported size limit"
@@ -887,10 +898,10 @@ fn index_block(
                 );
             }
             let byte_at = |i: usize| -> u8 {
-                if i < prefix_slice.len() {
+                if i < prefix_len {
                     prefix_slice[i]
                 } else {
-                    payload[i - prefix_slice.len()]
+                    payload[i - prefix_len]
                 }
             };
             let first_size = u16::from_be_bytes([byte_at(0), byte_at(1)]) as usize;
@@ -900,7 +911,7 @@ fn index_block(
                     timestamp_ticks,
                     duration_ticks,
                     range: payload_start..payload_end,
-                    apply_header_strip: true,
+                    header_strip_range: prefix.clone(),
                 })?;
                 return Ok(());
             }
@@ -908,26 +919,22 @@ fn index_block(
             combined.extend_from_slice(prefix_slice);
             combined.extend_from_slice(payload);
             let ranges = split_vobsub_packets(&combined)?;
-            for (idx, range) in ranges.into_iter().enumerate() {
-                if idx == 0 {
-                    let payload_end_0 =
-                        payload_start + range.end.saturating_sub(prefix_slice.len());
-                    cues.push(RawMksCue {
-                        timestamp_ticks,
-                        duration_ticks,
-                        range: payload_start..payload_end_0,
-                        apply_header_strip: true,
-                    })?;
+            for range in ranges {
+                let hs_start = range.start.min(prefix_len);
+                let hs_end = range.end.min(prefix_len);
+                let header_strip_range = if hs_start < hs_end {
+                    prefix.start + hs_start..prefix.start + hs_end
                 } else {
-                    let sub_start = payload_start + range.start.saturating_sub(prefix_slice.len());
-                    let sub_end = payload_start + range.end.saturating_sub(prefix_slice.len());
-                    cues.push(RawMksCue {
-                        timestamp_ticks,
-                        duration_ticks,
-                        range: sub_start..sub_end,
-                        apply_header_strip: false,
-                    })?;
-                }
+                    0..0
+                };
+                let sub_start = payload_start + range.start.saturating_sub(prefix_len);
+                let sub_end = payload_start + range.end.saturating_sub(prefix_len);
+                cues.push(RawMksCue {
+                    timestamp_ticks,
+                    duration_ticks,
+                    range: sub_start..sub_end,
+                    header_strip_range,
+                })?;
             }
         }
     }
@@ -1015,15 +1022,15 @@ fn parse_content_compression(
     }
 }
 
-fn decode_track_payload(
-    payload: &[u8],
-    payload_range: Range<usize>,
+fn decode_raw_cue_payload(
+    raw: &RawMksCue,
     source_data: &[u8],
     compression: &TrackCompression,
 ) -> Result<TrackPayload, String> {
     let decoded = match compression {
-        TrackCompression::None => TrackPayload::BorrowedRange(payload_range),
+        TrackCompression::None => TrackPayload::BorrowedRange(raw.range.clone()),
         TrackCompression::Zlib => {
+            let payload = &source_data[raw.range.clone()];
             decompress_to_vec_zlib_with_limit(payload, MAX_BLOCK_PAYLOAD_SIZE)
                 .map_err(|error| match error.status {
                     TINFLStatus::HasMoreOutput => {
@@ -1036,18 +1043,25 @@ fn decode_track_payload(
                 })
                 .map(TrackPayload::Owned)?
         }
-        TrackCompression::HeaderStrip(prefix) => {
-            let prefix_slice = &source_data[prefix.clone()];
-            if prefix_slice.len().saturating_add(payload.len()) > MAX_BLOCK_PAYLOAD_SIZE {
-                return Err(
-                    "Header-stripped Matroska subtitle block exceeds supported size limit"
-                        .to_string(),
-                );
+        TrackCompression::HeaderStrip(_) => {
+            if raw.header_strip_range.is_empty() {
+                TrackPayload::BorrowedRange(raw.range.clone())
+            } else if raw.range.is_empty() {
+                TrackPayload::BorrowedRange(raw.header_strip_range.clone())
+            } else {
+                let prefix_slice = &source_data[raw.header_strip_range.clone()];
+                let payload = &source_data[raw.range.clone()];
+                if prefix_slice.len().saturating_add(payload.len()) > MAX_BLOCK_PAYLOAD_SIZE {
+                    return Err(
+                        "Header-stripped Matroska subtitle block exceeds supported size limit"
+                            .to_string(),
+                    );
+                }
+                let mut out = Vec::with_capacity(prefix_slice.len() + payload.len());
+                out.extend_from_slice(prefix_slice);
+                out.extend_from_slice(payload);
+                TrackPayload::Owned(out)
             }
-            let mut out = Vec::with_capacity(prefix_slice.len() + payload.len());
-            out.extend_from_slice(prefix_slice);
-            out.extend_from_slice(payload);
-            TrackPayload::Owned(out)
         }
     };
 
@@ -1188,8 +1202,9 @@ fn next_element(
     let data_start = size_pos + size_len;
     let (data_end, is_unknown_size) = match size {
         Some(size) => (
-            data_start
-                .checked_add(size as usize)
+            usize::try_from(size)
+                .ok()
+                .and_then(|size| data_start.checked_add(size))
                 .filter(|end| *end <= limit)
                 .ok_or_else(|| "Truncated Matroska element payload".to_string())?,
             false,
@@ -1201,7 +1216,7 @@ fn next_element(
 
 fn read_uint(data: &[u8], start: usize, end: usize) -> Result<u64, String> {
     let size = end.saturating_sub(start);
-    if size == 0 || size > 8 {
+    if size > 8 {
         return Err("Unsupported EBML integer size".to_string());
     }
 
@@ -2216,6 +2231,218 @@ mod tests {
         let error =
             extract_vobsub_from_mks(&mks).expect_err("expected oversized inflation to be rejected");
         assert!(error.contains("supported size limit"));
+    }
+
+    #[test]
+    fn rejects_64bit_ebml_sizes_without_truncation() {
+        let header_with_4gib_size = [0x1A, 0x45, 0xDF, 0xA3, 0x09, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            find_segment(&header_with_4gib_size).unwrap_err(),
+            "Truncated Matroska element payload"
+        );
+        assert_eq!(
+            next_element(&header_with_4gib_size, 0, header_with_4gib_size.len()).unwrap_err(),
+            "Truncated Matroska element payload"
+        );
+    }
+
+    #[test]
+    fn accepts_zero_length_ebml_unsigned_integers() {
+        let idx_content = include_str!("../testfiles/vobsub.idx");
+        let sub_data = include_bytes!("../testfiles/vobsub.sub");
+        let idx_header = extract_idx_header(idx_content);
+        let spu = extract_first_spu_payload(sub_data);
+        let zlib_payload = compress_to_vec_zlib(&spu, 6);
+
+        let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
+        let info = element(
+            EBML_ID_SEGMENT_INFO,
+            &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
+        );
+        let comp = element(
+            EBML_ID_CONTENT_ENCODINGS,
+            &element(
+                EBML_ID_CONTENT_ENCODING,
+                &element(
+                    EBML_ID_CONTENT_COMPRESSION,
+                    &element(EBML_ID_CONTENT_COMP_ALGO, &[]),
+                ),
+            ),
+        );
+        let tracks = element(
+            EBML_ID_TRACKS,
+            &element(
+                EBML_ID_TRACK_ENTRY,
+                &[
+                    element(EBML_ID_TRACK_NUMBER, &[1]),
+                    element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
+                    element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
+                    element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
+                    comp,
+                ]
+                .concat(),
+            ),
+        );
+        let bg = [
+            element(EBML_ID_BLOCK, &build_simple_block(1, 0, &zlib_payload)),
+            element(EBML_ID_BLOCK_DURATION, &[]),
+        ]
+        .concat();
+        let cluster = element(
+            EBML_ID_CLUSTER,
+            &[
+                element(EBML_ID_CLUSTER_TIMESTAMP, &[]),
+                element(EBML_ID_BLOCK_GROUP, &bg),
+            ]
+            .concat(),
+        );
+        let mks = [
+            ebml_header,
+            element(EBML_ID_SEGMENT, &[info, tracks, cluster].concat()),
+        ]
+        .concat();
+
+        let ext = extract_vobsub_from_mks(&mks).expect("0-byte uints should extract");
+        let mut p = VobSubParser::new();
+        p.load_from_mks(&mks).expect("0-byte uints should load");
+        assert_eq!(p.count(), 1);
+        assert_eq!(p.get_cue_start_time(0), 0.0);
+        assert!(!ext.sub_data.is_empty());
+        assert!(p.render_at_index(0).is_some());
+    }
+
+    #[test]
+    fn language_ietf_precedes_legacy_language_regardless_of_order() {
+        let idx_header = "size: 720x480\npalette: 000000, ffffff, 808080, 404040\n";
+        let spu = extract_first_spu_payload(include_bytes!("../testfiles/vobsub.sub"));
+
+        for ietf_first in [true, false] {
+            let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
+            let info = element(
+                EBML_ID_SEGMENT_INFO,
+                &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
+            );
+            let mut fields = vec![
+                element(EBML_ID_TRACK_NUMBER, &[1]),
+                element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
+                element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
+                element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
+            ];
+            if ietf_first {
+                fields.push(element(EBML_ID_LANGUAGE_IETF, b"pt-BR"));
+                fields.push(element(EBML_ID_LANGUAGE, b"por"));
+            } else {
+                fields.push(element(EBML_ID_LANGUAGE, b"por"));
+                fields.push(element(EBML_ID_LANGUAGE_IETF, b"pt-BR"));
+            }
+            let tracks = element(
+                EBML_ID_TRACKS,
+                &element(EBML_ID_TRACK_ENTRY, &fields.concat()),
+            );
+            let cluster = element(
+                EBML_ID_CLUSTER,
+                &[
+                    element(EBML_ID_CLUSTER_TIMESTAMP, &encode_uint(1_000)),
+                    element(EBML_ID_SIMPLE_BLOCK, &build_simple_block(1, 0, &spu)),
+                ]
+                .concat(),
+            );
+            let mks = [
+                ebml_header,
+                element(EBML_ID_SEGMENT, &[info, tracks, cluster].concat()),
+            ]
+            .concat();
+
+            let ext = extract_vobsub_from_mks(&mks).expect("extract language test");
+            assert_eq!(ext.language.as_deref(), Some("pt-BR"));
+            let mut p = VobSubParser::new();
+            p.load_from_mks(&mks).expect("load language test");
+            assert_eq!(p.language(), "pt-BR");
+        }
+    }
+
+    #[test]
+    fn header_strip_multi_spu_handles_prefix_spanning_into_second_packet() {
+        let idx_content = include_str!("../testfiles/vobsub.idx");
+        let sub_data = include_bytes!("../testfiles/vobsub.sub");
+        let idx_header = extract_idx_header(idx_content);
+        let spu = extract_first_spu_payload(sub_data);
+
+        let ref_mks = build_test_mks(&idx_header, &spu, 1_000, "eng", 1);
+        let mut ref_parser = VobSubParser::new();
+        ref_parser.load_from_mks(&ref_mks).unwrap();
+        let ref_frame = ref_parser.render_at_index(0).unwrap();
+
+        let dummy_spu = vec![0x00, 0x0A, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x02, 0xFF];
+        let mut combined = dummy_spu.clone();
+        combined.extend_from_slice(&spu);
+
+        for prefix_len in [2usize, dummy_spu.len(), dummy_spu.len() + 6] {
+            let prefix = &combined[..prefix_len];
+            let stripped = &combined[prefix_len..];
+
+            let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
+            let info = element(
+                EBML_ID_SEGMENT_INFO,
+                &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
+            );
+            let comp_body = [
+                element(EBML_ID_CONTENT_COMP_ALGO, &[3]),
+                element(EBML_ID_CONTENT_COMP_SETTINGS, prefix),
+            ]
+            .concat();
+            let tracks = element(
+                EBML_ID_TRACKS,
+                &element(
+                    EBML_ID_TRACK_ENTRY,
+                    &[
+                        element(EBML_ID_TRACK_NUMBER, &[1]),
+                        element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
+                        element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
+                        element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
+                        element(
+                            EBML_ID_CONTENT_ENCODINGS,
+                            &element(
+                                EBML_ID_CONTENT_ENCODING,
+                                &element(EBML_ID_CONTENT_COMPRESSION, &comp_body),
+                            ),
+                        ),
+                    ]
+                    .concat(),
+                ),
+            );
+            let cluster = element(
+                EBML_ID_CLUSTER,
+                &[
+                    element(EBML_ID_CLUSTER_TIMESTAMP, &encode_uint(1_000)),
+                    element(EBML_ID_SIMPLE_BLOCK, &build_simple_block(1, 0, stripped)),
+                ]
+                .concat(),
+            );
+            let mks = [
+                ebml_header,
+                element(EBML_ID_SEGMENT, &[info, tracks, cluster].concat()),
+            ]
+            .concat();
+
+            let ext = extract_vobsub_from_mks(&mks).unwrap_or_else(|e| {
+                panic!("extract failed for prefix_len={prefix_len}: {e}");
+            });
+            let mut p_eager = VobSubParser::new();
+            p_eager.load_from_data(&ext.idx_content, ext.sub_data);
+            assert_eq!(p_eager.count(), 2);
+            assert_eq!(p_eager.render_at_index(1).unwrap().rgba, ref_frame.rgba);
+
+            let mut p_lazy = VobSubParser::new();
+            p_lazy.load_from_mks(&mks).unwrap_or_else(|e| {
+                panic!("lazy load failed for prefix_len={prefix_len}: {e}");
+            });
+            assert_eq!(p_lazy.count(), 2);
+            let f0 = p_lazy.render_at_index(0).expect("dummy cue 0");
+            assert_eq!((f0.width, f0.height), (0, 0));
+            let f1 = p_lazy.render_at_index(1).expect("visible cue 1");
+            assert_eq!(f1.rgba, ref_frame.rgba);
+        }
     }
 
     fn extract_idx_header(idx_content: &str) -> String {

@@ -82,8 +82,29 @@ export function renderCanvas2D(frame: SubtitleData): BackendRenderResult {
   }
 
   ctx.clearRect(0, 0, frame.width, frame.height)
+  ctx.globalCompositeOperation = 'source-over'
+  let scratchCanvas: HTMLCanvasElement | OffscreenCanvas | null = null
+  let scratchCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null
   for (const comp of compositions) {
-    ctx.putImageData(comp.pixelData, comp.x, comp.y)
+    const cw = comp.pixelData.width
+    const ch = comp.pixelData.height
+    if (cw <= 0 || ch <= 0) continue
+    if (!scratchCanvas || !scratchCtx) {
+      scratchCanvas = createCanvas(cw, ch)
+      scratchCtx = scratchCanvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null
+      if (!scratchCtx) {
+        return {
+          backend: 'canvas2d',
+          pixels: { data: new Uint8ClampedArray(0), width: 0, height: 0 },
+          skipped: 'Could not acquire 2D scratch context'
+        }
+      }
+    } else if (scratchCanvas.width < cw || scratchCanvas.height < ch) {
+      scratchCanvas.width = Math.max(scratchCanvas.width, cw)
+      scratchCanvas.height = Math.max(scratchCanvas.height, ch)
+    }
+    scratchCtx.putImageData(comp.pixelData, 0, 0)
+    ctx.drawImage(scratchCanvas, 0, 0, cw, ch, comp.x, comp.y, cw, ch)
   }
 
   const imageData = ctx.getImageData(0, 0, frame.width, frame.height)

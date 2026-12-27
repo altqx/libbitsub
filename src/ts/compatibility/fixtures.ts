@@ -53,13 +53,7 @@ export function encodePgsZeroLengthTransparentRunFixture(): Uint8Array {
   return Uint8Array.from([0x00, 0x40, 0x00, 0x03])
 }
 
-function buildPcs(
-  width: number,
-  height: number,
-  objectId: number,
-  x: number,
-  y: number
-): number[] {
+function buildPcs(width: number, height: number, objectId: number, x: number, y: number): number[] {
   const pcs: number[] = []
   pushBeU16(pcs, width)
   pushBeU16(pcs, height)
@@ -198,19 +192,23 @@ export function buildMalformedIdxMissingPalette(): string {
 }
 
 function encodeEbmlVint(value: number): number[] {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`invalid EBML vint value: ${value}`)
+  }
+  const bigValue = BigInt(value)
   for (let width = 1; width <= 8; width += 1) {
-    const maxValue = width === 8 ? Number.MAX_SAFE_INTEGER : (1 << (7 * width)) - 2
-    if (value > maxValue) continue
+    const maxValue = (1n << BigInt(7 * width)) - 2n
+    if (bigValue > maxValue) continue
     const bytes = new Array<number>(width).fill(0)
-    let temp = value
+    let temp = bigValue
     for (let index = width - 1; index >= 0; index -= 1) {
-      bytes[index] = temp & 0xff
-      temp >>>= 8
+      bytes[index] = Number(temp & 0xffn)
+      temp >>= 8n
     }
     bytes[0] |= 1 << (8 - width)
     return bytes
   }
-  throw new Error('value too large for EBML vint')
+  throw new RangeError('value too large for EBML vint')
 }
 
 function encodeElementId(id: number): number[] {

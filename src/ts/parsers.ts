@@ -1002,9 +1002,10 @@ export class VobSubParserLowLevel {
   loadFromMks(mksData: Uint8Array): void {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
+      this.timestamps = new Float64Array(0)
+      this.invalidateCaches()
       this.parser.loadFromMks(mksData)
       this.timestamps = this.parser.getTimestamps()
-      this.invalidateCaches()
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'vobsub' })
     }
@@ -1393,9 +1394,10 @@ export class UnifiedSubtitleParser {
   loadVobSubMks(mksData: Uint8Array): void {
     try {
       if (!this.renderer) throw new Error('Renderer not initialized')
+      this.timestamps = new Float64Array(0)
+      this.invalidateCaches()
       this.renderer.loadVobSubMks(mksData)
       this.timestamps = this.renderer.getTimestamps()
-      this.invalidateCaches()
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'vobsub' })
     }

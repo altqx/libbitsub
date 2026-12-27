@@ -553,10 +553,17 @@ self.onmessage = async function(event) {
 }
 
 interface PendingJob {
+  worker: Worker
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   onProgress?: (event: EncodeProgressEvent) => void
   cleanup?: () => void
+}
+
+interface InitState {
+  worker: Worker | null
+  promise: Promise<Worker>
+  resetError: Error | null
 }
 
 /**
@@ -565,7 +572,8 @@ interface PendingJob {
  */
 export class SubtitleEncoderWorker {
   private worker: Worker | null = null
-  private initPromise: Promise<Worker> | null = null
+  private activeInit: InitState | null = null
+  private lastResetError: Error | null = null
   private nextId = 0
   private pending = new Map<number, PendingJob>()
   private readonly wasmUrl?: string
@@ -593,27 +601,68 @@ export class SubtitleEncoderWorker {
     await this.ensureWorker()
   }
 
-  private async ensureWorker(): Promise<Worker> {
-    if (this.worker) return this.worker
-    if (this.initPromise) return this.initPromise
+  private ensureWorker(): Promise<Worker> {
+    if (this.worker) return Promise.resolve(this.worker)
+    if (this.activeInit) return this.activeInit.promise
     if (!isEncodeWorkerAvailable()) {
-      throw new Error('Web Workers are not available in this environment')
+      return Promise.reject(new Error('Web Workers are not available in this environment'))
     }
 
-    const promise = this.spawnWorker()
-    this.initPromise = promise
-    try {
-      const worker = await promise
-      this.worker = worker
-      return worker
-    } finally {
-      if (this.initPromise === promise) {
-        this.initPromise = null
-      }
+    const state: InitState = {
+      worker: null,
+      promise: undefined as unknown as Promise<Worker>,
+      resetError: null
     }
+    this.activeInit = state
+    const promise = this.spawnWorker(state)
+    state.promise = promise
+    return promise
   }
 
-  private async spawnWorker(): Promise<Worker> {
+  private awaitWorkerWithSignal(signal?: AbortSignal): Promise<Worker> {
+    throwIfAborted(signal)
+    if (this.worker) return Promise.resolve(this.worker)
+
+    const initPromise = this.ensureWorker()
+    if (!signal) return initPromise
+
+    return new Promise<Worker>((resolve, reject) => {
+      let settled = false
+
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        reject(createAbortError(signal.reason))
+      }
+
+      signal.addEventListener('abort', onAbort, { once: true })
+
+      initPromise.then(
+        (worker) => {
+          signal.removeEventListener('abort', onAbort)
+          if (settled) return
+          settled = true
+          if (signal.aborted) {
+            reject(createAbortError(signal.reason))
+            return
+          }
+          resolve(worker)
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort)
+          if (settled) return
+          settled = true
+          if (signal.aborted) {
+            reject(createAbortError(signal.reason))
+            return
+          }
+          reject(err)
+        }
+      )
+    })
+  }
+
+  private async spawnWorker(state: InitState): Promise<Worker> {
     const blob = new Blob([createEncodeWorkerScript()], { type: 'application/javascript' })
     const blobUrl = URL.createObjectURL(blob)
     let worker: Worker
@@ -621,14 +670,20 @@ export class SubtitleEncoderWorker {
       worker = new Worker(blobUrl, { type: 'module' })
     } catch (error) {
       URL.revokeObjectURL(blobUrl)
+      if (this.activeInit === state) {
+        this.activeInit = null
+      }
       throw error instanceof Error ? error : new Error(String(error))
     }
 
+    state.worker = worker
+
     worker.onmessage = (event: MessageEvent<EncodeWorkerResponse>) => {
+      if (worker !== this.worker && worker !== this.activeInit?.worker) return
       const msg = event.data
       if (!msg || typeof msg._id !== 'number') return
       const job = this.pending.get(msg._id)
-      if (!job) return
+      if (!job || job.worker !== worker) return
 
       if (msg.type === 'progress') {
         job.onProgress?.(msg.event)
@@ -654,8 +709,9 @@ export class SubtitleEncoderWorker {
     }
 
     worker.onerror = (event) => {
+      if (worker !== this.worker && worker !== this.activeInit?.worker) return
       const err = event instanceof ErrorEvent ? new Error(event.message) : new Error(String(event))
-      this.failAndReset(err)
+      this.failAndReset(err, worker)
     }
 
     try {
@@ -666,28 +722,73 @@ export class SubtitleEncoderWorker {
         glueUrl: this.glueUrl ?? getEncodeWasmGlueUrl(),
         ...(precompiled ? { wasmModule: precompiled } : {})
       })
+      if (this.activeInit !== state) {
+        throw state.resetError ?? new Error('SubtitleEncoderWorker disposed')
+      }
+      this.worker = worker
+      this.activeInit = null
       return worker
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error))
-      this.failAndReset(err, worker)
-      throw err
+      if (this.activeInit === state) {
+        this.failAndReset(err, worker)
+      }
+      throw state.resetError ?? err
     } finally {
       URL.revokeObjectURL(blobUrl)
     }
   }
 
-  private failAndReset(error: Error, targetWorker?: Worker): void {
-    const w = targetWorker ?? this.worker
-    if (w && w === this.worker) {
-      this.worker = null
-    }
+  private terminateWorker(w: Worker): void {
+    w.onmessage = null
+    w.onerror = null
     try {
-      w?.terminate()
+      w.terminate()
     } catch {}
+  }
+
+  private failAndReset(error: Error, targetWorker?: Worker): void {
+    if (targetWorker) {
+      const isCurrentWorker = targetWorker === this.worker
+      const isInitializingWorker = targetWorker === this.activeInit?.worker
+      if (!isCurrentWorker && !isInitializingWorker) {
+        this.terminateWorker(targetWorker)
+        for (const [id, job] of this.pending) {
+          if (job.worker === targetWorker) {
+            this.pending.delete(id)
+            job.cleanup?.()
+            job.reject(error)
+          }
+        }
+        return
+      }
+    }
+
+    const activeWorker = this.worker
+    const initState = this.activeInit
+    this.worker = null
+    this.activeInit = null
+    this.lastResetError = error
+
+    if (initState) {
+      initState.resetError ??= error
+    }
+
+    const workersToTerminate = new Set<Worker>()
+    if (targetWorker) workersToTerminate.add(targetWorker)
+    if (activeWorker) workersToTerminate.add(activeWorker)
+    if (initState?.worker) workersToTerminate.add(initState.worker)
+
+    for (const w of workersToTerminate) {
+      this.terminateWorker(w)
+    }
+
     for (const [id, job] of this.pending) {
-      this.pending.delete(id)
-      job.cleanup?.()
-      job.reject(error)
+      if (!targetWorker || workersToTerminate.has(job.worker)) {
+        this.pending.delete(id)
+        job.cleanup?.()
+        job.reject(error)
+      }
     }
   }
 
@@ -719,6 +820,7 @@ export class SubtitleEncoderWorker {
       }
 
       this.pending.set(id, {
+        worker,
         resolve: resolve as (value: unknown) => void,
         reject,
         onProgress: exec?.onProgress,
@@ -753,7 +855,12 @@ export class SubtitleEncoderWorker {
     if (this.worker) {
       return this.dispatchOnWorker<T>(this.worker, request, exec)
     }
-    return this.ensureWorker().then((worker) => this.dispatchOnWorker<T>(worker, request, exec))
+    return this.awaitWorkerWithSignal(exec?.signal).then((worker) => {
+      if (this.worker !== worker) {
+        throw this.lastResetError ?? new Error('SubtitleEncoderWorker disposed')
+      }
+      return this.dispatchOnWorker<T>(worker, request, exec)
+    })
   }
 
   /** Terminate the worker and reject any in-flight jobs. */

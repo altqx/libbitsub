@@ -20,7 +20,7 @@ run = "bun run clean"
 
 [tasks.test]
 description = "Run Rust tests"
-run = "cargo test"
+run = "cargo test --workspace"
 
 [tasks.format]
 description = "Format code"

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 
 import type { WorkerRequest } from './types'
 
@@ -6,19 +6,23 @@ type RendererModule = typeof import('./renderers')
 type WorkerModule = typeof import('./worker')
 type VobSubRenderer = InstanceType<RendererModule['VobSubRenderer']>
 
-const originalWorker = globalThis.Worker
-const originalWindow = globalThis.window
-const originalDocument = globalThis.document
-const originalResizeObserver = globalThis.ResizeObserver
-const originalRequestAnimationFrame = globalThis.requestAnimationFrame
-const originalCancelAnimationFrame = globalThis.cancelAnimationFrame
-const originalImageData = globalThis.ImageData
+const GLOBAL_KEYS = [
+  'Worker',
+  'window',
+  'document',
+  'ResizeObserver',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'ImageData'
+] as const
+
+let originalGlobals: Array<readonly [(typeof GLOBAL_KEYS)[number], PropertyDescriptor | undefined]> | undefined
 
 const STARTS = new Float64Array([0, 1200, 2400])
 const ENDS = new Float64Array([1000, 2400, 3400])
 
 let renderers: RendererModule
-let workerModule: WorkerModule
+let workerModule: WorkerModule | undefined
 
 const ctxCalls = { clearRect: 0, drawImage: 0 }
 const context2d = {
@@ -171,6 +175,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 const indexRequests = () => FakeWorker.requests.filter((request) => request.type === 'findVobSubIndex')
 
 beforeAll(async () => {
+  originalGlobals = GLOBAL_KEYS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   Object.assign(globalThis, {
     Worker: FakeWorker,
     window: {
@@ -210,17 +215,29 @@ beforeAll(async () => {
   renderers = await import('./renderers')
 })
 
+beforeEach(() => {
+  ctxCalls.clearRect = 0
+  ctxCalls.drawImage = 0
+  FakeWorker.requests = []
+  FakeWorker.holdRenders = false
+  FakeWorker.held = []
+})
+
+afterEach(() => {
+  FakeWorker.holdRenders = false
+  FakeWorker.held = []
+})
+
 afterAll(() => {
-  workerModule.resetWorkerForTests()
-  Object.assign(globalThis, {
-    Worker: originalWorker,
-    window: originalWindow,
-    document: originalDocument,
-    ResizeObserver: originalResizeObserver,
-    requestAnimationFrame: originalRequestAnimationFrame,
-    cancelAnimationFrame: originalCancelAnimationFrame,
-    ImageData: originalImageData
-  })
+  workerModule?.resetWorkerForTests()
+  if (!originalGlobals) return
+  for (const [key, descriptor] of originalGlobals) {
+    if (descriptor) {
+      Object.defineProperty(globalThis, key, descriptor)
+    } else {
+      Reflect.deleteProperty(globalThis, key)
+    }
+  }
 })
 
 describe('VobSub synchronous cue lookup', () => {

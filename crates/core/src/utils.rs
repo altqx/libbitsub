@@ -27,7 +27,7 @@ impl<'a> BigEndianReader<'a> {
 
     #[inline]
     pub fn remaining(&self) -> usize {
-        self.cursor.get_ref().len() - self.position()
+        self.cursor.get_ref().len().saturating_sub(self.position())
     }
 
     #[inline]
@@ -63,7 +63,9 @@ impl<'a> BigEndianReader<'a> {
 
     #[inline]
     pub fn skip(&mut self, len: usize) -> bool {
-        let new_pos = self.position() + len;
+        let Some(new_pos) = self.position().checked_add(len) else {
+            return false;
+        };
         if new_pos <= self.cursor.get_ref().len() {
             self.cursor.set_position(new_pos as u64);
             true
@@ -248,6 +250,7 @@ pub fn scan_indexed_opaque_bounds(
         if min_x > x0 {
             let left_slice = &indexed[row_base + x0..row_base + min_x];
             let mut offset = 0usize;
+            let mut found = false;
             while offset + 8 <= left_slice.len() {
                 let word = u64::from_ne_bytes([
                     left_slice[offset],
@@ -260,7 +263,6 @@ pub fn scan_indexed_opaque_bounds(
                     left_slice[offset + 7],
                 ]);
                 if word != bg_word {
-                    let mut found = false;
                     for i in 0..8 {
                         if opaque[left_slice[offset + i] as usize] {
                             let x = x0 + offset + i;
@@ -278,7 +280,7 @@ pub fn scan_indexed_opaque_bounds(
                 }
                 offset += 8;
             }
-            if offset < left_slice.len() && min_x > x0 + offset {
+            if !found {
                 for i in offset..left_slice.len() {
                     if opaque[left_slice[i] as usize] {
                         let x = x0 + i;
@@ -296,6 +298,7 @@ pub fn scan_indexed_opaque_bounds(
         if right_start < x1_excl {
             let right_slice = &indexed[row_base + right_start..row_base + x1_excl];
             let mut end = right_slice.len();
+            let mut found = false;
             while end >= 8 {
                 let base = end - 8;
                 let word = u64::from_ne_bytes([
@@ -309,7 +312,6 @@ pub fn scan_indexed_opaque_bounds(
                     right_slice[base + 7],
                 ]);
                 if word != bg_word {
-                    let mut found = false;
                     for i in (0..8).rev() {
                         if opaque[right_slice[base + i] as usize] {
                             max_x = right_start + base + i;
@@ -323,7 +325,7 @@ pub fn scan_indexed_opaque_bounds(
                 }
                 end = base;
             }
-            if end > 0 && max_x < right_start + end {
+            if !found {
                 for i in (0..end).rev() {
                     if opaque[right_slice[i] as usize] {
                         max_x = right_start + i;
@@ -498,6 +500,49 @@ mod tests {
                         "mismatch for y={y} cb={cb} cr={cr}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn big_endian_reader_handles_position_past_end_and_skip_overflow() {
+        let data = [1u8, 2, 3, 4];
+        let mut reader = BigEndianReader::new(&data);
+
+        reader.set_position(10);
+        assert_eq!(reader.remaining(), 0);
+        assert!(!reader.skip(0));
+
+        reader.set_position(2);
+        assert!(!reader.skip(usize::MAX));
+        assert!(!reader.skip(usize::MAX - 1));
+        assert_eq!(reader.position(), 2);
+        assert!(reader.skip(2));
+        assert_eq!(reader.position(), 4);
+    }
+
+    #[test]
+    fn scan_indexed_opaque_bounds_matches_across_all_8byte_alignments() {
+        let mut opaque = [false; 256];
+        opaque[1] = true;
+        let width = 37usize;
+        let height = 5usize;
+
+        for lx in 0..20 {
+            for rx in lx..width {
+                let mut buf = vec![0u8; width * height];
+                if lx > 0 {
+                    buf[2 * width + lx - 1] = 2;
+                }
+                if rx + 1 < width {
+                    buf[2 * width + rx + 1] = 2;
+                }
+                buf[2 * width + lx] = 1;
+                buf[2 * width + rx] = 1;
+                assert_eq!(
+                    scan_indexed_opaque_bounds(&buf, width, height, None, &opaque),
+                    Some((lx as u16, 2, (rx - lx + 1) as u16, 1))
+                );
             }
         }
     }

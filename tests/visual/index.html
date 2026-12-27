@@ -85,12 +85,8 @@
               const da = out.data[di + 3] / 255
               const outA = sa + da * (1 - sa)
               out.data[di] = Math.round((src.data[si] * sa + out.data[di] * da * (1 - sa)) / outA)
-              out.data[di + 1] = Math.round(
-                (src.data[si + 1] * sa + out.data[di + 1] * da * (1 - sa)) / outA
-              )
-              out.data[di + 2] = Math.round(
-                (src.data[si + 2] * sa + out.data[di + 2] * da * (1 - sa)) / outA
-              )
+              out.data[di + 1] = Math.round((src.data[si + 1] * sa + out.data[di + 1] * da * (1 - sa)) / outA)
+              out.data[di + 2] = Math.round((src.data[si + 2] * sa + out.data[di + 2] * da * (1 - sa)) / outA)
               out.data[di + 3] = Math.round(outA * 255)
             }
           }
@@ -112,9 +108,15 @@
       }
 
       function maxDelta(a, b) {
+        if (a.width !== b.width || a.height !== b.height) {
+          throw new Error(`size mismatch: ${a.width}x${a.height} vs ${b.width}x${b.height}`)
+        }
+        const expectedLen = a.width * a.height * 4
+        if (a.data.length !== expectedLen || b.data.length !== expectedLen) {
+          throw new Error(`buffer length mismatch: ${a.data.length} vs ${b.data.length} (expected ${expectedLen})`)
+        }
         let max = 0
-        const len = Math.min(a.data.length, b.data.length)
-        for (let i = 0; i < len; i += 1) {
+        for (let i = 0; i < expectedLen; i += 1) {
           max = Math.max(max, Math.abs(a.data[i] - b.data[i]))
         }
         return max
@@ -163,6 +165,7 @@
         }
         if (!gl) return { status: 'skip', reason: 'WebGL2 unavailable' }
 
+        let image
         try {
           const mod = await import('../../dist/ts/webgl2-renderer.js')
           const renderer = new mod.WebGL2Renderer()
@@ -171,19 +174,24 @@
           renderer.render(frame.compositionData, frame.width, frame.height, 1, 1, 0, 0, 1)
           const pixels = renderer.readPixels()
           renderer.destroy()
-          const image = { data: pixels.data, width: pixels.width, height: pixels.height }
-          if (!image.width || !image.height || !image.data?.length) {
-            return { status: 'skip', reason: 'WebGL2 readback empty' }
-          }
+          image = { data: pixels.data, width: pixels.width, height: pixels.height }
+        } catch (error) {
+          return { status: 'skip', reason: String(error) }
+        }
+        if (!image.width || !image.height || !image.data?.length) {
+          return { status: 'skip', reason: 'WebGL2 readback empty' }
+        }
+        try {
           const delta = maxDelta(image, golden)
           return { status: delta <= 2 ? 'ok' : 'fail', maxDelta: delta, sample: sample(image, 8, 4) }
         } catch (error) {
-          return { status: 'skip', reason: String(error) }
+          return { status: 'fail', reason: String(error) }
         }
       }
 
       async function maybeWebGPU(frame, golden) {
         if (!navigator.gpu) return { status: 'skip', reason: 'WebGPU unavailable' }
+        let image
         try {
           const mod = await import('../../dist/ts/webgpu-renderer.js')
           const renderer = new mod.WebGPURenderer()
@@ -193,14 +201,18 @@
           renderer.render(frame.compositionData, frame.width, frame.height, 1, 1, 0, 0, 1)
           const pixels = await renderer.readPixels()
           renderer.destroy()
-          const image = { data: pixels.data, width: pixels.width, height: pixels.height }
-          if (!image.width || !image.height || !image.data?.length) {
-            return { status: 'skip', reason: 'WebGPU readback empty' }
-          }
+          image = { data: pixels.data, width: pixels.width, height: pixels.height }
+        } catch (error) {
+          return { status: 'skip', reason: String(error) }
+        }
+        if (!image.width || !image.height || !image.data?.length) {
+          return { status: 'skip', reason: 'WebGPU readback empty' }
+        }
+        try {
           const delta = maxDelta(image, golden)
           return { status: delta <= 2 ? 'ok' : 'fail', maxDelta: delta, sample: sample(image, 8, 4) }
         } catch (error) {
-          return { status: 'skip', reason: String(error) }
+          return { status: 'fail', reason: String(error) }
         }
       }
 

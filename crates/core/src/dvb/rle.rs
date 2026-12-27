@@ -101,19 +101,19 @@ fn write_run(
     dest: &mut [u8],
     pixels_read: &mut usize,
     width: usize,
-    value: u8,
+    mapped_value: u8,
     run_length: usize,
-    non_mod: bool,
+    skip: bool,
 ) {
     let start = *pixels_read;
     let end = start.saturating_add(run_length).min(width);
-    if !(non_mod && value == 1) {
+    if !skip {
         let len = end - start;
         if len > 8 {
-            dest[start..end].fill(value);
+            dest[start..end].fill(mapped_value);
         } else {
             for pixel in &mut dest[start..end] {
-                *pixel = value;
+                *pixel = mapped_value;
             }
         }
     }
@@ -183,7 +183,7 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                     width,
                     map2::<IDENTITY>(map, value),
                     run_length,
-                    NON_MOD,
+                    NON_MOD && value == 1,
                 );
             } else if reader.take_unchecked(1) == 0 {
                 match reader.take_unchecked(2) {
@@ -196,7 +196,7 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                             width,
                             map2::<IDENTITY>(map, value),
                             run_length,
-                            NON_MOD,
+                            NON_MOD && value == 1,
                         );
                     }
                     3 => {
@@ -208,7 +208,7 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                             width,
                             map2::<IDENTITY>(map, value),
                             run_length,
-                            NON_MOD,
+                            NON_MOD && value == 1,
                         );
                     }
                     1 => {
@@ -253,7 +253,7 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                 width,
                 map2::<IDENTITY>(map, value),
                 run_length,
-                NON_MOD,
+                NON_MOD && value == 1,
             );
         } else {
             let flag2 = reader.get_bit().unwrap_or(0);
@@ -268,7 +268,7 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                             width,
                             map2::<IDENTITY>(map, value),
                             run_length,
-                            NON_MOD,
+                            NON_MOD && value == 1,
                         );
                     }
                     3 => {
@@ -280,7 +280,7 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                             width,
                             map2::<IDENTITY>(map, value),
                             run_length,
-                            NON_MOD,
+                            NON_MOD && value == 1,
                         );
                     }
                     1 => {
@@ -369,7 +369,7 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                     width,
                     map4::<IDENTITY>(map, value),
                     run_length,
-                    NON_MOD,
+                    NON_MOD && value == 1,
                 );
             } else {
                 match reader.take_unchecked(2) {
@@ -382,7 +382,7 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                             width,
                             map4::<IDENTITY>(map, value),
                             run_length,
-                            NON_MOD,
+                            NON_MOD && value == 1,
                         );
                     }
                     3 => {
@@ -394,7 +394,7 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                             width,
                             map4::<IDENTITY>(map, value),
                             run_length,
-                            NON_MOD,
+                            NON_MOD && value == 1,
                         );
                     }
                     1 => {
@@ -445,7 +445,7 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                     width,
                     map4::<IDENTITY>(map, value),
                     run_length,
-                    NON_MOD,
+                    NON_MOD && value == 1,
                 );
             } else {
                 match reader.get_bits(2).unwrap_or(0) {
@@ -458,7 +458,7 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                             width,
                             map4::<IDENTITY>(map, value),
                             run_length,
-                            NON_MOD,
+                            NON_MOD && value == 1,
                         );
                     }
                     3 => {
@@ -470,7 +470,7 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                             width,
                             map4::<IDENTITY>(map, value),
                             run_length,
-                            NON_MOD,
+                            NON_MOD && value == 1,
                         );
                     }
                     1 => {
@@ -526,7 +526,14 @@ pub fn read_8bit_string(
             }
             let value = src[offset];
             offset += 1;
-            write_run(dest, &mut x_pos, width, value, run_length, non_mod);
+            write_run(
+                dest,
+                &mut x_pos,
+                width,
+                value,
+                run_length,
+                non_mod && value == 1,
+            );
         }
     }
 
@@ -693,8 +700,7 @@ mod tests {
     fn eight_bit_full_width_consumes_two_byte_terminator_for_subsequent_rows() {
         let mut region = [0u8; 2 * 4];
         let top_field = [
-            0x12, 0x01, 0x02, 0x00, 0x00, 0xF0,
-            0x12, 0x03, 0x04, 0x00, 0x00, 0xF0,
+            0x12, 0x01, 0x02, 0x00, 0x00, 0xF0, 0x12, 0x03, 0x04, 0x00, 0x00, 0xF0,
         ];
         decode_object_field(
             &mut region,
@@ -761,8 +767,8 @@ mod tests {
                 .and_then(|t| t.get(v as usize).copied())
                 .unwrap_or(v)
         };
-        let write = |dest: &mut [u8], x: &mut usize, val: u8, len: usize, nm: bool| {
-            if nm && val == 1 {
+        let write = |dest: &mut [u8], x: &mut usize, val: u8, len: usize, skip: bool| {
+            if skip {
                 *x = (*x + len).min(width);
                 return;
             }
@@ -786,18 +792,18 @@ mod tests {
             if r.get_bits(1).unwrap_or(0) == 1 {
                 let len = r.get_bits(3).unwrap_or(0) as usize + 3;
                 let val = r.get_bits(2).unwrap_or(0) as u8;
-                write(dest, &mut x_pos, map(val), len, non_mod);
+                write(dest, &mut x_pos, map(val), len, non_mod && val == 1);
             } else if r.get_bits(1).unwrap_or(0) == 0 {
                 match r.get_bits(2).unwrap_or(0) {
                     2 => {
                         let len = r.get_bits(4).unwrap_or(0) as usize + 12;
                         let val = r.get_bits(2).unwrap_or(0) as u8;
-                        write(dest, &mut x_pos, map(val), len, non_mod);
+                        write(dest, &mut x_pos, map(val), len, non_mod && val == 1);
                     }
                     3 => {
                         let len = r.get_bits(8).unwrap_or(0) as usize + 29;
                         let val = r.get_bits(2).unwrap_or(0) as u8;
-                        write(dest, &mut x_pos, map(val), len, non_mod);
+                        write(dest, &mut x_pos, map(val), len, non_mod && val == 1);
                     }
                     1 => write(dest, &mut x_pos, map(0), 2, false),
                     _ => return (x_pos, r.byte_pos()),
@@ -827,8 +833,8 @@ mod tests {
                 .and_then(|t| t.get(v as usize).copied())
                 .unwrap_or(v)
         };
-        let write = |dest: &mut [u8], x: &mut usize, val: u8, len: usize, nm: bool| {
-            if nm && val == 1 {
+        let write = |dest: &mut [u8], x: &mut usize, val: u8, len: usize, skip: bool| {
+            if skip {
                 *x = (*x + len).min(width);
                 return;
             }
@@ -858,18 +864,18 @@ mod tests {
             } else if r.get_bits(1).unwrap_or(0) == 0 {
                 let len = r.get_bits(2).unwrap_or(0) as usize + 4;
                 let val = r.get_bits(4).unwrap_or(0) as u8;
-                write(dest, &mut x_pos, map(val), len, non_mod);
+                write(dest, &mut x_pos, map(val), len, non_mod && val == 1);
             } else {
                 match r.get_bits(2).unwrap_or(0) {
                     2 => {
                         let len = r.get_bits(4).unwrap_or(0) as usize + 9;
                         let val = r.get_bits(4).unwrap_or(0) as u8;
-                        write(dest, &mut x_pos, map(val), len, non_mod);
+                        write(dest, &mut x_pos, map(val), len, non_mod && val == 1);
                     }
                     3 => {
                         let len = r.get_bits(8).unwrap_or(0) as usize + 25;
                         let val = r.get_bits(4).unwrap_or(0) as u8;
-                        write(dest, &mut x_pos, map(val), len, non_mod);
+                        write(dest, &mut x_pos, map(val), len, non_mod && val == 1);
                     }
                     1 => write(dest, &mut x_pos, map(0), 2, false),
                     _ => write(dest, &mut x_pos, map(0), 1, false),
@@ -938,5 +944,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn non_modifying_checks_pre_map_pixel_code_consistently_for_single_and_rle_runs() {
+        let map2_custom = [0x01u8, 0x77, 0x01, 0xFF];
+        let mut dest2 = [0xAAu8; 16];
+        let src2 = [0b0100_1000, 0b0110_0010, 0b0010_0001, 0b0000_0000];
+        let (x2, _) = read_2bit_string(&mut dest2, &src2, true, Some(&map2_custom), 0);
+        assert_eq!(x2, 9);
+        assert_eq!(&dest2[0..4], &[0xAA, 0xAA, 0xAA, 0xAA]);
+        assert_eq!(&dest2[4..8], &[0x01, 0x01, 0x01, 0x01]);
+        assert_eq!(dest2[8], 0x01);
+
+        let mut map4_custom = [0x00u8; 16];
+        map4_custom[0] = 0x01;
+        map4_custom[1] = 0x11;
+        map4_custom[2] = 0x01;
+        let mut dest4 = [0xBBu8; 16];
+        let src4 = [
+            0b0001_0000,
+            0b1000_0001,
+            0b0010_0000,
+            0b1000_0010,
+            0b0000_0000,
+        ];
+        let (x4, _) = read_4bit_string(&mut dest4, &src4, true, Some(&map4_custom), 0);
+        assert_eq!(x4, 10);
+        assert_eq!(&dest4[0..5], &[0xBB, 0xBB, 0xBB, 0xBB, 0xBB]);
+        assert_eq!(&dest4[5..10], &[0x01, 0x01, 0x01, 0x01, 0x01]);
     }
 }

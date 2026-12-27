@@ -25,10 +25,7 @@ const SUB_SECTOR_SIZE: usize = 2048;
 
 /// 14-byte DVD MPEG-2 Pack Header (`00 00 01 BA`, SCR=0, 10.08 Mbps mux rate, 0 stuffing).
 const MPEG2_PACK_HEADER: [u8; 14] = [
-    0x00, 0x00, 0x01, 0xBA,
-    0x44, 0x00, 0x04, 0x00, 0x04, 0x01,
-    0x01, 0x89, 0xC3,
-    0xF8,
+    0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x89, 0xC3, 0xF8,
 ];
 
 /// Configuration options for VobSub (`.idx` + `.sub`) and raw `S_VOBSUB` encoding.
@@ -255,16 +252,13 @@ fn encode_normalized_vobsub_cues<'a>(
         });
     }
 
-    let codec_private = format_vobsub_codec_private(
-        options.screen_width,
-        options.screen_height,
-        &palette,
-    );
+    let codec_private =
+        format_vobsub_codec_private(options.screen_width, options.screen_height, &palette);
 
     Ok(RawVobSubTrack {
         codec_private,
         palette,
-        language: normalize_idx_language(&options.language),
+        language: normalize_track_language(&options.language),
         packets,
     })
 }
@@ -696,7 +690,11 @@ fn mux_raw_track_to_vobsub(raw: &RawVobSubTrack, track_index: u8) -> EncodedVobS
         idx.push('\n');
     }
     let _ = writeln!(idx, "langidx: {track_index}\n");
-    let _ = writeln!(idx, "id: {}, index: {track_index}", raw.language);
+    let _ = writeln!(
+        idx,
+        "id: {}, index: {track_index}",
+        normalize_idx_language(&raw.language)
+    );
 
     let substream_id = 0x20u8 + (track_index & 0x1F);
 
@@ -718,12 +716,7 @@ fn mux_raw_track_to_vobsub(raw: &RawVobSubTrack, track_index: u8) -> EncodedVobS
     }
 }
 
-fn append_spu_as_mpeg2_sectors(
-    out: &mut Vec<u8>,
-    start_ms: u32,
-    substream_id: u8,
-    spu: &[u8],
-) {
+fn append_spu_as_mpeg2_sectors(out: &mut Vec<u8>, start_ms: u32, substream_id: u8, spu: &[u8]) {
     let pts_bytes = encode_pts_90k(start_ms as u64 * 90);
     let mut offset = 0usize;
     let mut is_first = true;
@@ -848,6 +841,23 @@ fn format_idx_timestamp(timestamp_ms: u32) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}:{millis:03}")
 }
 
+fn normalize_track_language(lang: &str) -> String {
+    let trimmed = lang.trim().to_ascii_lowercase();
+    if trimmed == "--" {
+        return "--".to_string();
+    }
+    let primary = trimmed.split(['-', '_']).next().unwrap_or("");
+    if (primary.len() == 2 || primary.len() == 3)
+        && primary.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        if primary == "und" {
+            return "--".to_string();
+        }
+        return primary.to_string();
+    }
+    "--".to_string()
+}
+
 fn normalize_idx_language(lang: &str) -> String {
     let trimmed = lang.trim().to_ascii_lowercase();
     if trimmed == "--" {
@@ -869,18 +879,73 @@ fn normalize_idx_language(lang: &str) -> String {
         "zho" | "chi" => "zh".to_string(),
         "kor" => "ko".to_string(),
         "ara" => "ar".to_string(),
+        "hin" => "hi".to_string(),
         "nld" | "dut" => "nl".to_string(),
         "pol" => "pl".to_string(),
         "swe" => "sv".to_string(),
         "nor" => "no".to_string(),
+        "nob" => "nb".to_string(),
+        "nno" => "nn".to_string(),
         "dan" => "da".to_string(),
         "fin" => "fi".to_string(),
         "ces" | "cze" => "cs".to_string(),
         "tur" => "tr".to_string(),
-        "und" | "" => "--".to_string(),
-        other if other.len() >= 2 && other.bytes().all(|b| b.is_ascii_alphabetic()) => {
-            other[..2].to_string()
-        }
+        "ell" | "gre" => "el".to_string(),
+        "heb" => "he".to_string(),
+        "tha" => "th".to_string(),
+        "vie" => "vi".to_string(),
+        "ind" => "id".to_string(),
+        "msa" | "may" => "ms".to_string(),
+        "ukr" => "uk".to_string(),
+        "ron" | "rum" => "ro".to_string(),
+        "hun" => "hu".to_string(),
+        "bul" => "bg".to_string(),
+        "hrv" => "hr".to_string(),
+        "srp" => "sr".to_string(),
+        "slk" | "slo" => "sk".to_string(),
+        "slv" => "sl".to_string(),
+        "cat" => "ca".to_string(),
+        "eus" | "baq" => "eu".to_string(),
+        "fas" | "per" => "fa".to_string(),
+        "tgl" => "tl".to_string(),
+        "ben" => "bn".to_string(),
+        "tam" => "ta".to_string(),
+        "tel" => "te".to_string(),
+        "urd" => "ur".to_string(),
+        "sqi" | "alb" => "sq".to_string(),
+        "hye" | "arm" => "hy".to_string(),
+        "mya" | "bur" => "my".to_string(),
+        "kat" | "geo" => "ka".to_string(),
+        "isl" | "ice" => "is".to_string(),
+        "mkd" | "mac" => "mk".to_string(),
+        "mri" | "mao" => "mi".to_string(),
+        "bod" | "tib" => "bo".to_string(),
+        "cym" | "wel" => "cy".to_string(),
+        "bel" => "be".to_string(),
+        "bos" => "bs".to_string(),
+        "est" => "et".to_string(),
+        "glg" => "gl".to_string(),
+        "guj" => "gu".to_string(),
+        "kan" => "kn".to_string(),
+        "kaz" => "kk".to_string(),
+        "khm" => "km".to_string(),
+        "lao" => "lo".to_string(),
+        "lav" => "lv".to_string(),
+        "lit" => "lt".to_string(),
+        "mal" => "ml".to_string(),
+        "mar" => "mr".to_string(),
+        "mon" => "mn".to_string(),
+        "nep" => "ne".to_string(),
+        "pan" => "pa".to_string(),
+        "sin" => "si".to_string(),
+        "swa" => "sw".to_string(),
+        "afr" => "af".to_string(),
+        "aze" => "az".to_string(),
+        "gle" => "ga".to_string(),
+        "kur" => "ku".to_string(),
+        "lat" => "la".to_string(),
+        "mlt" => "mt".to_string(),
+        "uzb" => "uz".to_string(),
         _ => "--".to_string(),
     }
 }
@@ -919,8 +984,16 @@ mod tests {
         let rgba2 = solid_rgba(24, 12, [255, 220, 0, 136]);
 
         let cues = vec![
-            EncodeCue::new(1000, 3500, vec![EncodeRegion::from_rgba(100, 380, w, h, rgba1.clone())]),
-            EncodeCue::new(5000, 7200, vec![EncodeRegion::from_rgba(200, 400, 24, 12, rgba2.clone())]),
+            EncodeCue::new(
+                1000,
+                3500,
+                vec![EncodeRegion::from_rgba(100, 380, w, h, rgba1.clone())],
+            ),
+            EncodeCue::new(
+                5000,
+                7200,
+                vec![EncodeRegion::from_rgba(200, 400, 24, 12, rgba2.clone())],
+            ),
         ];
 
         let mut enc = VobSubEncoder::new(VobSubEncodeOptions::default());
@@ -1004,7 +1077,10 @@ mod tests {
         parser.set_deband_enabled(false);
 
         let frame = parser.render_at_index(0).expect("render CHG_COLCON cue");
-        assert_eq!((frame.x, frame.y, frame.width, frame.height), (40, 120, w, h));
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (40, 120, w, h)
+        );
 
         let distinct: HashSet<[u8; 4]> = frame
             .rgba
@@ -1016,7 +1092,10 @@ mod tests {
             "expected >= 6 distinct decoded colors via CHG_COLCON, got {}",
             distinct.len()
         );
-        assert_eq!(frame.rgba, rgba, "CHG_COLCON round-trip should be pixel-exact");
+        assert_eq!(
+            frame.rgba, rgba,
+            "CHG_COLCON round-trip should be pixel-exact"
+        );
     }
 
     #[test]
@@ -1057,7 +1136,9 @@ mod tests {
         parser.load_from_data(&encoded.idx, encoded.sub);
         parser.set_deband_enabled(false);
 
-        let frame = parser.render_at_index(0).expect("render horizontal CHG_COLCON");
+        let frame = parser
+            .render_at_index(0)
+            .expect("render horizontal CHG_COLCON");
         let distinct: HashSet<[u8; 4]> = frame
             .rgba
             .chunks_exact(4)
@@ -1096,8 +1177,9 @@ mod tests {
             vec![EncodeRegion::from_rgba(10, 20, w, h, rgba.clone())],
         );
 
-        let raw = encode_vobsub_raw_track(std::slice::from_ref(&cue), VobSubEncodeOptions::default())
-            .expect("raw track encode");
+        let raw =
+            encode_vobsub_raw_track(std::slice::from_ref(&cue), VobSubEncodeOptions::default())
+                .expect("raw track encode");
         assert!(
             raw.packets[0].spu.len() > 2019,
             "test bitmap must produce multi-sector SPU (>2019 B), got {} B",
@@ -1113,7 +1195,10 @@ mod tests {
         parser.set_deband_enabled(false);
 
         let frame = parser.render_at_index(0).expect("render multi-sector cue");
-        assert_eq!((frame.x, frame.y, frame.width, frame.height), (10, 20, w, h));
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (10, 20, w, h)
+        );
         assert_eq!(frame.rgba, rgba);
     }
 
@@ -1187,14 +1272,21 @@ mod tests {
                 rgba.extend_from_slice(&px);
             }
         }
-        let cue = EncodeCue::new(1000, 2500, vec![EncodeRegion::from_rgba(60, 400, w, h, rgba.clone())]);
+        let cue = EncodeCue::new(
+            1000,
+            2500,
+            vec![EncodeRegion::from_rgba(60, 400, w, h, rgba.clone())],
+        );
         let encoded = encode_vobsub(&[cue], VobSubEncodeOptions::default()).expect("encode wide");
 
         let mut parser = VobSubParser::new();
         parser.load_from_data(&encoded.idx, encoded.sub);
         parser.set_deband_enabled(false);
         let frame = parser.render_at_index(0).expect("render wide");
-        assert_eq!((frame.x, frame.y, frame.width, frame.height), (60, 400, w, h));
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (60, 400, w, h)
+        );
         assert_eq!(frame.rgba, rgba);
     }
 
@@ -1212,7 +1304,11 @@ mod tests {
         let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
         for y in 0..h as usize {
             for x in 0..w as usize {
-                let idx = if y < 2 { (x / 4) % 3 } else { 3 + ((x / 4) % 3) };
+                let idx = if y < 2 {
+                    (x / 4) % 3
+                } else {
+                    3 + ((x / 4) % 3)
+                };
                 rgba.extend_from_slice(&colors[idx]);
             }
         }
@@ -1241,10 +1337,9 @@ mod tests {
     fn single_region_zero_copy_and_trimmed_paths_roundtrip_exact() {
         let tight_rgba = solid_rgba(24, 8, [255, 255, 255, 255]);
         let tight_region = EncodeRegion::from_rgba(40, 300, 24, 8, tight_rgba.clone());
-        let (_, _, w, h, borrowed) =
-            prepare_single_region_bitmap(&tight_region, 720, 480, true)
-                .unwrap()
-                .unwrap();
+        let (_, _, w, h, borrowed) = prepare_single_region_bitmap(&tight_region, 720, 480, true)
+            .unwrap()
+            .unwrap();
         assert_eq!((w, h), (24, 8));
         assert!(matches!(borrowed, Cow::Borrowed(_)));
 
@@ -1264,7 +1359,13 @@ mod tests {
         let cue_empty = EncodeCue::new(
             3000,
             4000,
-            vec![EncodeRegion::from_rgba(0, 0, 16, 16, vec![0u8; 16 * 16 * 4])],
+            vec![EncodeRegion::from_rgba(
+                0,
+                0,
+                16,
+                16,
+                vec![0u8; 16 * 16 * 4],
+            )],
         );
 
         let encoded = encode_vobsub(
@@ -1286,9 +1387,55 @@ mod tests {
         assert_eq!((f0.x, f0.y, f0.width, f0.height), (40, 300, 24, 8));
         assert_eq!(f0.rgba, tight_rgba);
 
-        let f1 = parser.render_at_index(1).expect("trimmed odd-height cue renders");
+        let f1 = parser
+            .render_at_index(1)
+            .expect("trimmed odd-height cue renders");
         assert_eq!((f1.x, f1.y, f1.width, f1.height), (103, 202, 12, 6));
         assert_eq!(&f1.rgba[0..4], &[255, 220, 0, 255]);
         assert_eq!(f1.rgba[(5 * 12) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn iso639_2_languages_preserved_in_raw_track_and_mapped_for_idx() {
+        let cases = [
+            ("slk", "slk", "sk"),
+            ("slo", "slo", "sk"),
+            ("rum", "rum", "ro"),
+            ("ron", "ron", "ro"),
+            ("arm", "arm", "hy"),
+            ("hye", "hye", "hy"),
+            ("bul", "bul", "bg"),
+            ("ben", "ben", "bn"),
+            ("ind", "ind", "id"),
+            ("fil", "fil", "--"),
+            ("ENG", "eng", "en"),
+            ("en-US", "en", "en"),
+            ("und", "--", "--"),
+        ];
+        let cue = EncodeCue::new(
+            0,
+            1000,
+            vec![EncodeRegion::from_rgba(
+                10,
+                10,
+                8,
+                4,
+                solid_rgba(8, 4, [255, 255, 255, 255]),
+            )],
+        );
+        for (input, expected_raw, expected_idx) in cases {
+            let opts = VobSubEncodeOptions {
+                language: input.to_string(),
+                ..Default::default()
+            };
+            let raw = encode_vobsub_raw_track(std::slice::from_ref(&cue), opts.clone()).unwrap();
+            assert_eq!(raw.language, expected_raw, "raw language for {input:?}");
+            let vob = encode_vobsub(std::slice::from_ref(&cue), opts).unwrap();
+            assert!(
+                vob.idx.contains(&format!("id: {expected_idx}, index: 0")),
+                "idx language mismatch for {input:?}:\n{}",
+                vob.idx
+            );
+        }
     }
 }

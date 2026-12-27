@@ -240,6 +240,8 @@ export function packRgbaU32(r: number, g: number, b: number, a: number): number 
   return (((r & 0xff) << 24) | ((g & 0xff) << 16) | ((b & 0xff) << 8) | (a & 0xff)) >>> 0
 }
 
+const HEX_DIGITS_RE = /^[0-9a-fA-F]+$/
+
 /** Parse `[r, g, b, a]` or `'#RRGGBB'` / `'#RRGGBBAA'` / `'#RGB'` into a packed `0xRRGGBBAA` u32. */
 export function parseColorToRgbaU32(color: TextColorInput): number {
   if (typeof color !== 'string') {
@@ -247,20 +249,19 @@ export function parseColorToRgbaU32(color: TextColorInput): number {
   }
   const trimmed = color.trim()
   const hex = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed
-  if (hex.length === 3 || hex.length === 4) {
-    const r = parseInt(hex[0] + hex[0], 16)
-    const g = parseInt(hex[1] + hex[1], 16)
-    const b = parseInt(hex[2] + hex[2], 16)
-    const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) : 255
-    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b) && !Number.isNaN(a)) {
+  if (HEX_DIGITS_RE.test(hex)) {
+    if (hex.length === 3 || hex.length === 4) {
+      const r = parseInt(hex[0] + hex[0], 16)
+      const g = parseInt(hex[1] + hex[1], 16)
+      const b = parseInt(hex[2] + hex[2], 16)
+      const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) : 255
       return packRgbaU32(r, g, b, a)
     }
-  } else if (hex.length === 6 || hex.length === 8) {
-    const r = parseInt(hex.slice(0, 2), 16)
-    const g = parseInt(hex.slice(2, 4), 16)
-    const b = parseInt(hex.slice(4, 6), 16)
-    const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) : 255
-    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b) && !Number.isNaN(a)) {
+    if (hex.length === 6 || hex.length === 8) {
+      const r = parseInt(hex.slice(0, 2), 16)
+      const g = parseInt(hex.slice(2, 4), 16)
+      const b = parseInt(hex.slice(4, 6), 16)
+      const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) : 255
       return packRgbaU32(r, g, b, a)
     }
   }

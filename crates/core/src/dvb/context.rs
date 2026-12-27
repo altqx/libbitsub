@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 use super::clut::Clut;
@@ -455,10 +455,10 @@ impl DvbContext {
 
         let mut compositions = Vec::with_capacity(page.regions.len().min(MAX_FRAME_COMPOSITIONS));
         let mut total_pixels = 0usize;
-        let mut had_valid_region = false;
+        let mut valid_regions = 0usize;
 
         for region_ref in &page.regions {
-            if compositions.len() >= MAX_FRAME_COMPOSITIONS {
+            if valid_regions >= MAX_FRAME_COMPOSITIONS {
                 break;
             }
             let Some(region) = self.regions.get(&region_ref.region_id) else {
@@ -476,7 +476,7 @@ impl DvbContext {
                 Some(total) if total <= MAX_FRAME_PIXELS => total,
                 _ => break,
             };
-            had_valid_region = true;
+            valid_regions += 1;
 
             let palette = match self.cluts.get(&region.clut_id) {
                 Some(clut) => clut.entries_for_depth(region.depth),
@@ -512,7 +512,7 @@ impl DvbContext {
             });
         }
 
-        if !had_valid_region {
+        if valid_regions == 0 {
             None
         } else {
             Some(DvbFrame {
@@ -656,8 +656,13 @@ impl DvbContext {
         let region = self.regions.get_mut(&rcs.region_id).unwrap();
 
         for placed in &region.objects {
-            if let Some(list) = self.object_placements.get_mut(&placed.object_id) {
-                list.retain(|existing| existing.region_id != rcs.region_id);
+            if let Entry::Occupied(mut entry) = self.object_placements.entry(placed.object_id) {
+                entry
+                    .get_mut()
+                    .retain(|existing| existing.region_id != rcs.region_id);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
             }
         }
 
@@ -1091,5 +1096,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compose_frame_cropped_caps_transparent_regions_at_max_frame_compositions() {
+        let mut context = DvbContext::new();
+        let mut transparent = region(1, 4, 4, Vec::new());
+        transparent.region_level_8 = 0;
+        context.apply_region(transparent);
+
+        let mut opaque = region(2, 4, 4, Vec::new());
+        opaque.region_level_8 = 1;
+        context.apply_region(opaque);
+
+        let mut page_regions = vec![
+            PageRegionRef {
+                region_id: 1,
+                x: 0,
+                y: 0,
+            };
+            MAX_FRAME_COMPOSITIONS
+        ];
+        page_regions.push(PageRegionRef {
+            region_id: 2,
+            x: 10,
+            y: 10,
+        });
+        context.page = Some(PageComposition {
+            timeout_seconds: 5,
+            version: 0,
+            state: 0,
+            regions: page_regions,
+        });
+
+        let cropped = context.compose_frame_cropped().expect("cropped frame");
+        assert!(cropped.compositions.is_empty());
+
+        let snapshot_cropped = context
+            .compose_cue(0)
+            .frame
+            .expect("cue snapshot")
+            .compose_cropped();
+        assert!(snapshot_cropped.compositions.is_empty());
+    }
+
+    #[test]
+    fn apply_region_removes_empty_object_placement_entries() {
+        let mut context = DvbContext::new();
+        context.apply_region(region(1, 16, 16, vec![object_ref(10, 0, 0)]));
+        assert!(context.object_placements.contains_key(&10));
+
+        context.apply_region(region(1, 16, 16, vec![object_ref(20, 0, 0)]));
+        assert!(!context.object_placements.contains_key(&10));
+        assert_eq!(context.object_placements.len(), 1);
+        assert!(context.object_placements.contains_key(&20));
+
+        context.apply_region(region(2, 16, 16, vec![object_ref(20, 4, 4)]));
+        context.apply_region(region(1, 16, 16, Vec::new()));
+        assert_eq!(context.object_placements[&20].len(), 1);
+        assert_eq!(context.object_placements[&20][0].region_id, 2);
     }
 }

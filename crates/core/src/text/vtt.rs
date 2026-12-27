@@ -306,9 +306,7 @@ fn parse_vtt_style_block(
                 props.apply_to_text_style(default_style);
             } else if let Some(inner) = strip_cue_pseudo_args(sel) {
                 let inner = inner.trim();
-                let class_part = inner
-                    .strip_prefix("c.")
-                    .or_else(|| inner.strip_prefix('.'));
+                let class_part = inner.strip_prefix("c.").or_else(|| inner.strip_prefix('.'));
                 if let Some(cls) = class_part {
                     for single in cls.split('.') {
                         let single = single.trim();
@@ -341,10 +339,7 @@ fn parse_css_declarations(decls: &str) -> CssStyleProps {
             continue;
         };
         let key = key.trim();
-        let val = val
-            .trim()
-            .trim_end_matches("!important")
-            .trim();
+        let val = val.trim().trim_end_matches("!important").trim();
         if key.is_empty() || val.is_empty() {
             continue;
         }
@@ -536,9 +531,7 @@ fn parse_vtt_timing_line(
         }
     }
 
-    let has_box = size_fraction.is_some()
-        || position_fraction.is_some()
-        || line_fraction.is_some();
+    let has_box = size_fraction.is_some() || position_fraction.is_some() || line_fraction.is_some();
 
     let vtt_box = if has_box {
         Some(VttBoxLayout {
@@ -585,9 +578,7 @@ fn parse_vtt_timestamp(s: &str) -> Option<u32> {
     }
     let ms = match frac.len() {
         1 => (frac.as_bytes()[0] - b'0') as u32 * 100,
-        2 => {
-            ((frac.as_bytes()[0] - b'0') as u32 * 10 + (frac.as_bytes()[1] - b'0') as u32) * 10
-        }
+        2 => ((frac.as_bytes()[0] - b'0') as u32 * 10 + (frac.as_bytes()[1] - b'0') as u32) * 10,
         _ => {
             (frac.as_bytes()[0] - b'0') as u32 * 100
                 + (frac.as_bytes()[1] - b'0') as u32 * 10
@@ -633,13 +624,8 @@ enum VttTagFrame {
     Bold,
     Italic,
     Underline,
-    Classes {
-        tag: String,
-        props: CssStyleProps,
-    },
-    Passthrough {
-        tag: String,
-    },
+    Classes { tag: String, props: CssStyleProps },
+    Passthrough { tag: String },
 }
 
 fn parse_vtt_payload(
@@ -688,11 +674,7 @@ fn parse_vtt_payload(
                             let next_pos = close_abs + 1;
 
                             if !inner.contains('<') {
-                                if inner
-                                    .as_bytes()
-                                    .first()
-                                    .is_some_and(|b| b.is_ascii_digit())
-                                {
+                                if inner.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
                                     if let Some(ts_ms) = parse_vtt_timestamp(inner) {
                                         flush_vtt_text(
                                             &mut text_buf,
@@ -975,6 +957,9 @@ fn decode_vtt_entity(s: &str) -> Option<(usize, char)> {
 fn parse_css_color(raw: &str) -> Option<AssColor> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -1017,6 +1002,9 @@ fn parse_css_color(raw: &str) -> Option<AssColor> {
             let g: u8 = parts[1].parse().ok()?;
             let b: u8 = parts[2].parse().ok()?;
             let af: f32 = parts[3].parse().ok()?;
+            if !af.is_finite() {
+                return None;
+            }
             let a = (af.clamp(0.0, 1.0) * 255.0).round() as u8;
             return Some(AssColor::rgba(r, g, b, a));
         }
@@ -1138,23 +1126,32 @@ STYLE
 <c.cyan.bg_black>Cyan</c> <c.shout>Loud</c>
 ";
         let doc = parse_vtt(vtt).unwrap();
-        assert_eq!(doc.styles[0].primary_color, AssColor::rgba(255, 238, 0, 255));
+        assert_eq!(
+            doc.styles[0].primary_color,
+            AssColor::rgba(255, 238, 0, 255)
+        );
         assert_eq!(doc.styles[0].font_name, "Inter");
 
         let spans = &doc.events[0].spans;
         assert_eq!(spans[0].content, SpanContent::Text("Cyan".into()));
-        assert!(spans[0]
-            .overrides
-            .contains(&OverrideOp::PrimaryColor([0, 255, 255])));
-        assert!(spans[0]
-            .overrides
-            .contains(&OverrideOp::BackColor([0, 0, 0])));
+        assert!(
+            spans[0]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([0, 255, 255]))
+        );
+        assert!(
+            spans[0]
+                .overrides
+                .contains(&OverrideOp::BackColor([0, 0, 0]))
+        );
         assert!(spans[0].overrides.contains(&OverrideOp::BackAlpha(255)));
 
         assert_eq!(spans[2].content, SpanContent::Text("Loud".into()));
-        assert!(spans[2]
-            .overrides
-            .contains(&OverrideOp::PrimaryColor([255, 64, 32])));
+        assert!(
+            spans[2]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([255, 64, 32]))
+        );
         assert!(spans[2].overrides.contains(&OverrideOp::Bold(700)));
         assert!(spans[2].overrides.contains(&OverrideOp::Italic(true)));
     }
@@ -1237,11 +1234,13 @@ WEBVTT
             })
             .collect();
         assert_eq!(text, "<unknown>Keep &unknown; 1 < 2 ok <unclosed");
-        assert!(doc.events[0]
-            .spans
-            .iter()
-            .any(|s| s.content == SpanContent::Text("ok".into())
-                && s.overrides == vec![OverrideOp::Bold(700)]));
+        assert!(
+            doc.events[0]
+                .spans
+                .iter()
+                .any(|s| s.content == SpanContent::Text("ok".into())
+                    && s.overrides == vec![OverrideOp::Bold(700)])
+        );
     }
 
     #[test]
@@ -1255,14 +1254,46 @@ WEBVTT
         let doc = parse_vtt(vtt).unwrap();
         let spans = &doc.events[0].spans;
         assert_eq!(spans.len(), 4);
-        assert!(spans[0].overrides.contains(&OverrideOp::PrimaryColor([255, 255, 255])));
-        assert!(spans[0].overrides.contains(&OverrideOp::BackColor([0, 0, 0])));
-        assert!(spans[1].overrides.contains(&OverrideOp::PrimaryColor([0, 255, 0])));
-        assert!(spans[1].overrides.contains(&OverrideOp::BackColor([0, 0, 255])));
-        assert!(spans[2].overrides.contains(&OverrideOp::PrimaryColor([255, 0, 0])));
-        assert!(spans[2].overrides.contains(&OverrideOp::BackColor([255, 255, 0])));
-        assert!(spans[3].overrides.contains(&OverrideOp::PrimaryColor([255, 0, 255])));
-        assert!(spans[3].overrides.contains(&OverrideOp::BackColor([0, 255, 255])));
+        assert!(
+            spans[0]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([255, 255, 255]))
+        );
+        assert!(
+            spans[0]
+                .overrides
+                .contains(&OverrideOp::BackColor([0, 0, 0]))
+        );
+        assert!(
+            spans[1]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([0, 255, 0]))
+        );
+        assert!(
+            spans[1]
+                .overrides
+                .contains(&OverrideOp::BackColor([0, 0, 255]))
+        );
+        assert!(
+            spans[2]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([255, 0, 0]))
+        );
+        assert!(
+            spans[2]
+                .overrides
+                .contains(&OverrideOp::BackColor([255, 255, 0]))
+        );
+        assert!(
+            spans[3]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([255, 0, 255]))
+        );
+        assert!(
+            spans[3]
+                .overrides
+                .contains(&OverrideOp::BackColor([0, 255, 255]))
+        );
     }
 
     #[test]
@@ -1290,11 +1321,46 @@ WEBVTT
         let trailing_gt = format!("{}>", "<".repeat(30_000));
         let vtt2 = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{trailing_gt}\n");
         let doc2 = parse_vtt(&vtt2).unwrap();
-        assert_eq!(doc2.events[0].spans[0].content, SpanContent::Text(trailing_gt));
+        assert_eq!(
+            doc2.events[0].spans[0].content,
+            SpanContent::Text(trailing_gt)
+        );
 
         let amps = "&".repeat(30_000);
         let vtt3 = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{amps}\n");
         let doc3 = parse_vtt(&vtt3).unwrap();
         assert_eq!(doc3.events[0].spans[0].content, SpanContent::Text(amps));
+    }
+
+    #[test]
+    fn rejects_non_ascii_hex_and_non_finite_rgba_css_colors() {
+        assert_eq!(parse_css_color("#漢"), None);
+        assert_eq!(parse_css_color("#😀"), None);
+        assert_eq!(parse_css_color("#漢字"), None);
+        assert_eq!(parse_css_color("#😀😀"), None);
+        assert_eq!(parse_css_color("#éa"), None);
+        assert_eq!(parse_css_color("rgba(255, 0, 0, NaN)"), None);
+        assert_eq!(parse_css_color("rgba(255, 0, 0, inf)"), None);
+        assert_eq!(parse_css_color("rgba(255, 0, 0, -inf)"), None);
+        assert_eq!(
+            parse_css_color("rgba(255, 0, 0, 0.5)"),
+            Some(AssColor::rgba(255, 0, 0, 128))
+        );
+
+        let vtt = "\
+WEBVTT
+
+STYLE
+::cue { color: #漢; background-color: rgba(255, 0, 0, NaN); }
+
+00:00:01.000 --> 00:00:02.000
+Safe
+";
+        let doc = parse_vtt(vtt).unwrap();
+        assert_eq!(doc.events.len(), 1);
+        assert_eq!(
+            doc.styles[0].primary_color,
+            TextStyle::default().primary_color
+        );
     }
 }

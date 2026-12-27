@@ -13,7 +13,8 @@ import {
 import { buildDvbLiveChunk, buildDvbSample, buildPgsSample } from './fixtures.js'
 
 const FLOWER_URL = 'https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4'
-const LIVE_MPD_URL = 'https://live-linear.dvb.org/livesim2/tsbd_30/spd_4/utc_httpisoms/start_1735689600/01_avc_hd_sdr_heaac/manifest_livesim.mpd'
+const LIVE_MPD_URL =
+  'https://live-linear.dvb.org/livesim2/tsbd_30/spd_4/utc_httpisoms/start_1735689600/01_avc_hd_sdr_heaac/manifest_livesim.mpd'
 
 const $ = (id) => document.getElementById(id)
 const video = $('player')
@@ -24,6 +25,7 @@ const state = {
   renderer: null,
   opened: null,
   detectedFormat: null,
+  activeBackend: null,
   sourceKey: 'pgs',
   mediaKey: 'flower',
   dashPlayer: null,
@@ -31,7 +33,8 @@ const state = {
   events: [],
   lastEvent: null,
   sourceInfo: null,
-  scrubberActive: false
+  scrubberActive: false,
+  loadGeneration: 0
 }
 
 const TRACK_NOTES = {
@@ -72,6 +75,19 @@ function formatSeconds(value) {
   return `${String(minutes).padStart(2, '0')}:${seconds.toFixed(3).padStart(6, '0')}`
 }
 
+function formatMilliseconds(value) {
+  return value == null || !Number.isFinite(value) ? '—' : formatSeconds(value / 1000)
+}
+
+function updateRendererBadge(format = state.detectedFormat) {
+  if (!state.renderer) {
+    setText('renderer-badge', 'no renderer')
+    return
+  }
+  const label = format ?? state.sourceKey
+  setText('renderer-badge', state.activeBackend ? `${label} · ${state.activeBackend}` : `${label} renderer`)
+}
+
 function formatTransportTime(value) {
   if (value == null || !Number.isFinite(value)) return '00:00'
   const minutes = Math.floor(value / 60)
@@ -80,11 +96,15 @@ function formatTransportTime(value) {
 }
 
 function prettyJson(value) {
-  return JSON.stringify(value, (_, entry) => {
-    if (entry instanceof Float64Array || entry instanceof Uint8Array) return Array.from(entry)
-    if (typeof entry === 'number' && !Number.isFinite(entry)) return null
-    return entry
-  }, 2)
+  return JSON.stringify(
+    value,
+    (_, entry) => {
+      if (entry instanceof Float64Array || entry instanceof Uint8Array) return Array.from(entry)
+      if (typeof entry === 'number' && !Number.isFinite(entry)) return null
+      return entry
+    },
+    2
+  )
 }
 
 function toArrayBuffer(bytes) {
@@ -132,7 +152,18 @@ function pushEvent(type, payload = {}) {
 function eventPayload(event) {
   if (!event || typeof event !== 'object') return {}
   const result = {}
-  for (const key of ['format', 'renderer', 'partial', 'strategy', 'loadedBytes', 'totalBytes', 'ratio', 'cue', 'stats', 'error']) {
+  for (const key of [
+    'format',
+    'renderer',
+    'partial',
+    'strategy',
+    'loadedBytes',
+    'totalBytes',
+    'ratio',
+    'cue',
+    'stats',
+    'error'
+  ]) {
     if (event[key] !== undefined) {
       const value = event[key]
       if (key === 'stats' && value) {
@@ -158,10 +189,15 @@ function handleRendererEvent(event) {
   const payload = eventPayload(event)
   pushEvent(type, payload)
 
-  if (type === 'renderer-change') setText('active-backend', event.renderer ?? '—')
+  if (type === 'renderer-change') {
+    state.activeBackend = event.renderer ?? null
+    setText('active-backend', state.activeBackend ?? '—')
+    updateRendererBadge()
+  }
   if (type === 'indexed') {
     setText('detected-format', event.format ?? state.detectedFormat ?? '—')
     updateMetadata(event.metadata)
+    updateRendererBadge(event.format ?? event.metadata?.format)
   }
   if (type === 'load-progress') {
     const loaded = formatBytes(event.loadedBytes)
@@ -204,16 +240,30 @@ function appendDiagnostic(kind, message) {
 function renderEvents() {
   const list = $('event-list')
   if (state.events.length === 0) {
-    list.innerHTML = '<li class="empty-event">Events from the active renderer appear here.</li>'
+    const empty = document.createElement('li')
+    empty.className = 'empty-event'
+    empty.textContent = 'Events from the active renderer appear here.'
+    list.replaceChildren(empty)
     return
   }
-  list.innerHTML = state.events
-    .map((event) => {
-      const kind = event.type === 'error' || event.type === 'warning' ? ` ${event.type}` : ''
-      const payload = Object.keys(event.payload).length ? ` ${JSON.stringify(event.payload)}` : ''
-      return `<li><span class="event-time">${event.at}</span> <span class="event-kind${kind}">${event.type}</span>${payload}</li>`
-    })
-    .join('')
+  const items = state.events.map((event) => {
+    const item = document.createElement('li')
+    const time = document.createElement('span')
+    time.className = 'event-time'
+    time.textContent = event.at
+
+    const kind = document.createElement('span')
+    const tone = event.type === 'error' || event.type === 'warning' ? ` ${event.type}` : ''
+    kind.className = `event-kind${tone}`
+    kind.textContent = event.type
+
+    item.append(time, ' ', kind)
+    if (Object.keys(event.payload).length) {
+      item.append(` ${JSON.stringify(event.payload)}`)
+    }
+    return item
+  })
+  list.replaceChildren(...items)
 }
 
 function renderCapabilities() {
@@ -268,10 +318,19 @@ function updateInspector() {
       lastRender
     })
     setText('sync-mode', stats.syncMode ?? renderer?.getSynchronizationMode?.() ?? '—')
-    setText('active-backend', lastRender?.backend ?? $('active-backend').textContent ?? '—')
-    const cueText = cue ? `cue #${cue.index} · ${formatSeconds(cue.startTime)}–${formatSeconds(cue.endTime)}` : 'no active cue'
+    if (lastRender?.backend) state.activeBackend = lastRender.backend
+    setText('active-backend', state.activeBackend ?? '—')
+    updateRendererBadge(metadata?.format)
+    const cueText = cue
+      ? `cue #${cue.index} · ${formatMilliseconds(cue.startTime)}–${formatMilliseconds(cue.endTime)}`
+      : 'no active cue'
     setText('cue-badge', cueText)
-    setText('session-summary', `${metadata?.format ?? state.detectedFormat ?? 'unknown'} · ${stats.totalEntries ?? 0} entries · ${metadata?.screenWidth ?? '—'}×${metadata?.screenHeight ?? '—'}`)
+    setText(
+      'session-summary',
+      `${metadata?.format ?? state.detectedFormat ?? 'unknown'} · ${stats.totalEntries ?? 0} entries · ${metadata?.screenWidth ?? '—'}×${metadata?.screenHeight ?? '—'}`
+    )
+  } else {
+    updateRendererBadge(metadata?.format)
   }
 
   setText('time-badge', formatSeconds(video.currentTime))
@@ -283,7 +342,7 @@ function updateInspector() {
   $('play-toggle').textContent = video.paused ? 'Play' : 'Pause'
 }
 
-function rendererOptions() {
+function rendererOptions(isCurrent) {
   const selectedBackend = $('backend-select').value
   return {
     video,
@@ -297,13 +356,19 @@ function rendererOptions() {
     streamingLoad: true,
     rangeRequests: true,
     debug: true,
-    onEvent: handleRendererEvent,
-    onWarning: handleWarning,
-    onError: handleError
+    onEvent: (event) => {
+      if (isCurrent()) handleRendererEvent(event)
+    },
+    onWarning: (warning) => {
+      if (isCurrent()) handleWarning(warning)
+    },
+    onError: (error) => {
+      if (isCurrent()) handleError(error)
+    }
   }
 }
 
-async function fetchSourceData(key) {
+async function fetchSourceData(key, isCurrent) {
   if (key === 'pgs') {
     const data = buildPgsSample()
     return {
@@ -329,10 +394,12 @@ async function fetchSourceData(key) {
   const asset = await fetchSubtitleAsset(assetUrl, {
     preferRange: true,
     onProgress: (progress) => {
+      if (!isCurrent()) return
       const total = progress.total ? ` / ${formatBytes(progress.total)}` : ''
       setText('source-transfer', `${progress.strategy} · ${formatBytes(progress.loaded)}${total}`)
     }
   })
+  if (!isCurrent()) return null
   let idxContent
   if (key === 'vobsub') idxContent = await fetchSubtitleText('/assets/vobsub.idx')
   return {
@@ -348,6 +415,8 @@ async function fetchSourceData(key) {
 }
 
 async function loadTrack() {
+  const generation = ++state.loadGeneration
+  const isCurrent = () => generation === state.loadGeneration
   const key = $('track-select').value
   state.sourceKey = key
   setText('track-note', TRACK_NOTES[key])
@@ -359,13 +428,16 @@ async function loadTrack() {
   $('diagnostics-output').textContent = 'No diagnostics.'
   $('stage-note').classList.remove('is-hidden')
   setText('detected-format', '—')
-  setText('active-backend', '—')
   setText('sync-mode', '—')
   setText('source-transfer', '—')
 
   try {
     await initWasm()
-    const source = await fetchSourceData(key)
+    if (!isCurrent()) return
+
+    const source = await fetchSourceData(key, isCurrent)
+    if (!isCurrent() || !source) return
+
     state.sourceInfo = source
     setText('source-transfer', source.transfer)
 
@@ -378,22 +450,42 @@ async function loadTrack() {
     setText('detected-format', state.detectedFormat ?? 'unknown')
 
     try {
-      state.opened = await openSubtitles(lowLevelSource, { debug: true, onWarning: handleWarning })
+      const opened = await openSubtitles(lowLevelSource, {
+        debug: true,
+        onWarning: (warning) => {
+          if (isCurrent()) handleWarning(warning)
+        }
+      })
+      if (!isCurrent()) {
+        opened?.dispose?.()
+        return
+      }
+      state.opened = opened
       updateMetadata(state.opened.metadata)
     } catch (error) {
+      if (!isCurrent()) return
       state.opened = null
       appendDiagnostic('low-level open', error?.message ?? String(error))
       pushEvent('low-level-error', { message: error?.message ?? String(error) })
     }
 
-    const options = { ...rendererOptions(), ...source.rendererSource }
+    const options = { ...rendererOptions(isCurrent), ...source.rendererSource }
+    const renderer = key === 'dvb-live' ? new DvbRenderer(options) : createAutoSubtitleRenderer(options)
+    if (!isCurrent()) {
+      renderer?.dispose?.()
+      return
+    }
+    state.renderer = renderer
+    updateRendererBadge()
+
     if (key === 'dvb-live') {
-      state.renderer = new DvbRenderer(options)
-      await state.renderer.append(toArrayBuffer(source.data))
-      await state.renderer.flush()
-    } else {
-      state.renderer = createAutoSubtitleRenderer(options)
-      if (typeof state.renderer.flush === 'function') await state.renderer.flush()
+      await renderer.append(toArrayBuffer(source.data))
+      if (!isCurrent()) return
+      await renderer.flush()
+      if (!isCurrent()) return
+    } else if (typeof renderer.flush === 'function') {
+      await renderer.flush()
+      if (!isCurrent()) return
     }
 
     $('stage-note').classList.add('is-hidden')
@@ -402,6 +494,8 @@ async function loadTrack() {
     pushEvent('session-ready', { format: state.detectedFormat, source: key })
     updateInspector()
   } catch (error) {
+    if (!isCurrent()) return
+    destroySubtitleSession()
     handleError(error)
     setText('session-summary', 'The source could not be loaded.')
   }
@@ -412,6 +506,11 @@ function destroySubtitleSession() {
   state.renderer = null
   state.opened?.dispose?.()
   state.opened = null
+  state.detectedFormat = null
+  state.activeBackend = null
+  setText('active-backend', '—')
+  setText('renderer-badge', 'no renderer')
+  setText('cue-badge', 'no active cue')
   setText('metadata-output', 'Load a source to inspect parser metadata.')
   setText('stats-output', 'No renderer statistics yet.')
   setText('stats-entry-count', '0 entries')
@@ -493,7 +592,15 @@ function resetDisplaySettings() {
   applyDisplaySettings()
 }
 
-for (const id of ['scale-range', 'opacity-range', 'bottom-range', 'horizontal-range', 'vertical-range', 'aspect-select', 'align-select']) {
+for (const id of [
+  'scale-range',
+  'opacity-range',
+  'bottom-range',
+  'horizontal-range',
+  'vertical-range',
+  'aspect-select',
+  'align-select'
+]) {
   $(id).addEventListener('input', applyDisplaySettings)
   $(id).addEventListener('change', applyDisplaySettings)
 }
@@ -516,8 +623,18 @@ $('restart-button').addEventListener('click', () => {
   video.currentTime = 0
   void video.play()
 })
-$('scrubber').addEventListener('pointerdown', () => { state.scrubberActive = true })
-$('scrubber').addEventListener('pointerup', () => { state.scrubberActive = false })
+const endScrub = () => {
+  state.scrubberActive = false
+}
+$('scrubber').addEventListener('pointerdown', () => {
+  state.scrubberActive = true
+})
+$('scrubber').addEventListener('pointerup', endScrub)
+$('scrubber').addEventListener('pointercancel', endScrub)
+$('scrubber').addEventListener('change', endScrub)
+window.addEventListener('pointerup', endScrub)
+window.addEventListener('pointercancel', endScrub)
+window.addEventListener('blur', endScrub)
 $('scrubber').addEventListener('input', () => {
   video.currentTime = Number($('scrubber').value)
   updateInspector()

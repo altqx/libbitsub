@@ -93,6 +93,7 @@ export function registerBitSubPlugin(videojs: VideoJsLike, pluginName = 'bitsub'
 
   class BitSubPlugin extends Plugin implements BitSubVideoJsApi {
     private controllerRef: BitSubController | null = null
+    private disposed = false
     private readonly onDispose: () => void
     private readonly onLoadedData: () => void
     private readonly initialOptions: BitSubVideoJsOptions
@@ -101,10 +102,14 @@ export function registerBitSubPlugin(videojs: VideoJsLike, pluginName = 'bitsub'
       super(player, options)
       this.initialOptions = options
 
-      this.onDispose = () => this.disposeController()
-      this.onLoadedData = () => this.ensureController(this.initialOptions, false)
+      this.onDispose = () => this.dispose()
+      this.onLoadedData = () => {
+        if (this.disposed) return
+        this.ensureController(this.initialOptions, false)
+      }
 
       player.ready(() => {
+        if (this.disposed) return
         this.ensureController(options, true)
         player.on('loadeddata', this.onLoadedData)
         player.on('dispose', this.onDispose)
@@ -117,17 +122,22 @@ export function registerBitSubPlugin(videojs: VideoJsLike, pluginName = 'bitsub'
     }
 
     load(source: BitSubSourceOptions): void {
+      if (this.disposed) {
+        throw new Error('BitSubController has been disposed')
+      }
       const controller = this.ensureController({}, false)
       controller.load(source)
       this.player.trigger?.('bitsubload', source)
     }
 
     clear(): void {
+      if (this.disposed) return
       this.controllerRef?.clear()
       this.player.trigger?.('bitsubclear')
     }
 
     setDisplaySettings(settings: Parameters<BitSubController['setDisplaySettings']>[0]): void {
+      if (this.disposed) return
       this.controllerRef?.setDisplaySettings(settings)
     }
 
@@ -140,6 +150,8 @@ export function registerBitSubPlugin(videojs: VideoJsLike, pluginName = 'bitsub'
     }
 
     override dispose(): void {
+      if (this.disposed) return
+      this.disposed = true
       this.player.off?.('loadeddata', this.onLoadedData)
       this.player.off?.('dispose', this.onDispose)
       this.player.removeClass?.('vjs-bitsub')
@@ -153,6 +165,9 @@ export function registerBitSubPlugin(videojs: VideoJsLike, pluginName = 'bitsub'
     }
 
     private ensureController(options: BitSubVideoJsOptions, allowAutoload: boolean): BitSubController {
+      if (this.disposed) {
+        throw new Error('BitSubController has been disposed')
+      }
       const video = resolveVideoElement(this.player)
       if (!video) {
         throw new Error('libbitsub Video.js plugin could not resolve an HTMLVideoElement')
