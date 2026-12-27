@@ -1,51 +1,40 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { DEFAULT_COALESCE_CHUNK_BYTES } from './range-loader'
+import {
+  concatBytes,
+  createMockContext2D,
+  createMockVideo,
+  dvbClearCue,
+  installRendererDomHarness,
+  pgsEndDisplaySet,
+  pgsSegment
+} from './test-harness'
 import * as worker from './worker'
-import type { WorkerRequest, WorkerResponse } from './types'
+import type { WorkerRendererState, WorkerRequest, WorkerResponse } from './types'
 
 type RendererModule = typeof import('./renderers')
 
-const GLOBAL_KEYS = [
-  'Worker',
-  'window',
-  'document',
-  'ResizeObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'ImageData'
-] as const
+interface RendererInternals {
+  getWorkerRendererState(): WorkerRendererState
+  state: WorkerRendererState
+  pgsParser: unknown
+  initPromise: Promise<void>
+  canvas: HTMLCanvasElement | null
+  frameScheduler: unknown
+  useWorkerOffscreen: boolean
+}
 
-let originalGlobals: Array<readonly [(typeof GLOBAL_KEYS)[number], PropertyDescriptor | undefined]> | undefined
+const rendererInternals = (renderer: object): RendererInternals => renderer as unknown as RendererInternals
 
+let restoreDom: (() => void) | undefined
 let renderers: RendererModule
-
 let drawImageCalls = 0
 
-const context2d = {
-  clearRect() {},
-  save() {},
-  restore() {},
-  putImageData() {},
-  drawImage() {
+const context2d = createMockContext2D({
+  onDrawImage: () => {
     drawImageCalls++
-  },
-  globalAlpha: 1
-}
-
-function pgsSegment(pts90k: number, type: number, payload: ArrayLike<number>): Uint8Array {
-  const out = new Uint8Array(13 + payload.length)
-  out[0] = 0x50
-  out[1] = 0x47
-  out[2] = (pts90k >>> 24) & 0xff
-  out[3] = (pts90k >>> 16) & 0xff
-  out[4] = (pts90k >>> 8) & 0xff
-  out[5] = pts90k & 0xff
-  out[10] = type
-  out[11] = (payload.length >>> 8) & 0xff
-  out[12] = payload.length & 0xff
-  out.set(payload, 13)
-  return out
-}
+  }
+})
 
 function makeVisiblePgsCue(pts90k: number): Uint8Array {
   const pcs = pgsSegment(
@@ -60,25 +49,7 @@ function makeVisiblePgsCue(pts90k: number): Uint8Array {
     0x15,
     [0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x0c, 0x00, 0x02, 0x00, 0x02, 0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00]
   )
-  const end = pgsSegment(pts90k, 0x80, [])
-  const combined = new Uint8Array(pcs.length + wds.length + pds.length + ods.length + end.length)
-  let offset = 0
-  for (const part of [pcs, wds, pds, ods, end]) {
-    combined.set(part, offset)
-    offset += part.length
-  }
-  return combined
-}
-
-function concatBytes(...parts: Uint8Array[]): Uint8Array {
-  const total = parts.reduce((sum, part) => sum + part.byteLength, 0)
-  const out = new Uint8Array(total)
-  let offset = 0
-  for (const part of parts) {
-    out.set(part, offset)
-    offset += part.byteLength
-  }
-  return out
+  return concatBytes(pcs, wds, pds, ods, pgsEndDisplaySet(pts90k))
 }
 
 const PGS_SKIPPED_SEGMENT_TYPE = 0x00
@@ -95,130 +66,122 @@ function padPgsChunkPastCoalesceThreshold(
   return concatBytes(...Array.from({ length: fillerCount }, () => fillerSegment), data)
 }
 
-function createVideo(): HTMLVideoElement {
-  const parent = {
-    style: {} as CSSStyleDeclaration,
-    appendChild(canvas: { parentElement: unknown; parentNode: unknown }) {
-      canvas.parentElement = parent
-      canvas.parentNode = parent
-    },
-    removeChild(canvas: { parentElement: unknown; parentNode: unknown }) {
-      canvas.parentElement = null
-      canvas.parentNode = null
+const createVideo = (): HTMLVideoElement => createMockVideo()
+
+function createGatedStream(
+  steps: Array<{ chunk: Uint8Array; gate?: Promise<void> }>,
+  options: { hangUntilAbort?: boolean; signal?: AbortSignal } = {}
+): ReadableStream<Uint8Array> {
+  let step = 0
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (step < steps.length) {
+        const current = steps[step++]!
+        if (current.gate) await current.gate
+        controller.enqueue(current.chunk)
+        return
+      }
+      if (options.hangUntilAbort) {
+        return new Promise<void>((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+        })
+      }
+      controller.close()
     }
-  }
+  })
+}
+
+function setupWorkerOffscreenMock(
+  options: {
+    onAttach?: () => Promise<void> | void
+    onDetach?: () => void
+    failSecondAppend?: boolean
+  } = {}
+) {
+  let appendCount = 0
+  let createdCanvases = 0
+  const workerRequests: string[] = []
+
+  const getOrCreateSpy = spyOn(worker, 'getOrCreateWorker').mockResolvedValue({} as Worker)
+  const sendSpy = spyOn(worker, 'sendToWorker').mockImplementation(async (request: WorkerRequest) => {
+    workerRequests.push(request.type)
+    if (request.type === 'beginPgs') {
+      return {
+        type: 'pgsProgress',
+        count: 0,
+        added: 0,
+        partial: true,
+        metadata: { format: 'pgs', cueCount: 0, screenWidth: 1920, screenHeight: 1080 },
+        timestamps: new Float64Array(0)
+      } as WorkerResponse
+    }
+    if (request.type === 'appendPgs') {
+      appendCount += 1
+      if (options.failSecondAppend && appendCount > 1) {
+        return { type: 'error', message: 'worker OOM on chunk 2' } as WorkerResponse
+      }
+      return {
+        type: 'pgsProgress',
+        count: 1,
+        added: 1,
+        partial: true,
+        metadata: { format: 'pgs', cueCount: 1, screenWidth: 1920, screenHeight: 1080 },
+        timestamps: new Float64Array([1000]),
+        timestampBase: 0
+      } as WorkerResponse
+    }
+    if (request.type === 'attachOffscreenCanvas') {
+      await options.onAttach?.()
+      return { type: 'offscreenAttached' } as WorkerResponse
+    }
+    if (request.type === 'resizeOffscreenCanvas') return { type: 'offscreenResized' } as WorkerResponse
+    if (request.type === 'presentOffscreen') {
+      return {
+        type: 'offscreenPresented',
+        status: 'rendered',
+        width: 1920,
+        height: 1080,
+        compositionCount: 1
+      } as WorkerResponse
+    }
+    if (request.type === 'detachOffscreenCanvas') {
+      options.onDetach?.()
+      return { type: 'offscreenDetached' } as WorkerResponse
+    }
+    return { type: 'disposed' } as WorkerResponse
+  })
+
+  const origCreateElement = document.createElement
+  document.createElement = ((tag: string) => {
+    const el = origCreateElement(tag) as HTMLCanvasElement
+    createdCanvases += 1
+    el.transferControlToOffscreen = () => ({}) as OffscreenCanvas
+    return el
+  }) as typeof document.createElement
 
   return {
-    currentTime: 0,
-    paused: true,
-    ended: false,
-    videoWidth: 1920,
-    videoHeight: 1080,
-    parentElement: parent,
-    addEventListener() {},
-    removeEventListener() {},
-    getBoundingClientRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 })
-  } as unknown as HTMLVideoElement
-}
-
-function pgsEndDisplaySet(pts90k: number): Uint8Array {
-  return new Uint8Array([
-    0x50,
-    0x47,
-    (pts90k >>> 24) & 0xff,
-    (pts90k >>> 16) & 0xff,
-    (pts90k >>> 8) & 0xff,
-    pts90k & 0xff,
-    0,
-    0,
-    0,
-    0,
-    0x80,
-    0,
-    0
-  ])
-}
-
-function dvbSegment(type: number, data: number[]): number[] {
-  return [0x0f, type, 0, 1, (data.length >>> 8) & 0xff, data.length & 0xff, ...data]
-}
-
-function dvbClearCue(pts90k: number): Uint8Array {
-  const payload = [0x20, 0, ...dvbSegment(0x10, [5, 0x10]), ...dvbSegment(0x80, []), 0xff]
-  return new Uint8Array([
-    0x44,
-    0x56,
-    (pts90k >>> 24) & 0xff,
-    (pts90k >>> 16) & 0xff,
-    (pts90k >>> 8) & 0xff,
-    pts90k & 0xff,
-    (payload.length >>> 24) & 0xff,
-    (payload.length >>> 16) & 0xff,
-    (payload.length >>> 8) & 0xff,
-    payload.length & 0xff,
-    ...payload
-  ])
+    workerRequests,
+    getCreatedCanvases: () => createdCanvases,
+    restore() {
+      document.createElement = origCreateElement
+      getOrCreateSpy.mockRestore()
+      sendSpy.mockRestore()
+    }
+  }
 }
 
 beforeAll(async () => {
-  originalGlobals = GLOBAL_KEYS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
-  Reflect.deleteProperty(globalThis, 'Worker')
-  Object.assign(globalThis, {
-    window: {
-      devicePixelRatio: 1,
-      getComputedStyle: () => ({ position: 'static' })
-    },
-    document: {
-      createElement: (tag: string) => {
-        if (tag !== 'canvas') throw new Error(`Unexpected element: ${tag}`)
-        return {
-          width: 0,
-          height: 0,
-          style: {},
-          parentElement: null,
-          parentNode: null,
-          getContext: (kind: string) => (kind === '2d' ? context2d : null)
-        }
-      }
-    },
-    ResizeObserver: class {
-      observe() {}
-      disconnect() {}
-    },
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame: () => {}
-  })
+  restoreDom = installRendererDomHarness({
+    worker: 'delete',
+    context2d,
+    strictCanvasTag: true
+  }).restore
 
   renderers = await import('./renderers')
-  if (!globalThis.ImageData) {
-    ;(globalThis as unknown as { ImageData: unknown }).ImageData = class ImageData {
-      data: Uint8ClampedArray
-      width: number
-      height: number
-      constructor(data: Uint8ClampedArray | number, width: number, height?: number) {
-        if (typeof data === 'number') {
-          this.width = data
-          this.height = width
-          this.data = new Uint8ClampedArray(data * width * 4)
-        } else {
-          this.data = data
-          this.width = width
-          this.height = height ?? data.length / (width * 4)
-        }
-      }
-    }
-  }
 })
 
 afterAll(() => {
-  if (!originalGlobals) return
-  for (const [key, descriptor] of originalGlobals) {
-    if (descriptor) {
-      Object.defineProperty(globalThis, key, descriptor)
-    } else {
-      Reflect.deleteProperty(globalThis, key)
-    }
-  }
+  restoreDom?.()
 })
 
 describe('live PGS/DVB renderers', () => {
@@ -347,7 +310,7 @@ describe('live PGS/DVB renderers', () => {
   test('merges incremental worker timestamp updates', async () => {
     const renderer = new renderers.PgsRenderer({ video: createVideo(), offscreenRender: false })
     await renderer.flush()
-    const state = (renderer as any).getWorkerRendererState()
+    const state = rendererInternals(renderer).getWorkerRendererState()
     Object.assign(state, { useWorker: true, workerReady: true, sessionId: 'delta' })
 
     let count = 0
@@ -407,7 +370,7 @@ describe('live PGS/DVB renderers', () => {
 
       expect(signal?.aborted).toBe(true)
       expect(errors).toEqual([])
-      expect((renderer as any).pgsParser).toBeNull()
+      expect(rendererInternals(renderer).pgsParser).toBeNull()
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -416,7 +379,7 @@ describe('live PGS/DVB renderers', () => {
   test('dispose releases a worker session that never became ready', async () => {
     const renderer = new renderers.DvbRenderer({ video: createVideo(), offscreenRender: false })
     await renderer.flush()
-    const state = (renderer as any).getWorkerRendererState()
+    const state = rendererInternals(renderer).getWorkerRendererState()
     Object.assign(state, { useWorker: false, workerReady: false, sessionId: 'abandoned' })
 
     const requests: WorkerRequest[] = []
@@ -472,23 +435,7 @@ describe('live PGS/DVB renderers', () => {
     }
 
     globalThis.fetch = (async () => {
-      let step = 0
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          if (step === 0) {
-            step = 1
-            controller.enqueue(firstChunk)
-            return
-          }
-          if (step === 1) {
-            step = 2
-            await secondChunkGate
-            controller.enqueue(secondChunk)
-            return
-          }
-          controller.close()
-        }
-      })
+      const stream = createGatedStream([{ chunk: firstChunk }, { gate: secondChunkGate, chunk: secondChunk }])
       return new Response(stream, {
         status: 200,
         headers: { 'Content-Length': String(firstChunk.byteLength + secondChunk.byteLength) }
@@ -577,35 +524,12 @@ describe('live PGS/DVB renderers', () => {
       if (!String(input).startsWith('https://example.test/')) {
         return originalFetch(input, init)
       }
-      let step = 0
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          if (step === 0) {
-            step = 1
-            controller.enqueue(chunk1)
-            return
-          }
-          if (step === 1) {
-            step = 2
-            await gates[0].promise
-            controller.enqueue(chunk2)
-            return
-          }
-          if (step === 2) {
-            step = 3
-            await gates[1].promise
-            controller.enqueue(chunk3)
-            return
-          }
-          if (step === 3) {
-            step = 4
-            await gates[2].promise
-            controller.enqueue(chunk4)
-            return
-          }
-          controller.close()
-        }
-      })
+      const stream = createGatedStream([
+        { chunk: chunk1 },
+        { gate: gates[0].promise, chunk: chunk2 },
+        { gate: gates[1].promise, chunk: chunk3 },
+        { gate: gates[2].promise, chunk: chunk4 }
+      ])
       return Promise.resolve(
         new Response(stream, {
           status: 200,
@@ -687,23 +611,7 @@ describe('live PGS/DVB renderers', () => {
       if (!String(input).startsWith('https://example.test/')) {
         return originalFetch(input, init)
       }
-      let step = 0
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          if (step === 0) {
-            step = 1
-            controller.enqueue(chunk1)
-            return
-          }
-          if (step === 1) {
-            step = 2
-            await secondGate
-            controller.enqueue(chunk2)
-            return
-          }
-          controller.close()
-        }
-      })
+      const stream = createGatedStream([{ chunk: chunk1 }, { gate: secondGate, chunk: chunk2 }])
       return Promise.resolve(
         new Response(stream, {
           status: 200,
@@ -777,7 +685,6 @@ describe('live PGS/DVB renderers', () => {
       expect(renderer.getMetadata()?.cueCount).toBe(51)
 
       video.currentTime = 100.5
-      ;(renderer as any).lastRenderedIndex = -1
       await renderer.append(makeVisiblePgsCue(100 * 90_000))
       expect(drawImageCalls).toBe(2)
     } finally {
@@ -789,9 +696,7 @@ describe('live PGS/DVB renderers', () => {
     const originalFetch = globalThis.fetch
     const cue1 = makeVisiblePgsCue(90_000)
     const cue2 = pgsEndDisplaySet(270_000)
-    const full = new Uint8Array(cue1.byteLength + cue2.byteLength)
-    full.set(cue1, 0)
-    full.set(cue2, cue1.byteLength)
+    const full = concatBytes(cue1, cue2)
 
     const ranges: Array<string | null> = []
     const warnings: string[] = []
@@ -1004,9 +909,7 @@ describe('live PGS/DVB renderers', () => {
     const v1Cue2 = pgsEndDisplaySet(180_000)
     const v2Cue1 = makeVisiblePgsCue(450_000)
     const v2Cue2 = pgsEndDisplaySet(540_000)
-    const v2Full = new Uint8Array(v2Cue1.byteLength + v2Cue2.byteLength)
-    v2Full.set(v2Cue1, 0)
-    v2Full.set(v2Cue2, v2Cue1.byteLength)
+    const v2Full = concatBytes(v2Cue1, v2Cue2)
 
     let phase = 0
     const progressLoaded: number[] = []
@@ -1072,6 +975,7 @@ describe('live PGS/DVB renderers', () => {
       expect(renderer.getMetadata()?.cueCount).toBe(2)
       expect(renderer.getCueMetadata(0)?.startTime).toBe(5000)
       expect(renderer.getCueMetadata(1)?.startTime).toBe(6000)
+      expect(progressLoaded.length).toBeGreaterThanOrEqual(2)
       for (let i = 1; i < progressLoaded.length; i++) {
         expect(progressLoaded[i]).toBeGreaterThanOrEqual(progressLoaded[i - 1])
       }
@@ -1098,19 +1002,7 @@ describe('live PGS/DVB renderers', () => {
 
     globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
       streamSignal = init?.signal ?? undefined
-      let sent = false
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (!sent) {
-            sent = true
-            controller.enqueue(firstChunk)
-            return
-          }
-          return new Promise<void>((_resolve, reject) => {
-            streamSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
-          })
-        }
-      })
+      const stream = createGatedStream([{ chunk: firstChunk }], { hangUntilAbort: true, signal: streamSignal })
       return Promise.resolve(new Response(stream, { status: 200 }))
     }) as typeof fetch
 
@@ -1128,16 +1020,17 @@ describe('live PGS/DVB renderers', () => {
         if (ev.type === 'error') errors.push(ev.error)
       }
     })
+    const internals = rendererInternals(renderer)
 
     try {
       await firstPaintedPromise
       renderer.dispose()
-      await (renderer as any).initPromise
+      await internals.initPromise
       expect(streamSignal?.aborted).toBe(true)
       expect(errors).toEqual([])
-      expect((renderer as any).canvas).toBeNull()
-      expect((renderer as any).frameScheduler).toBeNull()
-      expect((renderer as any).pgsParser).toBeNull()
+      expect(internals.canvas).toBeNull()
+      expect(internals.frameScheduler).toBeNull()
+      expect(internals.pgsParser).toBeNull()
     } finally {
       context2d.drawImage = origDraw
       renderer.dispose()
@@ -1160,64 +1053,19 @@ describe('live PGS/DVB renderers', () => {
     const detachRequestedPromise = new Promise<void>((resolve) => {
       detachRequested = resolve
     })
-    const workerRequests: string[] = []
 
-    const getOrCreateSpy = spyOn(worker, 'getOrCreateWorker').mockResolvedValue({} as Worker)
-    const sendSpy = spyOn(worker, 'sendToWorker').mockImplementation(async (request: WorkerRequest) => {
-      workerRequests.push(request.type)
-      if (request.type === 'beginPgs') {
-        return {
-          type: 'pgsProgress',
-          count: 0,
-          added: 0,
-          partial: true,
-          metadata: { format: 'pgs', cueCount: 0, screenWidth: 1920, screenHeight: 1080 },
-          timestamps: new Float64Array(0)
-        } as WorkerResponse
-      }
-      if (request.type === 'appendPgs') {
-        return {
-          type: 'pgsProgress',
-          count: 1,
-          added: 1,
-          partial: true,
-          metadata: { format: 'pgs', cueCount: 1, screenWidth: 1920, screenHeight: 1080 },
-          timestamps: new Float64Array([1000]),
-          timestampBase: 0
-        } as WorkerResponse
-      }
-      if (request.type === 'attachOffscreenCanvas') {
+    const mock = setupWorkerOffscreenMock({
+      onAttach: async () => {
         attachStarted()
         await attachGate
-        return { type: 'offscreenAttached' } as WorkerResponse
-      }
-      if (request.type === 'detachOffscreenCanvas') {
-        detachRequested()
-        return { type: 'offscreenDetached' } as WorkerResponse
-      }
-      return { type: 'disposed' } as WorkerResponse
+      },
+      onDetach: () => detachRequested()
     })
 
-    const origCreateElement = document.createElement
-    document.createElement = ((tag: string) => {
-      const el = origCreateElement(tag) as any
-      el.transferControlToOffscreen = () => ({})
-      return el
-    }) as typeof document.createElement
-
     globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
-      let sent = false
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (!sent) {
-            sent = true
-            controller.enqueue(firstCue)
-            return
-          }
-          return new Promise<void>((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
-          })
-        }
+      const stream = createGatedStream([{ chunk: firstCue }], {
+        hangUntilAbort: true,
+        signal: init?.signal ?? undefined
       })
       return Promise.resolve(new Response(stream, { status: 200 }))
     }) as typeof fetch
@@ -1228,23 +1076,22 @@ describe('live PGS/DVB renderers', () => {
       backend: 'worker-offscreen',
       offscreenRender: true
     })
-    ;(renderer as any).state.useWorker = true
+    const internals = rendererInternals(renderer)
+    internals.state.useWorker = true
 
     try {
       await attachStartedPromise
       renderer.dispose()
       resolveAttach()
-      await (renderer as any).initPromise
+      await internals.initPromise
       await detachRequestedPromise
 
-      expect(workerRequests).toContain('detachOffscreenCanvas')
-      expect((renderer as any).useWorkerOffscreen).toBe(false)
-      expect((renderer as any).frameScheduler).toBeNull()
-      expect((renderer as any).canvas).toBeNull()
+      expect(mock.workerRequests).toContain('detachOffscreenCanvas')
+      expect(internals.useWorkerOffscreen).toBe(false)
+      expect(internals.frameScheduler).toBeNull()
+      expect(internals.canvas).toBeNull()
     } finally {
-      document.createElement = origCreateElement
-      getOrCreateSpy.mockRestore()
-      sendSpy.mockRestore()
+      mock.restore()
       renderer.dispose()
       globalThis.fetch = originalFetch
     }
@@ -1254,95 +1101,26 @@ describe('live PGS/DVB renderers', () => {
     const originalFetch = globalThis.fetch
     const cue1 = makeVisiblePgsCue(90_000)
     const cue2 = pgsEndDisplaySet(270_000)
-    const full = new Uint8Array(cue1.byteLength + cue2.byteLength)
-    full.set(cue1, 0)
-    full.set(cue2, cue1.byteLength)
+    const full = concatBytes(cue1, cue2)
 
-    let appendCount = 0
     let attachRequested!: () => void
     const attachRequestedPromise = new Promise<void>((resolve) => {
       attachRequested = resolve
     })
-    const workerRequests: string[] = []
     const warnings: string[] = []
+    const backends: string[] = []
     drawImageCalls = 0
 
-    const getOrCreateSpy = spyOn(worker, 'getOrCreateWorker').mockResolvedValue({} as Worker)
-    const sendSpy = spyOn(worker, 'sendToWorker').mockImplementation(async (request: WorkerRequest) => {
-      workerRequests.push(request.type)
-      if (request.type === 'beginPgs') {
-        return {
-          type: 'pgsProgress',
-          count: 0,
-          added: 0,
-          partial: true,
-          metadata: { format: 'pgs', cueCount: 0, screenWidth: 1920, screenHeight: 1080 },
-          timestamps: new Float64Array(0)
-        } as WorkerResponse
-      }
-      if (request.type === 'appendPgs') {
-        appendCount += 1
-        if (appendCount === 1) {
-          return {
-            type: 'pgsProgress',
-            count: 1,
-            added: 1,
-            partial: true,
-            metadata: { format: 'pgs', cueCount: 1, screenWidth: 1920, screenHeight: 1080 },
-            timestamps: new Float64Array([1000]),
-            timestampBase: 0
-          } as WorkerResponse
-        }
-        return { type: 'error', message: 'worker OOM on chunk 2' } as WorkerResponse
-      }
-      if (request.type === 'attachOffscreenCanvas') {
-        attachRequested()
-        return { type: 'offscreenAttached' } as WorkerResponse
-      }
-      if (request.type === 'resizeOffscreenCanvas') return { type: 'offscreenResized' } as WorkerResponse
-      if (request.type === 'presentOffscreen') {
-        return {
-          type: 'offscreenPresented',
-          status: 'rendered',
-          width: 1920,
-          height: 1080,
-          compositionCount: 1
-        } as WorkerResponse
-      }
-      if (request.type === 'detachOffscreenCanvas') return { type: 'offscreenDetached' } as WorkerResponse
-      return { type: 'disposed' } as WorkerResponse
+    const mock = setupWorkerOffscreenMock({
+      onAttach: () => attachRequested(),
+      failSecondAppend: true
     })
-
-    const origCreateElement = document.createElement
-    let createdCanvases = 0
-    document.createElement = ((tag: string) => {
-      const el = origCreateElement(tag) as any
-      createdCanvases += 1
-      el.transferControlToOffscreen = () => ({})
-      return el
-    }) as typeof document.createElement
 
     let fetchCalls = 0
     globalThis.fetch = (async () => {
       fetchCalls += 1
       if (fetchCalls === 1) {
-        let step = 0
-        const stream = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            if (step === 0) {
-              step = 1
-              controller.enqueue(cue1)
-              return
-            }
-            if (step === 1) {
-              step = 2
-              await attachRequestedPromise
-              controller.enqueue(cue2)
-              return
-            }
-            controller.close()
-          }
-        })
+        const stream = createGatedStream([{ chunk: cue1 }, { gate: attachRequestedPromise, chunk: cue2 }])
         return new Response(stream, { status: 200, headers: { 'Content-Length': String(full.byteLength) } })
       }
       return new Response(full, { status: 200, headers: { 'Content-Length': String(full.byteLength) } })
@@ -1360,25 +1138,27 @@ describe('live PGS/DVB renderers', () => {
       subUrl: 'https://example.test/worker-mid-fail.sup',
       backend: 'worker-offscreen',
       offscreenRender: true,
+      onEvent: (event) => {
+        if (event.type === 'renderer-change') backends.push(event.renderer)
+      },
       onWarning: (w) => warnings.push(w.code),
       onLoaded: () => loadedDone()
     })
-    ;(renderer as any).state.useWorker = true
+    const internals = rendererInternals(renderer)
+    internals.state.useWorker = true
 
     try {
       await loadedPromise
-      await (renderer as any).initPromise
+      await internals.initPromise
       expect(warnings).toContain('RANGE_FALLBACK')
-      expect(workerRequests).toContain('detachOffscreenCanvas')
-      expect((renderer as any).useWorkerOffscreen).toBe(false)
-      expect((renderer as any).currentRendererBackend).toBe('canvas2d')
-      expect(createdCanvases).toBeGreaterThanOrEqual(2)
+      expect(mock.workerRequests).toContain('detachOffscreenCanvas')
+      expect(internals.useWorkerOffscreen).toBe(false)
+      expect(backends.at(-1)).toBe('canvas2d')
+      expect(mock.getCreatedCanvases()).toBeGreaterThanOrEqual(2)
       expect(renderer.getMetadata()?.cueCount).toBe(2)
       expect(drawImageCalls).toBeGreaterThanOrEqual(1)
     } finally {
-      document.createElement = origCreateElement
-      getOrCreateSpy.mockRestore()
-      sendSpy.mockRestore()
+      mock.restore()
       renderer.dispose()
       globalThis.fetch = originalFetch
     }
@@ -1406,27 +1186,12 @@ describe('live PGS/DVB renderers', () => {
     const getOrCreateSpy = spyOn(worker, 'getOrCreateWorker').mockRejectedValue(new Error('worker blocked'))
 
     globalThis.fetch = (async () => {
-      let step = 0
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          if (step === 0) {
-            step = 1
-            controller.enqueue(firstChunk)
-            return
-          }
-          if (step === 1) {
-            step = 2
-            await secondGate
-            controller.enqueue(secondChunk)
-            return
-          }
-          controller.close()
-        }
-      })
+      const stream = createGatedStream([{ chunk: firstChunk }, { gate: secondGate, chunk: secondChunk }])
       return new Response(stream, { status: 200 })
     }) as typeof fetch
 
     let onLoadedCalled = false
+    const backends: string[] = []
     let loadedDone!: () => void
     const loadedPromise = new Promise<void>((resolve) => {
       loadedDone = resolve
@@ -1439,17 +1204,20 @@ describe('live PGS/DVB renderers', () => {
       subUrl: 'https://example.test/worker-fail-early.sup',
       backend: 'worker-offscreen',
       offscreenRender: true,
+      onEvent: (event) => {
+        if (event.type === 'renderer-change') backends.push(event.renderer)
+      },
       onLoaded: () => {
         onLoadedCalled = true
         loadedDone()
       }
     })
-    ;(renderer as any).state.useWorker = true
+    rendererInternals(renderer).state.useWorker = true
 
     try {
       await firstPaintedPromise
       expect(onLoadedCalled).toBe(false)
-      expect((renderer as any).currentRendererBackend).toBe('canvas2d')
+      expect(backends.at(-1)).toBe('canvas2d')
 
       releaseSecond()
       await loadedPromise

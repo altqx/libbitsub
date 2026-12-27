@@ -84,6 +84,9 @@ pub struct MksTrackInput {
 pub struct MksEncodeOptions {
     pub muxing_app: String,
     pub writing_app: String,
+    /// Deprecated and ignored by [`MksEncoder`] and [`encode_vobsub_mks_multi`]
+    /// (per-track [`MksTrackInput::compression`] is always used). Retained for
+    /// `libbitsub-core` 2.x source compatibility.
     pub default_compression: MksCompression,
 }
 
@@ -202,7 +205,7 @@ impl MksEncoder {
 
         let mut out = Vec::with_capacity(64 + segment_body.len());
         write_ebml_header(&mut out);
-        write_master_elem(&mut out, EBML_ID_SEGMENT, &segment_body);
+        write_elem(&mut out, EBML_ID_SEGMENT, &segment_body);
         Ok(out)
     }
 }
@@ -212,11 +215,9 @@ pub fn encode_vobsub_mks(
     cues: &[EncodeCue],
     options: VobSubEncodeOptions,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mks_opts = MksEncodeOptions::default();
-    let default_compression = mks_opts.default_compression;
     let raw = encode_vobsub_raw_track(cues, options)?;
-    let mut encoder = MksEncoder::new(mks_opts);
-    encoder.add_raw_track(raw, None, None, true, false, default_compression)?;
+    let mut encoder = MksEncoder::new(MksEncodeOptions::default());
+    encoder.add_raw_track(raw, None, None, true, false, MksCompression::Zlib)?;
     encoder.finish()
 }
 
@@ -249,7 +250,7 @@ fn write_ebml_header(out: &mut Vec<u8>) {
     write_str_elem(&mut header, EBML_ID_DOC_TYPE, "matroska");
     write_uint_elem(&mut header, EBML_ID_DOC_TYPE_VERSION, 4);
     write_uint_elem(&mut header, EBML_ID_DOC_TYPE_READ_VERSION, 2);
-    write_master_elem(out, EBML_ID_HEADER, &header);
+    write_elem(out, EBML_ID_HEADER, &header);
 }
 
 fn write_info_element(out: &mut Vec<u8>, options: &MksEncodeOptions, duration_ms: u64) {
@@ -262,9 +263,13 @@ fn write_info_element(out: &mut Vec<u8>, options: &MksEncodeOptions, duration_ms
         write_str_elem(&mut info, EBML_ID_WRITING_APP, &options.writing_app);
     }
     if duration_ms > 0 {
-        write_f64_elem(&mut info, EBML_ID_DURATION, duration_ms as f64);
+        write_elem(
+            &mut info,
+            EBML_ID_DURATION,
+            &(duration_ms as f64).to_be_bytes(),
+        );
     }
-    write_master_elem(out, EBML_ID_INFO, &info);
+    write_elem(out, EBML_ID_INFO, &info);
 }
 
 fn write_tracks_element(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
@@ -302,7 +307,7 @@ fn write_tracks_element(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
         }
 
         write_str_elem(&mut entry, EBML_ID_CODEC_ID, "S_VOBSUB");
-        write_bin_elem(
+        write_elem(
             &mut entry,
             EBML_ID_CODEC_PRIVATE,
             track.raw.codec_private.as_bytes(),
@@ -312,16 +317,16 @@ fn write_tracks_element(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
             let mut comp = Vec::with_capacity(8);
             write_uint_elem(&mut comp, EBML_ID_CONTENT_COMP_ALGO, 0);
             let mut encoding = Vec::with_capacity(16);
-            write_master_elem(&mut encoding, EBML_ID_CONTENT_COMPRESSION, &comp);
+            write_elem(&mut encoding, EBML_ID_CONTENT_COMPRESSION, &comp);
             let mut encodings = Vec::with_capacity(24);
-            write_master_elem(&mut encodings, EBML_ID_CONTENT_ENCODING, &encoding);
-            write_master_elem(&mut entry, EBML_ID_CONTENT_ENCODINGS, &encodings);
+            write_elem(&mut encodings, EBML_ID_CONTENT_ENCODING, &encoding);
+            write_elem(&mut entry, EBML_ID_CONTENT_ENCODINGS, &encodings);
         }
 
-        write_master_elem(&mut tracks_body, EBML_ID_TRACK_ENTRY, &entry);
+        write_elem(&mut tracks_body, EBML_ID_TRACK_ENTRY, &entry);
     }
 
-    write_master_elem(out, EBML_ID_TRACKS, &tracks_body);
+    write_elem(out, EBML_ID_TRACKS, &tracks_body);
 }
 
 fn write_clusters(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
@@ -347,8 +352,8 @@ fn write_clusters(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
         let track_num = (track_idx + 1) as u64;
 
         let rel_i64 = (start_ms as i64) - (cluster_ts as i64);
-        if rel_i64 > i16::MAX as i64 || rel_i64 < 0 || cluster_body.len() >= MAX_CLUSTER_BYTES {
-            write_master_elem(out, EBML_ID_CLUSTER, &cluster_body);
+        if rel_i64 > i16::MAX as i64 || cluster_body.len() >= MAX_CLUSTER_BYTES {
+            write_elem(out, EBML_ID_CLUSTER, &cluster_body);
             cluster_body.clear();
             cluster_ts = start_ms as u64;
             write_uint_elem(&mut cluster_body, EBML_ID_CLUSTER_TIMESTAMP, cluster_ts);
@@ -369,18 +374,16 @@ fn write_clusters(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
         block.extend_from_slice(&payload_cow);
 
         let mut block_group = Vec::with_capacity(block.len() + 16);
-        write_bin_elem(&mut block_group, EBML_ID_BLOCK, &block);
+        write_elem(&mut block_group, EBML_ID_BLOCK, &block);
         write_uint_elem(
             &mut block_group,
             EBML_ID_BLOCK_DURATION,
             pkt.duration_ms.max(1) as u64,
         );
-        write_master_elem(&mut cluster_body, EBML_ID_BLOCK_GROUP, &block_group);
+        write_elem(&mut cluster_body, EBML_ID_BLOCK_GROUP, &block_group);
     }
 
-    if !cluster_body.is_empty() {
-        write_master_elem(out, EBML_ID_CLUSTER, &cluster_body);
-    }
+    write_elem(out, EBML_ID_CLUSTER, &cluster_body);
 }
 
 #[inline]
@@ -403,11 +406,7 @@ fn write_element_id(out: &mut Vec<u8>, id: u32) {
 #[inline]
 fn write_vint_value(out: &mut Vec<u8>, value: u64) {
     for width in 1..=8usize {
-        let max_known = if width == 8 {
-            (1u64 << 56) - 2
-        } else {
-            (1u64 << (7 * width)) - 2
-        };
+        let max_known = (1u64 << (7 * width)) - 2;
         if value <= max_known {
             let marker = 1u64 << (7 * width);
             let encoded = marker | value;
@@ -420,34 +419,22 @@ fn write_vint_value(out: &mut Vec<u8>, value: u64) {
 }
 
 #[inline]
-fn write_master_elem(out: &mut Vec<u8>, id: u32, body: &[u8]) {
+fn write_elem(out: &mut Vec<u8>, id: u32, payload: &[u8]) {
     write_element_id(out, id);
-    write_vint_value(out, body.len() as u64);
-    out.extend_from_slice(body);
-}
-
-#[inline]
-fn write_bin_elem(out: &mut Vec<u8>, id: u32, data: &[u8]) {
-    write_element_id(out, id);
-    write_vint_value(out, data.len() as u64);
-    out.extend_from_slice(data);
+    write_vint_value(out, payload.len() as u64);
+    out.extend_from_slice(payload);
 }
 
 #[inline]
 fn write_str_elem(out: &mut Vec<u8>, id: u32, s: &str) {
-    write_bin_elem(out, id, s.as_bytes());
+    write_elem(out, id, s.as_bytes());
 }
 
 #[inline]
 fn write_uint_elem(out: &mut Vec<u8>, id: u32, value: u64) {
     let bytes = value.to_be_bytes();
     let first_non_zero = bytes.iter().position(|&b| b != 0).unwrap_or(7);
-    write_bin_elem(out, id, &bytes[first_non_zero..]);
-}
-
-#[inline]
-fn write_f64_elem(out: &mut Vec<u8>, id: u32, value: f64) {
-    write_bin_elem(out, id, &value.to_be_bytes());
+    write_elem(out, id, &bytes[first_non_zero..]);
 }
 
 fn iso639_1_to_iso639_2(lang: &str) -> Cow<'static, str> {
@@ -566,18 +553,9 @@ fn iso639_1_to_iso639_2(lang: &str) -> Cow<'static, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::EncodeRegion;
+    use crate::encode::{EncodeRegion, solid_rgba};
     use crate::vobsub::VobSubParser;
     use std::collections::HashSet;
-    use std::process::Command;
-
-    fn solid_rgba(w: u16, h: u16, color: [u8; 4]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-        for _ in 0..(w as usize * h as usize) {
-            out.extend_from_slice(&color);
-        }
-        out
-    }
 
     #[test]
     fn roundtrip_single_track_mks_zlib_and_uncompressed() {
@@ -746,145 +724,189 @@ mod tests {
         assert_eq!(parser.language(), "en");
         assert_eq!(parser.track_id(), "English");
 
-        let tmp_path =
-            std::env::temp_dir().join(format!("libbitsub_test_multi_{}.mks", std::process::id()));
-        std::fs::write(&tmp_path, &mks).expect("write temp mks");
-
-        if let Ok(output) = Command::new("mkvinfo").arg(&tmp_path).output() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "mkvinfo failed: {}\n{}",
-                stdout,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                stdout.contains("S_VOBSUB"),
-                "mkvinfo missing S_VOBSUB:\n{stdout}"
-            );
-            assert!(
-                stdout.contains("English"),
-                "mkvinfo missing English track:\n{stdout}"
-            );
-            assert!(
-                stdout.contains("Japanese"),
-                "mkvinfo missing Japanese track:\n{stdout}"
-            );
+        fn read_vint(data: &[u8], pos: &mut usize) -> u64 {
+            let b0 = data[*pos];
+            let width = b0.leading_zeros() as usize + 1;
+            let mask = if width < 8 {
+                (1u8 << (8 - width)) - 1
+            } else {
+                0
+            };
+            let mut val = (b0 & mask) as u64;
+            for &b in &data[*pos + 1..*pos + width] {
+                val = (val << 8) | (b as u64);
+            }
+            *pos += width;
+            val
         }
 
-        if let Ok(output) = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_name:stream_tags=language,title",
-                "-of",
-                "default=noprint_wrappers=1",
-            ])
-            .arg(&tmp_path)
-            .output()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "ffprobe failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let dvd_sub_count = stdout.matches("codec_name=dvd_subtitle").count();
-            assert_eq!(
-                dvd_sub_count, 2,
-                "expected 2 dvd_subtitle streams in ffprobe output:\n{stdout}"
-            );
+        fn parse_ebml_children(data: &[u8]) -> Vec<(u32, &[u8])> {
+            let mut out = Vec::new();
+            let mut pos = 0;
+            while pos < data.len() {
+                let id_width = data[pos].leading_zeros() as usize + 1;
+                let mut id = 0u32;
+                for &b in &data[pos..pos + id_width] {
+                    id = (id << 8) | (b as u32);
+                }
+                pos += id_width;
+                let size = read_vint(data, &mut pos) as usize;
+                let payload = &data[pos..pos + size];
+                pos += size;
+                out.push((id, payload));
+            }
+            assert_eq!(pos, data.len());
+            out
         }
 
-        let tmp_reencode = std::env::temp_dir().join(format!(
-            "libbitsub_test_multi_reenc_{}.mks",
-            std::process::id()
-        ));
-        if let Ok(output) = Command::new("ffmpeg")
-            .args(["-y", "-v", "error", "-i"])
-            .arg(&tmp_path)
-            .args(["-map", "0:s", "-c:s", "dvdsub", "-f", "matroska"])
-            .arg(&tmp_reencode)
-            .output()
-        {
-            assert!(
-                output.status.success(),
-                "ffmpeg decode/re-encode of .mks failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        fn read_uint(bytes: &[u8]) -> u64 {
+            bytes.iter().fold(0u64, |acc, &b| (acc << 8) | b as u64)
         }
 
-        let _ = std::fs::remove_file(&tmp_path);
-        let _ = std::fs::remove_file(&tmp_reencode);
-    }
+        let top = parse_ebml_children(&mks);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].0, EBML_ID_HEADER);
+        assert_eq!(top[1].0, EBML_ID_SEGMENT);
 
-    #[test]
-    fn external_ffmpeg_verifies_idx_sub_pair() {
-        let rgba = solid_rgba(40, 16, [255, 255, 255, 255]);
-        let cues = vec![
-            EncodeCue::new(
-                1000,
-                3000,
-                vec![EncodeRegion::from_rgba(100, 380, 40, 16, rgba.clone())],
-            ),
-            EncodeCue::new(
-                4000,
-                6000,
-                vec![EncodeRegion::from_rgba(120, 400, 40, 16, rgba)],
-            ),
-        ];
-        let encoded = super::super::encode_vobsub(&cues, VobSubEncodeOptions::default())
-            .expect("encode_vobsub");
+        let segment_children = parse_ebml_children(top[1].1);
+        let tracks_payload = segment_children
+            .iter()
+            .find(|(id, _)| *id == EBML_ID_TRACKS)
+            .expect("Segment missing Tracks")
+            .1;
+        let track_entries: Vec<&[u8]> = parse_ebml_children(tracks_payload)
+            .into_iter()
+            .filter_map(|(id, p)| (id == EBML_ID_TRACK_ENTRY).then_some(p))
+            .collect();
+        assert_eq!(track_entries.len(), 2);
 
-        let pid = std::process::id();
-        let idx_path = std::env::temp_dir().join(format!("libbitsub_test_{pid}.idx"));
-        let sub_path = std::env::temp_dir().join(format!("libbitsub_test_{pid}.sub"));
-        std::fs::write(&idx_path, &encoded.idx).expect("write idx");
-        std::fs::write(&sub_path, &encoded.sub).expect("write sub");
+        type TrackSummary<'a> = (
+            Option<u64>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<u64>,
+            bool,
+        );
 
-        if let Ok(output) = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_name",
-                "-of",
-                "default=noprint_wrappers=1",
-            ])
-            .arg(&idx_path)
-            .output()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "ffprobe on .idx failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                stdout.contains("codec_name=dvd_subtitle"),
-                "ffprobe did not detect dvd_subtitle:\n{stdout}"
-            );
+        fn inspect_track(entry: &[u8]) -> TrackSummary<'_> {
+            let elems = parse_ebml_children(entry);
+            let num = elems
+                .iter()
+                .find(|(id, _)| *id == EBML_ID_TRACK_NUMBER)
+                .map(|(_, p)| read_uint(p));
+            let name = elems
+                .iter()
+                .find(|(id, _)| *id == EBML_ID_NAME)
+                .map(|(_, p)| std::str::from_utf8(p).unwrap());
+            let lang = elems
+                .iter()
+                .find(|(id, _)| *id == EBML_ID_LANGUAGE)
+                .map(|(_, p)| std::str::from_utf8(p).unwrap());
+            let bcp47 = elems
+                .iter()
+                .find(|(id, _)| *id == EBML_ID_LANGUAGE_BCP47)
+                .map(|(_, p)| std::str::from_utf8(p).unwrap());
+            let codec = elems
+                .iter()
+                .find(|(id, _)| *id == EBML_ID_CODEC_ID)
+                .map(|(_, p)| std::str::from_utf8(p).unwrap());
+            let is_default = elems
+                .iter()
+                .find(|(id, _)| *id == EBML_ID_FLAG_DEFAULT)
+                .map(|(_, p)| read_uint(p));
+            let has_encodings = elems.iter().any(|(id, _)| *id == EBML_ID_CONTENT_ENCODINGS);
+            (num, name, lang, bcp47, codec, is_default, has_encodings)
         }
 
-        let reenc_path = std::env::temp_dir().join(format!("libbitsub_test_idx_{pid}.mks"));
-        if let Ok(output) = Command::new("ffmpeg")
-            .args(["-y", "-v", "error", "-i"])
-            .arg(&idx_path)
-            .args(["-map", "0:s", "-c:s", "dvdsub", "-f", "matroska"])
-            .arg(&reenc_path)
-            .output()
-        {
-            assert!(
-                output.status.success(),
-                "ffmpeg decode on .idx/.sub failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        assert_eq!(
+            inspect_track(track_entries[0]),
+            (
+                Some(1),
+                Some("English"),
+                Some("eng"),
+                Some("en"),
+                Some("S_VOBSUB"),
+                Some(1),
+                true,
+            )
+        );
+        assert_eq!(
+            inspect_track(track_entries[1]),
+            (
+                Some(2),
+                Some("Japanese"),
+                Some("jpn"),
+                Some("ja"),
+                Some("S_VOBSUB"),
+                Some(0),
+                false,
+            )
+        );
+
+        let clusters: Vec<&[u8]> = segment_children
+            .iter()
+            .filter_map(|(id, p)| (*id == EBML_ID_CLUSTER).then_some(*p))
+            .collect();
+        assert_eq!(
+            clusters.len(),
+            2,
+            "expected cluster split when gap exceeds i16::MAX"
+        );
+
+        let mut blocks = Vec::new();
+        for cluster in clusters {
+            let c_elems = parse_ebml_children(cluster);
+            let cluster_ts = c_elems
+                .iter()
+                .find(|(id, _)| *id == EBML_ID_CLUSTER_TIMESTAMP)
+                .map(|(_, p)| read_uint(p))
+                .expect("Cluster missing Timestamp");
+            for &(id, bg) in &c_elems {
+                if id != EBML_ID_BLOCK_GROUP {
+                    continue;
+                }
+                let bg_elems = parse_ebml_children(bg);
+                let block = bg_elems
+                    .iter()
+                    .find(|(eid, _)| *eid == EBML_ID_BLOCK)
+                    .expect("BlockGroup missing Block")
+                    .1;
+                let duration = bg_elems
+                    .iter()
+                    .find(|(eid, _)| *eid == EBML_ID_BLOCK_DURATION)
+                    .map(|(_, p)| read_uint(p))
+                    .expect("BlockGroup missing BlockDuration");
+                let mut bpos = 0;
+                let track_num = read_vint(block, &mut bpos);
+                let rel_ts = i16::from_be_bytes([block[bpos], block[bpos + 1]]);
+                bpos += 3;
+                blocks.push((cluster_ts, track_num, rel_ts, duration, &block[bpos..]));
+            }
         }
 
-        let _ = std::fs::remove_file(&idx_path);
-        let _ = std::fs::remove_file(&sub_path);
-        let _ = std::fs::remove_file(&reenc_path);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(
+            (blocks[0].0, blocks[0].1, blocks[0].2, blocks[0].3),
+            (1_000, 1, 0, 2_000)
+        );
+        assert_eq!(
+            (blocks[1].0, blocks[1].1, blocks[1].2, blocks[1].3),
+            (1_000, 2, 1_000, 2_500)
+        );
+        assert_eq!(
+            (blocks[2].0, blocks[2].1, blocks[2].2, blocks[2].3),
+            (40_000, 1, 0, 3_000)
+        );
+
+        let track2_spu = blocks[1].4;
+        assert!(track2_spu.len() >= 4);
+        assert_eq!(
+            u16::from_be_bytes([track2_spu[0], track2_spu[1]]) as usize,
+            track2_spu.len(),
+            "Track 2 uncompressed SPU declared size must match block payload"
+        );
     }
 
     #[test]

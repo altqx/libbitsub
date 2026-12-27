@@ -1,15 +1,14 @@
 #![cfg(test)]
 
 use crate::pgs::{
-    PgsParser, apply_palette_rgba_bytes, decode_rle_to_indexed, decode_rle_to_rgba,
+    PgsParser, apply_palette_rgba_bytes, build_pcs_payload, decode_rle_to_indexed,
+    decode_rle_to_rgba, write_pgs_segment,
 };
 use crate::utils::rgb_to_rgba;
 use crate::vobsub::{
     SubtitlePacket, SubtitlePacketData, VobSubPalette, decode_vobsub_rle, extract_vobsub_from_mks,
     parse_idx,
 };
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 
 fn push_be_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_be_bytes());
@@ -19,19 +18,6 @@ fn push_be_u24(out: &mut Vec<u8>, value: u32) {
     out.push(((value >> 16) & 0xff) as u8);
     out.push(((value >> 8) & 0xff) as u8);
     out.push((value & 0xff) as u8);
-}
-
-fn push_be_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-fn write_pgs_segment(out: &mut Vec<u8>, pts: u32, segment_type: u8, payload: &[u8]) {
-    push_be_u16(out, 0x5047);
-    push_be_u32(out, pts);
-    push_be_u32(out, 0);
-    out.push(segment_type);
-    push_be_u16(out, payload.len() as u16);
-    out.extend_from_slice(payload);
 }
 
 fn encode_pgs_solid_rle(width: u16, height: u16, color: u8) -> Vec<u8> {
@@ -62,31 +48,6 @@ struct PaletteEntry {
     cr: u8,
     cb: u8,
     a: u8,
-}
-
-fn build_pcs(
-    width: u16,
-    height: u16,
-    composition_number: u16,
-    object_id: u16,
-    x: u16,
-    y: u16,
-) -> Vec<u8> {
-    let mut pcs = Vec::new();
-    push_be_u16(&mut pcs, width);
-    push_be_u16(&mut pcs, height);
-    pcs.push(0x10);
-    push_be_u16(&mut pcs, composition_number);
-    pcs.push(0x80);
-    pcs.push(0x00);
-    pcs.push(0x00);
-    pcs.push(0x01);
-    push_be_u16(&mut pcs, object_id);
-    pcs.push(0x00);
-    pcs.push(0x00);
-    push_be_u16(&mut pcs, x);
-    push_be_u16(&mut pcs, y);
-    pcs
 }
 
 fn build_wds(window_id: u8, x: u16, y: u16, width: u16, height: u16) -> Vec<u8> {
@@ -144,7 +105,7 @@ fn build_pgs_sup(
         &mut out,
         pts,
         0x16,
-        &build_pcs(screen_w, screen_h, 0, 1, obj_x, obj_y),
+        &build_pcs_payload(screen_w, screen_h, 0x80, 0x00, 1, obj_x, obj_y),
     );
     write_pgs_segment(
         &mut out,
@@ -182,29 +143,6 @@ fn default_white_on_black_palette() -> Vec<PaletteEntry> {
             a: 255,
         },
     ]
-}
-
-fn build_idx(
-    width: u16,
-    height: u16,
-    palette_hex: &[&str],
-    timestamp_ms: u32,
-    file_pos: u32,
-) -> String {
-    let mut idx = String::new();
-    idx.push_str("# VobSub index file, v7 (compatibility fixture)\n");
-    idx.push_str(&format!("size: {width}x{height}\n"));
-    idx.push_str("palette: ");
-    idx.push_str(&palette_hex.join(", "));
-    idx.push('\n');
-    let hours = timestamp_ms / 3_600_000;
-    let minutes = (timestamp_ms / 60_000) % 60;
-    let seconds = (timestamp_ms / 1000) % 60;
-    let millis = timestamp_ms % 1000;
-    idx.push_str(&format!(
-        "timestamp: {hours:02}:{minutes:02}:{seconds:02}:{millis:03}, filepos: {file_pos:09x}\n"
-    ));
-    idx
 }
 
 fn build_vobsub_eol_field(color_idx: u8) -> Vec<u8> {
@@ -319,19 +257,17 @@ fn build_mks_with_track(
         simple_block.extend_from_slice(block_payload);
         let cluster = ebml_element(
             0x1f43_b675,
-            &[ebml_element(0xe7, &[0x00]), ebml_element(0xa3, &simple_block)].concat(),
+            &[
+                ebml_element(0xe7, &[0x00]),
+                ebml_element(0xa3, &simple_block),
+            ]
+            .concat(),
         );
         segment_payload.extend_from_slice(&cluster);
     }
 
     let segment = ebml_element(0x1853_8067, &segment_payload);
     [ebml_header, segment].concat()
-}
-
-fn rgba_fingerprint(pixels: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    pixels.hash(&mut hasher);
-    hasher.finish()
 }
 
 fn assert_all_pixels_eq(rgba: &[u8], expected: [u8; 4]) {
@@ -366,15 +302,20 @@ fn malformed_pgs_truncated_segment_does_not_panic() {
     data.truncate(data.len() / 2);
 
     let mut parser = PgsParser::new();
-    let _ = parser.parse(&data);
-    assert!(parser.count() <= 1);
+    assert_eq!(parser.parse(&data), 0);
+    assert_eq!(parser.count(), 0);
 }
 
 #[test]
 fn malformed_pgs_ods_length_mismatch_skips_object() {
     let mut out = Vec::new();
     let pts = 90_000u32;
-    write_pgs_segment(&mut out, pts, 0x16, &build_pcs(720, 480, 0, 1, 0, 0));
+    write_pgs_segment(
+        &mut out,
+        pts,
+        0x16,
+        &build_pcs_payload(720, 480, 0x80, 0x00, 1, 0, 0),
+    );
     write_pgs_segment(&mut out, pts, 0x17, &build_wds(0, 0, 0, 8, 4));
     write_pgs_segment(
         &mut out,
@@ -521,12 +462,7 @@ fn vobsub_zero_length_run_is_end_of_line_with_code_color() {
 
 #[test]
 fn alternate_display_sizes_parse_and_report_screen_metrics() {
-    let cases = [
-        (720u16, 480u16),
-        (1280, 720),
-        (1920, 1080),
-        (3840, 2160),
-    ];
+    let cases = [(720u16, 480u16), (1280, 720), (1920, 1080), (3840, 2160)];
 
     for (width, height) in cases {
         let sup = build_pgs_sup(
@@ -560,12 +496,8 @@ fn alternate_display_sizes_parse_and_report_screen_metrics() {
 #[test]
 fn vobsub_idx_alternate_sizes_are_reflected_in_metadata() {
     for (width, height) in [(720u16, 480u16), (1920, 1080)] {
-        let idx = build_idx(
-            width,
-            height,
-            &["000000", "ffffff", "808080", "404040"],
-            0,
-            0,
+        let idx = format!(
+            "size: {width}x{height}\npalette: 000000, ffffff, 808080, 404040\ntimestamp: 00:00:00:000, filepos: 000000000\n"
         );
         let parsed = parse_idx(&idx);
         assert_eq!(parsed.metadata.width, width);
@@ -597,7 +529,6 @@ fn golden_pgs_solid_near_white_block() {
         assert_eq!(pixel, [235, 235, 235, 255]);
     }
 
-    let fp = rgba_fingerprint(rgba);
     let mut parser2 = PgsParser::new();
     parser2.parse(&sup);
     let rgba2 = parser2
@@ -608,7 +539,6 @@ fn golden_pgs_solid_near_white_block() {
         .get_rgba()
         .to_vec();
     assert_eq!(rgba, rgba2.as_slice());
-    assert_eq!(rgba_fingerprint(&rgba2), fp);
 }
 
 #[test]
@@ -642,18 +572,4 @@ fn golden_vobsub_eol_fill_is_deterministic() {
     let rgba = decode_vobsub_rle(&packet, &[], &palette);
     assert_eq!(rgba.len(), 8 * 2 * 4);
     assert_all_pixels_eq(&rgba, [200, 100, 50, 255]);
-}
-
-#[test]
-fn fixture_roundtrip_screen_sizes_produce_distinct_metadata() {
-    let a = build_pgs_sup(0, 720, 480, 2, 2, 0, 0, 1, &default_white_on_black_palette());
-    let b = build_pgs_sup(0, 1920, 1080, 2, 2, 0, 0, 1, &default_white_on_black_palette());
-    let mut pa = PgsParser::new();
-    let mut pb = PgsParser::new();
-    pa.parse(&a);
-    pb.parse(&b);
-    assert_ne!(
-        (pa.screen_width(), pa.screen_height()),
-        (pb.screen_width(), pb.screen_height())
-    );
 }

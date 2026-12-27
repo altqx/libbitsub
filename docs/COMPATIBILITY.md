@@ -24,7 +24,7 @@ worker correctness fixes into durable guarantees.
 # Rust core compatibility + unit tests
 bun run test
 
-# TypeScript fixtures, goldens, worker startup
+# TypeScript goldens, worker startup, and unit tests
 bun run test:ts
 
 # Full local gate (Rust + TS + visual harness when Chromium is available)
@@ -39,7 +39,7 @@ bun run test:visual
 | Path                               | Role                                                    |
 | ---------------------------------- | ------------------------------------------------------- |
 | `crates/core/src/compatibility.rs` | Rust fixtures + golden decoder tests                    |
-| `src/ts/compatibility/`            | TS fixtures, pixel helpers, backend harness, Bun tests  |
+| `src/ts/compatibility/`            | TS pixel helpers, ImageData polyfill, golden & worker startup tests |
 | `tests/visual/`                    | Headless Chromium runner for Canvas2D / WebGL2 / WebGPU |
 | `docs/COMPATIBILITY.md`            | This matrix                                             |
 
@@ -171,7 +171,7 @@ const caps = getRuntimeCapabilities()
 ## Extending the suite
 
 1. Add a synthetic fixture builder in `crates/core/src/compatibility.rs`
-   and/or `src/ts/compatibility/fixtures.ts`.
+   (or a golden test in `src/ts/compatibility/golden.test.ts`).
 2. Lock decoder output with pixel assertions or `fingerprintRgba`.
 3. If the change affects GPU upload/blend, extend `tests/visual/index.html`
    and keep the ≤2 channel delta policy unless documenting a new tolerance.

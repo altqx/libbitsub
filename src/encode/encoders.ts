@@ -155,7 +155,6 @@ function extractRenderedCues(res: WasmRenderedCues): RenderedTextCue[] {
 function applyRenderConfig(engine: WasmTextSubtitleEngine, config: NormalizedTextRenderConfig): void {
   engine.resetRenderOptions()
   engine.setRenderConfig(config.animationFps, config.optimizeSimpleFade)
-  engine.clearFallbackFontFamilies()
   for (const family of config.fallbackFontFamilies) {
     engine.addFallbackFontFamily(family)
   }

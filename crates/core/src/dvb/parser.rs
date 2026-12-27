@@ -30,15 +30,6 @@ impl OptionalDdsIndex {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum CueRenderPlan {
-    ClearScreenDeferReplay,
-    ReplayToIndex {
-        boundary_index: usize,
-        target_index: usize,
-    },
-}
-
 #[derive(Debug, Clone, Copy)]
 struct PayloadSpan {
     start: usize,
@@ -86,17 +77,6 @@ impl IndexState {
             pending_resets_epoch: false,
             pending_initial_dds_idx: OptionalDdsIndex::NONE,
         }
-    }
-
-    fn reset(&mut self) {
-        self.region_pixels = HashMap::new();
-        self.total_region_pixels = 0;
-        self.page = None;
-        self.display_definition = None;
-        self.display_definition_idx = OptionalDdsIndex::NONE;
-        self.pending_payload_start = 0;
-        self.pending_resets_epoch = false;
-        self.pending_initial_dds_idx = OptionalDdsIndex::NONE;
     }
 
     fn screen_size(&self) -> (u16, u16) {
@@ -209,9 +189,6 @@ impl IndexState {
             let Some(&pixel_count) = self.region_pixels.get(&region_id) else {
                 continue;
             };
-            if pixel_count == 0 {
-                continue;
-            }
             total_pixels = match total_pixels.checked_add(pixel_count) {
                 Some(total) if total <= MAX_FRAME_PIXELS => total,
                 _ => break,
@@ -259,19 +236,7 @@ impl DvbParser {
     }
 
     pub fn reset(&mut self) {
-        self.storage = Vec::new();
-        self.payloads = Vec::new();
-        self.display_definitions = Vec::new();
-        self.cues = Vec::new();
-        self.timestamps_ms = Vec::new();
-        self.pending = Vec::new();
-        self.index_state.reset();
-        self.cached_context = None;
-        self.cached_context_index = None;
-        self.last_boundary_index = None;
-        self.last_render_issue = None;
-        self.screen_width = DEFAULT_SCREEN_WIDTH;
-        self.screen_height = DEFAULT_SCREEN_HEIGHT;
+        *self = Self::new();
     }
 
     /// Parse a complete DVB dump (`"DV"` framed and/or MPEG PES).
@@ -314,6 +279,22 @@ impl DvbParser {
         self.cues.len()
     }
 
+    fn ingest_pending(&mut self, trailing_noise: TrailingNoiseMode) -> usize {
+        let (spans, consumed) = scan_timed_stream_spans(&self.pending, trailing_noise);
+        if !spans.is_empty() {
+            let added_bytes: usize = spans.iter().map(|s| s.end - s.start).sum();
+            self.storage.reserve(added_bytes);
+            for span in spans {
+                let start = self.storage.len();
+                self.storage
+                    .extend_from_slice(&self.pending[span.start..span.end]);
+                let end = self.storage.len();
+                self.index_payload_span(span.pts_ms, start, end);
+            }
+        }
+        consumed
+    }
+
     pub fn feed(&mut self, chunk: &[u8]) -> usize {
         if chunk.is_empty() && self.pending.is_empty() {
             return 0;
@@ -326,18 +307,7 @@ impl DvbParser {
         }
         self.pending.extend_from_slice(chunk);
         let before = self.cues.len();
-        let (spans, consumed) = scan_timed_stream_spans(&self.pending, TrailingNoiseMode::Discard);
-        if !spans.is_empty() {
-            let added_bytes: usize = spans.iter().map(|s| s.end - s.start).sum();
-            self.storage.reserve(added_bytes);
-            for span in spans {
-                let start = self.storage.len();
-                self.storage
-                    .extend_from_slice(&self.pending[span.start..span.end]);
-                let end = self.storage.len();
-                self.index_payload_span(span.pts_ms, start, end);
-            }
-        }
+        let consumed = self.ingest_pending(TrailingNoiseMode::Discard);
         if consumed > 0 {
             self.pending.drain(..consumed);
         }
@@ -346,21 +316,7 @@ impl DvbParser {
 
     pub fn finish_feed(&mut self) -> usize {
         if !self.pending.is_empty() {
-            let (spans, consumed) = scan_timed_stream_spans(&self.pending, TrailingNoiseMode::Keep);
-            if !spans.is_empty() {
-                let added_bytes: usize = spans.iter().map(|s| s.end - s.start).sum();
-                self.storage.reserve(added_bytes);
-                for span in spans {
-                    let start = self.storage.len();
-                    self.storage
-                        .extend_from_slice(&self.pending[span.start..span.end]);
-                    let end = self.storage.len();
-                    self.index_payload_span(span.pts_ms, start, end);
-                }
-            }
-            if consumed > 0 {
-                self.pending.drain(..consumed);
-            }
+            self.ingest_pending(TrailingNoiseMode::Keep);
             self.pending.clear();
         }
         self.cues.len()
@@ -482,9 +438,7 @@ impl DvbParser {
     }
 
     fn get_cue_end_time_ms(&self, index: usize) -> u32 {
-        let Some(cue) = self.cues.get(index) else {
-            return 0;
-        };
+        let cue = &self.cues[index];
 
         let timeout_end = cue.pts_ms.saturating_add(cue.timeout_ms);
         if let Some(&next) = self.timestamps_ms.get(index + 1) {
@@ -520,32 +474,17 @@ impl DvbParser {
         self.last_render_issue = None;
     }
 
-    fn plan_cue_render(&self, index: usize) -> Option<CueRenderPlan> {
-        let &cue = self.cues.get(index)?;
-        if cue.composition_count == 0 {
-            return Some(CueRenderPlan::ClearScreenDeferReplay);
-        }
-        Some(CueRenderPlan::ReplayToIndex {
-            boundary_index: self.find_boundary_index(index),
-            target_index: index,
-        })
-    }
-
     fn context_for_cue(&mut self, index: usize) -> Option<&DvbContext> {
-        match self.plan_cue_render(index) {
-            None => {
-                self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
-                None
-            }
-            Some(CueRenderPlan::ClearScreenDeferReplay) => None,
-            Some(CueRenderPlan::ReplayToIndex {
-                boundary_index,
-                target_index,
-            }) => {
-                self.ensure_context_for_index(boundary_index, target_index);
-                self.cached_context.as_ref()
-            }
+        let Some(&cue) = self.cues.get(index) else {
+            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
+            return None;
+        };
+        if cue.composition_count == 0 {
+            return None;
         }
+        let boundary_index = self.find_boundary_index(index);
+        self.ensure_context_for_index(boundary_index, index);
+        self.cached_context.as_ref()
     }
 
     pub fn render_at_index(&mut self, index: usize) -> Option<DvbFrame> {
@@ -559,16 +498,7 @@ impl DvbParser {
         index: usize,
     ) -> Option<Vec<crate::encode::EncodeRegion>> {
         self.last_render_issue = None;
-        match self.plan_cue_render(index)? {
-            CueRenderPlan::ClearScreenDeferReplay => None,
-            CueRenderPlan::ReplayToIndex {
-                boundary_index,
-                target_index,
-            } => {
-                self.ensure_context_for_index(boundary_index, target_index);
-                self.cached_context.as_ref()?.compose_indexed()
-            }
-        }
+        self.context_for_cue(index)?.compose_indexed()
     }
 
     /// Render subtitle at the given index with tight transparent-margin cropping
@@ -604,37 +534,32 @@ impl DvbParser {
     }
 
     fn ensure_context_for_index(&mut self, boundary_index: usize, target_index: usize) {
-        let needs_rebuild = self.last_boundary_index != Some(boundary_index)
-            || self.cached_context.is_none()
-            || self
-                .cached_context_index
-                .is_none_or(|cached_index| target_index < cached_index);
-
-        if needs_rebuild {
-            let mut context = self.cached_context.take().unwrap_or_default();
-            context.reset_keeping_scratch();
-            let initial_dds =
-                self.get_display_definition(self.cues[boundary_index].initial_dds_idx);
-            context.set_display_definition(initial_dds);
-            self.apply_cues(&mut context, boundary_index, target_index);
-            self.last_boundary_index = Some(boundary_index);
-            self.cached_context = Some(context);
-            self.cached_context_index = Some(target_index);
-            return;
+        match (
+            self.last_boundary_index,
+            self.cached_context_index,
+            self.cached_context.take(),
+        ) {
+            (Some(last_boundary), Some(cached_index), Some(mut context))
+                if last_boundary == boundary_index && target_index >= cached_index =>
+            {
+                if target_index > cached_index {
+                    self.apply_cues(&mut context, cached_index + 1, target_index);
+                    self.cached_context_index = Some(target_index);
+                }
+                self.cached_context = Some(context);
+            }
+            (_, _, existing) => {
+                let mut context = existing.unwrap_or_default();
+                context.reset_keeping_scratch();
+                let initial_dds =
+                    self.get_display_definition(self.cues[boundary_index].initial_dds_idx);
+                context.set_display_definition(initial_dds);
+                self.apply_cues(&mut context, boundary_index, target_index);
+                self.last_boundary_index = Some(boundary_index);
+                self.cached_context = Some(context);
+                self.cached_context_index = Some(target_index);
+            }
         }
-
-        let Some(cached_index) = self.cached_context_index else {
-            return;
-        };
-
-        if cached_index >= target_index {
-            return;
-        }
-
-        let mut context = self.cached_context.take().unwrap_or_default();
-        self.apply_cues(&mut context, cached_index + 1, target_index);
-        self.cached_context = Some(context);
-        self.cached_context_index = Some(target_index);
     }
 
     fn apply_cues(&self, context: &mut DvbContext, start_index: usize, end_index: usize) {
@@ -673,7 +598,7 @@ impl DvbComposition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dvb::pes::encode_dv_frame;
+    use crate::dvb::pes::{encode_dv_frame, encode_pes_packet};
     use crate::dvb::segment::{
         END_OF_DISPLAY_SET, OBJECT_DATA, PAGE_COMPOSITION, REGION_COMPOSITION, SYNC_BYTE,
     };
@@ -866,23 +791,6 @@ mod tests {
         assert_eq!(parser.count(), 0);
         assert_eq!(parser.feed(&second), 1);
         assert!(parser.render_at_index(0).is_some());
-    }
-
-    fn build_pes_packet(pts: u64, payload: &[u8]) -> Vec<u8> {
-        let pts_bytes = [
-            0x20 | (((pts >> 30) as u8 & 0x07) << 1) | 1,
-            (pts >> 22) as u8,
-            (((pts >> 15) as u8 & 0x7F) << 1) | 1,
-            (pts >> 7) as u8,
-            ((pts as u8 & 0x7F) << 1) | 1,
-        ];
-        let packet_length = 8usize + payload.len();
-        let mut packet = vec![0x00, 0x00, 0x01, 0xBD];
-        packet.extend_from_slice(&(packet_length as u16).to_be_bytes());
-        packet.extend_from_slice(&[0x80, 0x80, 0x05]);
-        packet.extend_from_slice(&pts_bytes);
-        packet.extend_from_slice(payload);
-        packet
     }
 
     fn assert_frame_eq(actual: &Option<DvbFrame>, expected: &Option<DvbFrame>, label: &str) {
@@ -1160,7 +1068,7 @@ mod tests {
         }
 
         for (idx, split) in [1usize, 2, 3].into_iter().enumerate() {
-            let packet = build_pes_packet((idx as u64 + 1) * 90_000, &valid_payload);
+            let packet = encode_pes_packet((idx as u64 + 1) * 90_000, &valid_payload);
             let mut prefix = vec![0xAAu8; 20];
             prefix.extend_from_slice(&packet[..split]);
             let mut suffix = packet[split..].to_vec();
@@ -1509,7 +1417,7 @@ mod tests {
                 payload.push(0xFF);
 
                 if use_pes {
-                    stream.extend(build_pes_packet(pts_90k, &payload));
+                    stream.extend(encode_pes_packet(pts_90k, &payload));
                 } else {
                     stream.extend(encode_dv_frame(pts_90k as u32, &payload));
                 }
@@ -1781,7 +1689,7 @@ mod tests {
         use crate::dvb::segment::{DISPLAY_DEFINITION, PAGE_STATE_MODE_CHANGE};
 
         let valid_payload = build_simple_display_set();
-        let full_pes = build_pes_packet(90_000, &valid_payload);
+        let full_pes = encode_pes_packet(90_000, &valid_payload);
         for trunc in 0..full_pes.len() {
             let mut p = DvbParser::new();
             assert_eq!(p.parse(&full_pes[..trunc]), 0);
@@ -1869,7 +1777,7 @@ mod tests {
 
     #[test]
     fn bogus_dv_magic_in_noise_does_not_stall_feed() {
-        let valid_pes = build_pes_packet(90_000, &build_simple_display_set());
+        let valid_pes = encode_pes_packet(90_000, &build_simple_display_set());
         let mut parser = DvbParser::new();
 
         let mut bogus = vec![b'D', b'V', 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];

@@ -9,6 +9,30 @@
 //!   - 0x00 0x8N 0xCC = repeat color CC, N times (N in 1-63)
 //!   - 0x00 0xCN 0xNN 0xCC = repeat color CC, N*256+NN times
 
+#[inline(always)]
+fn decode_rle_run(data: &[u8], pos: &mut usize, byte2: u8) -> (usize, u8) {
+    if byte2 & 0xC0 == 0xC0 {
+        let high = (byte2 & 0x3F) as usize;
+        let low = data.get(*pos).copied().unwrap_or(0) as usize;
+        *pos += 1;
+        let color = data.get(*pos).copied().unwrap_or(0);
+        *pos += 1;
+        ((high << 8) | low, color)
+    } else if byte2 & 0x80 != 0 {
+        let count = (byte2 & 0x3F) as usize;
+        let color = data.get(*pos).copied().unwrap_or(0);
+        *pos += 1;
+        (count, color)
+    } else if byte2 & 0x40 != 0 {
+        let high = (byte2 & 0x3F) as usize;
+        let low = data.get(*pos).copied().unwrap_or(0) as usize;
+        *pos += 1;
+        ((high << 8) | low, 0)
+    } else {
+        ((byte2 & 0x3F) as usize, 0)
+    }
+}
+
 /// Decode RLE-encoded data to indexed pixel values (palette indices).
 /// This is optimized for high-frequency subtitle animations where we want to
 /// decode once and apply different palettes quickly.
@@ -42,26 +66,7 @@ pub fn decode_rle_to_indexed(data: &[u8], target: &mut [u8]) -> usize {
             continue;
         }
 
-        let (count, value) = if byte2 & 0xC0 == 0xC0 {
-            let high = (byte2 & 0x3F) as usize;
-            let low = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            let color = data.get(pos).copied().unwrap_or(0);
-            pos += 1;
-            ((high << 8) | low, color)
-        } else if byte2 & 0x80 != 0 {
-            let count = (byte2 & 0x3F) as usize;
-            let color = data.get(pos).copied().unwrap_or(0);
-            pos += 1;
-            (count, color)
-        } else if byte2 & 0x40 != 0 {
-            let high = (byte2 & 0x3F) as usize;
-            let low = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            ((high << 8) | low, 0)
-        } else {
-            ((byte2 & 0x3F) as usize, 0)
-        };
+        let (count, value) = decode_rle_run(data, &mut pos, byte2);
 
         let end = (idx + count).min(target_len);
         if count > 8 {
@@ -90,8 +95,6 @@ pub fn decode_rle_to_rgba(data: &[u8], palette: &[u32], target: &mut [u32]) -> u
     let target_len = target.len();
     let palette_len = palette.len();
 
-    let transparent = if palette_len > 0 { palette[0] } else { 0 };
-
     while pos < len && idx < target_len {
         let byte1 = data[pos];
         pos += 1;
@@ -118,36 +121,8 @@ pub fn decode_rle_to_rgba(data: &[u8], palette: &[u32], target: &mut [u32]) -> u
             continue;
         }
 
-        let (count, color) = if byte2 & 0xC0 == 0xC0 {
-            let high = (byte2 & 0x3F) as usize;
-            let low = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            let color = if color_idx < palette_len {
-                palette[color_idx]
-            } else {
-                0
-            };
-            ((high << 8) | low, color)
-        } else if byte2 & 0x80 != 0 {
-            let count = (byte2 & 0x3F) as usize;
-            let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            let color = if color_idx < palette_len {
-                palette[color_idx]
-            } else {
-                0
-            };
-            (count, color)
-        } else if byte2 & 0x40 != 0 {
-            let high = (byte2 & 0x3F) as usize;
-            let low = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            ((high << 8) | low, transparent)
-        } else {
-            ((byte2 & 0x3F) as usize, transparent)
-        };
+        let (count, color_idx) = decode_rle_run(data, &mut pos, byte2);
+        let color = palette.get(color_idx as usize).copied().unwrap_or(0);
 
         let end = (idx + count).min(target_len);
         if count > 8 {
@@ -233,129 +208,59 @@ pub(crate) fn decode_rle_to_rgba_bytes_inner(
     let target_pixels = target.len() / 4;
     let target = &mut target[..target_pixels * 4];
     let len = data.len();
-    let palette_len = palette.len();
-    let transparent = palette.first().copied().unwrap_or(0);
+
+    let padded_pal;
+    let pal: &[u32; 256] =
+        if let Ok(pal) = <&[u32; 256]>::try_from(&palette[..palette.len().min(256)]) {
+            pal
+        } else {
+            let mut buf = [0u32; 256];
+            buf[..palette.len()].copy_from_slice(palette);
+            padded_pal = buf;
+            &padded_pal
+        };
+    let transparent = pal[0];
 
     let mut idx = 0usize;
     let mut pos = 0usize;
 
-    if let Ok(pal) = <&[u32; 256]>::try_from(&palette[..palette_len.min(256)]) {
-        while pos < len && idx < target_pixels {
-            let byte1 = data[pos];
-            pos += 1;
+    while pos < len && idx < target_pixels {
+        let byte1 = data[pos];
+        pos += 1;
 
-            if byte1 != 0 {
-                let color = pal[byte1 as usize];
-                if target_state == TargetBufferState::Dirty || color != 0 {
-                    let bytes = color.to_le_bytes();
-                    let dst = &mut target[idx * 4..idx * 4 + 4];
-                    dst[0] = bytes[0];
-                    dst[1] = bytes[1];
-                    dst[2] = bytes[2];
-                    dst[3] = bytes[3];
-                }
-                idx += 1;
-                continue;
+        if byte1 != 0 {
+            let color = pal[byte1 as usize];
+            if target_state == TargetBufferState::Dirty || color != 0 {
+                let bytes = color.to_le_bytes();
+                let dst = &mut target[idx * 4..idx * 4 + 4];
+                dst[0] = bytes[0];
+                dst[1] = bytes[1];
+                dst[2] = bytes[2];
+                dst[3] = bytes[3];
             }
-
-            if pos >= len {
-                break;
-            }
-
-            let byte2 = data[pos];
-            pos += 1;
-
-            if byte2 == 0 {
-                continue;
-            }
-
-            let (count, color) = if byte2 & 0xC0 == 0xC0 {
-                let high = (byte2 & 0x3F) as usize;
-                let low = data.get(pos).copied().unwrap_or(0) as usize;
-                pos += 1;
-                let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
-                pos += 1;
-                ((high << 8) | low, pal[color_idx])
-            } else if byte2 & 0x80 != 0 {
-                let count = (byte2 & 0x3F) as usize;
-                let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
-                pos += 1;
-                (count, pal[color_idx])
-            } else if byte2 & 0x40 != 0 {
-                let high = (byte2 & 0x3F) as usize;
-                let low = data.get(pos).copied().unwrap_or(0) as usize;
-                pos += 1;
-                ((high << 8) | low, transparent)
-            } else {
-                ((byte2 & 0x3F) as usize, transparent)
-            };
-
-            let end = idx.saturating_add(count).min(target_pixels);
-            if end > idx && (target_state == TargetBufferState::Dirty || color != 0) {
-                fill_rgba_bytes(&mut target[idx * 4..end * 4], color);
-            }
-            idx = end;
+            idx += 1;
+            continue;
         }
-    } else {
-        while pos < len && idx < target_pixels {
-            let byte1 = data[pos];
-            pos += 1;
 
-            if byte1 != 0 {
-                let color = palette.get(byte1 as usize).copied().unwrap_or(0);
-                if target_state == TargetBufferState::Dirty || color != 0 {
-                    let bytes = color.to_le_bytes();
-                    let dst = &mut target[idx * 4..idx * 4 + 4];
-                    dst[0] = bytes[0];
-                    dst[1] = bytes[1];
-                    dst[2] = bytes[2];
-                    dst[3] = bytes[3];
-                }
-                idx += 1;
-                continue;
-            }
-
-            if pos >= len {
-                break;
-            }
-
-            let byte2 = data[pos];
-            pos += 1;
-
-            if byte2 == 0 {
-                continue;
-            }
-
-            let (count, color) = if byte2 & 0xC0 == 0xC0 {
-                let high = (byte2 & 0x3F) as usize;
-                let low = data.get(pos).copied().unwrap_or(0) as usize;
-                pos += 1;
-                let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
-                pos += 1;
-                (
-                    (high << 8) | low,
-                    palette.get(color_idx).copied().unwrap_or(0),
-                )
-            } else if byte2 & 0x80 != 0 {
-                let count = (byte2 & 0x3F) as usize;
-                let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
-                pos += 1;
-                (count, palette.get(color_idx).copied().unwrap_or(0))
-            } else if byte2 & 0x40 != 0 {
-                let high = (byte2 & 0x3F) as usize;
-                let low = data.get(pos).copied().unwrap_or(0) as usize;
-                pos += 1;
-                ((high << 8) | low, transparent)
-            } else {
-                ((byte2 & 0x3F) as usize, transparent)
-            };
-
-            let end = idx.saturating_add(count).min(target_pixels);
-            if end > idx && (target_state == TargetBufferState::Dirty || color != 0) {
-                fill_rgba_bytes(&mut target[idx * 4..end * 4], color);
-            }
-            idx = end;
+        if pos >= len {
+            break;
         }
+
+        let byte2 = data[pos];
+        pos += 1;
+
+        if byte2 == 0 {
+            continue;
+        }
+
+        let (count, color_idx) = decode_rle_run(data, &mut pos, byte2);
+        let color = pal[color_idx as usize];
+
+        let end = idx.saturating_add(count).min(target_pixels);
+        if end > idx && (target_state == TargetBufferState::Dirty || color != 0) {
+            fill_rgba_bytes(&mut target[idx * 4..end * 4], color);
+        }
+        idx = end;
     }
 
     if target_state == TargetBufferState::PreZeroed && idx < target_pixels && transparent != 0 {
@@ -442,49 +347,67 @@ pub fn apply_palette_cropped_rgba_bytes(
     let mut rgba = vec![0u8; rgba_len];
     let dst_row_bytes = crop_w * 4;
 
-    if palette.len() >= 256 {
-        for row in 0..crop_h {
-            let src_start = (crop_y + row) * stride + crop_x;
-            let src_row = &indexed[src_start..src_start + crop_w];
-            let dst_row = &mut rgba[row * dst_row_bytes..(row + 1) * dst_row_bytes];
-            for (dst_px, &palette_index) in dst_row.chunks_exact_mut(4).zip(src_row.iter()) {
-                dst_px.copy_from_slice(&palette[palette_index as usize].to_le_bytes());
-            }
-        }
-    } else {
-        let palette_len = palette.len();
-        for row in 0..crop_h {
-            let src_start = (crop_y + row) * stride + crop_x;
-            let src_row = &indexed[src_start..src_start + crop_w];
-            let dst_row = &mut rgba[row * dst_row_bytes..(row + 1) * dst_row_bytes];
-            for (dst_px, &palette_index) in dst_row.chunks_exact_mut(4).zip(src_row.iter()) {
-                let color = if (palette_index as usize) < palette_len {
-                    palette[palette_index as usize]
-                } else {
-                    0
-                };
-                dst_px.copy_from_slice(&color.to_le_bytes());
-            }
-        }
+    for row in 0..crop_h {
+        let src_start = (crop_y + row) * stride + crop_x;
+        let src_row = &indexed[src_start..src_start + crop_w];
+        let dst_row = &mut rgba[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+        apply_palette_rgba_bytes(src_row, palette, dst_row);
     }
 
     rgba
 }
 
+#[derive(Clone, Copy)]
+struct ClipRect {
+    x0: usize,
+    y0: usize,
+    x1_excl: usize,
+    y1_excl: usize,
+}
+
+#[derive(Clone, Copy)]
+struct OpaqueBounds {
+    min_x: usize,
+    min_y: usize,
+    max_x: usize,
+    max_y: usize,
+}
+
+impl OpaqueBounds {
+    #[inline(always)]
+    fn empty() -> Self {
+        Self {
+            min_x: usize::MAX,
+            min_y: usize::MAX,
+            max_x: 0,
+            max_y: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn include(&mut self, x0: usize, x1: usize, y0: usize, y1: usize) {
+        if x0 < self.min_x {
+            self.min_x = x0;
+        }
+        if x1 > self.max_x {
+            self.max_x = x1;
+        }
+        if y0 < self.min_y {
+            self.min_y = y0;
+        }
+        if y1 > self.max_y {
+            self.max_y = y1;
+        }
+    }
+}
+
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn record_opaque_span(
     run_start: usize,
     run_end: usize,
     width: usize,
-    clip_x0: usize,
-    clip_y0: usize,
-    clip_x1_excl: usize,
-    clip_y1_excl: usize,
-    min_x: &mut usize,
-    min_y: &mut usize,
-    max_x: &mut usize,
-    max_y: &mut usize,
+    clip: ClipRect,
+    bounds: &mut OpaqueBounds,
 ) {
     if run_start >= run_end {
         return;
@@ -492,84 +415,40 @@ fn record_opaque_span(
     let last = run_end - 1;
     let y0 = run_start / width;
     let y1 = last / width;
-    if y1 < clip_y0 || y0 >= clip_y1_excl {
+    if y1 < clip.y0 || y0 >= clip.y1_excl {
         return;
     }
 
     if y0 == y1 {
-        let x0 = (run_start - y0 * width).max(clip_x0);
-        let x1 = (last - y0 * width).min(clip_x1_excl - 1);
+        let x0 = (run_start - y0 * width).max(clip.x0);
+        let x1 = (last - y0 * width).min(clip.x1_excl - 1);
         if x0 <= x1 {
-            if x0 < *min_x {
-                *min_x = x0;
-            }
-            if x1 > *max_x {
-                *max_x = x1;
-            }
-            if y0 < *min_y {
-                *min_y = y0;
-            }
-            if y0 > *max_y {
-                *max_y = y0;
-            }
+            bounds.include(x0, x1, y0, y0);
         }
         return;
     }
 
-    if y0 >= clip_y0 && y0 < clip_y1_excl {
-        let x0 = (run_start - y0 * width).max(clip_x0);
-        let x1 = clip_x1_excl - 1;
+    if y0 >= clip.y0 && y0 < clip.y1_excl {
+        let x0 = (run_start - y0 * width).max(clip.x0);
+        let x1 = clip.x1_excl - 1;
         if x0 <= x1 {
-            if x0 < *min_x {
-                *min_x = x0;
-            }
-            if x1 > *max_x {
-                *max_x = x1;
-            }
-            if y0 < *min_y {
-                *min_y = y0;
-            }
-            if y0 > *max_y {
-                *max_y = y0;
-            }
+            bounds.include(x0, x1, y0, y0);
         }
     }
 
     if y1 > y0 + 1 {
-        let mid_start = (y0 + 1).max(clip_y0);
-        let mid_end = (y1 - 1).min(clip_y1_excl - 1);
+        let mid_start = (y0 + 1).max(clip.y0);
+        let mid_end = (y1 - 1).min(clip.y1_excl - 1);
         if mid_start <= mid_end {
-            if clip_x0 < *min_x {
-                *min_x = clip_x0;
-            }
-            if clip_x1_excl - 1 > *max_x {
-                *max_x = clip_x1_excl - 1;
-            }
-            if mid_start < *min_y {
-                *min_y = mid_start;
-            }
-            if mid_end > *max_y {
-                *max_y = mid_end;
-            }
+            bounds.include(clip.x0, clip.x1_excl - 1, mid_start, mid_end);
         }
     }
 
-    if y1 >= clip_y0 && y1 < clip_y1_excl {
-        let x0 = clip_x0;
-        let x1 = (last - y1 * width).min(clip_x1_excl - 1);
+    if y1 >= clip.y0 && y1 < clip.y1_excl {
+        let x0 = clip.x0;
+        let x1 = (last - y1 * width).min(clip.x1_excl - 1);
         if x0 <= x1 {
-            if x0 < *min_x {
-                *min_x = x0;
-            }
-            if x1 > *max_x {
-                *max_x = x1;
-            }
-            if y1 < *min_y {
-                *min_y = y1;
-            }
-            if y1 > *max_y {
-                *max_y = y1;
-            }
+            bounds.include(x0, x1, y1, y1);
         }
     }
 }
@@ -596,7 +475,7 @@ pub fn scan_rle_opaque_bounds(
     }
     let total_pixels = w.checked_mul(h)?;
 
-    let (clip_x0, clip_y0, clip_x1_excl, clip_y1_excl) = match clip {
+    let clip = match clip {
         Some((cx, cy, cw, ch)) => {
             let cx = cx as usize;
             let cy = cy as usize;
@@ -605,23 +484,22 @@ pub fn scan_rle_opaque_bounds(
             if cx >= w || cy >= h || cw == 0 || ch == 0 {
                 return None;
             }
-            (
-                cx,
-                cy,
-                cx.saturating_add(cw).min(w),
-                cy.saturating_add(ch).min(h),
-            )
+            ClipRect {
+                x0: cx,
+                y0: cy,
+                x1_excl: cx.saturating_add(cw).min(w),
+                y1_excl: cy.saturating_add(ch).min(h),
+            }
         }
-        None => (0, 0, w, h),
+        None => ClipRect {
+            x0: 0,
+            y0: 0,
+            x1_excl: w,
+            y1_excl: h,
+        },
     };
-    if clip_x0 >= clip_x1_excl || clip_y0 >= clip_y1_excl {
-        return None;
-    }
 
-    let mut min_x = usize::MAX;
-    let mut min_y = usize::MAX;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
+    let mut bounds = OpaqueBounds::empty();
 
     let mut idx = 0usize;
     let mut pos = 0usize;
@@ -634,21 +512,10 @@ pub fn scan_rle_opaque_bounds(
         if byte1 != 0 {
             if palette_alpha_nonzero[byte1 as usize] {
                 let y = idx / w;
-                if y >= clip_y0 && y < clip_y1_excl {
+                if y >= clip.y0 && y < clip.y1_excl {
                     let x = idx - y * w;
-                    if x >= clip_x0 && x < clip_x1_excl {
-                        if x < min_x {
-                            min_x = x;
-                        }
-                        if x > max_x {
-                            max_x = x;
-                        }
-                        if y < min_y {
-                            min_y = y;
-                        }
-                        if y > max_y {
-                            max_y = y;
-                        }
+                    if x >= clip.x0 && x < clip.x1_excl {
+                        bounds.include(x, x, y, y);
                     }
                 }
             }
@@ -667,26 +534,7 @@ pub fn scan_rle_opaque_bounds(
             continue;
         }
 
-        let (count, color) = if byte2 & 0xC0 == 0xC0 {
-            let high = (byte2 & 0x3F) as usize;
-            let low = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            let color = data.get(pos).copied().unwrap_or(0);
-            pos += 1;
-            ((high << 8) | low, color)
-        } else if byte2 & 0x80 != 0 {
-            let count = (byte2 & 0x3F) as usize;
-            let color = data.get(pos).copied().unwrap_or(0);
-            pos += 1;
-            (count, color)
-        } else if byte2 & 0x40 != 0 {
-            let high = (byte2 & 0x3F) as usize;
-            let low = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            ((high << 8) | low, 0u8)
-        } else {
-            ((byte2 & 0x3F) as usize, 0u8)
-        };
+        let (count, color) = decode_rle_run(data, &mut pos, byte2);
 
         if count == 0 {
             continue;
@@ -694,48 +542,24 @@ pub fn scan_rle_opaque_bounds(
 
         let end = idx.saturating_add(count).min(total_pixels);
         if palette_alpha_nonzero[color as usize] {
-            record_opaque_span(
-                idx,
-                end,
-                w,
-                clip_x0,
-                clip_y0,
-                clip_x1_excl,
-                clip_y1_excl,
-                &mut min_x,
-                &mut min_y,
-                &mut max_x,
-                &mut max_y,
-            );
+            record_opaque_span(idx, end, w, clip, &mut bounds);
         }
         idx = end;
     }
 
     if idx < total_pixels && palette_alpha_nonzero[0] {
-        record_opaque_span(
-            idx,
-            total_pixels,
-            w,
-            clip_x0,
-            clip_y0,
-            clip_x1_excl,
-            clip_y1_excl,
-            &mut min_x,
-            &mut min_y,
-            &mut max_x,
-            &mut max_y,
-        );
+        record_opaque_span(idx, total_pixels, w, clip, &mut bounds);
     }
 
-    if min_x == usize::MAX {
+    if bounds.min_x == usize::MAX {
         return None;
     }
 
     Some((
-        min_x as u16,
-        min_y as u16,
-        (max_x - min_x + 1) as u16,
-        (max_y - min_y + 1) as u16,
+        bounds.min_x as u16,
+        bounds.min_y as u16,
+        (bounds.max_x - bounds.min_x + 1) as u16,
+        (bounds.max_y - bounds.min_y + 1) as u16,
     ))
 }
 
@@ -829,36 +653,8 @@ pub fn decode_rle_cropped_to_rgba(
             continue;
         }
 
-        let (count, color) = if byte2 & 0xC0 == 0xC0 {
-            let high = (byte2 & 0x3F) as usize;
-            let low = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            let color = if color_idx < palette_len {
-                palette[color_idx]
-            } else {
-                0
-            };
-            ((high << 8) | low, color)
-        } else if byte2 & 0x80 != 0 {
-            let count = (byte2 & 0x3F) as usize;
-            let color_idx = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            let color = if color_idx < palette_len {
-                palette[color_idx]
-            } else {
-                0
-            };
-            (count, color)
-        } else if byte2 & 0x40 != 0 {
-            let high = (byte2 & 0x3F) as usize;
-            let low = data.get(pos).copied().unwrap_or(0) as usize;
-            pos += 1;
-            ((high << 8) | low, transparent_rgba)
-        } else {
-            ((byte2 & 0x3F) as usize, transparent_rgba)
-        };
+        let (count, color_idx) = decode_rle_run(data, &mut pos, byte2);
+        let color = palette.get(color_idx as usize).copied().unwrap_or(0);
 
         if count == 0 {
             continue;

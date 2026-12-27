@@ -6,7 +6,6 @@ import type {
   DvbEncodeOptions,
   DvbFraming,
   EncodeCueInput,
-  EncodeIndexedRegionInput,
   EncodeProgressEvent,
   EncodeRegionInput,
   MksEncodeOptions,
@@ -323,9 +322,7 @@ function isImageDataLike(source: BitmapSource): source is ImageData {
     source !== null &&
     'data' in source &&
     'width' in source &&
-    'height' in source &&
-    !(source instanceof Uint8Array) &&
-    !(source instanceof Uint8ClampedArray)
+    'height' in source
   )
 }
 
@@ -380,13 +377,9 @@ export function normalizeBitmapSource(
   throw new Error('Unsupported BitmapSource')
 }
 
-function isIndexedRegion(region: EncodeRegionInput): region is EncodeIndexedRegionInput {
-  return 'indices' in region
-}
-
 /** Normalize an `EncodeRegionInput` (RGBA, ImageData, Canvas, or Indexed) into wire-ready buffers. */
 export function normalizeRegionInput(region: EncodeRegionInput): NormalizedRegion {
-  if (isIndexedRegion(region)) {
+  if ('indices' in region) {
     return {
       kind: 'indexed',
       x: Math.max(0, Math.round(region.x)),

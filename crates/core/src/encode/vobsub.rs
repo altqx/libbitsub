@@ -10,8 +10,8 @@ use std::fmt::Write;
 
 use super::{
     ColconBand, DitherMode, EncodeCue, EncodeError, EncodeRegion, PixelBuffer, TimelineMode,
-    build_global_vobsub_palette_iter, composite_regions_to_rgba, flatten_timeline_cow,
-    flatten_timeline_owned, quantize_vobsub_cue,
+    VobSubQuantizedCue, build_global_vobsub_palette_iter, composite_regions_to_rgba,
+    encode_pes_pts, flatten_timeline_cow, flatten_timeline_owned, quantize_vobsub_cue,
 };
 
 /// Default maximum SPU payload size (`u16::MAX - 9 = 65,526` bytes) for safe
@@ -193,7 +193,6 @@ fn encode_normalized_vobsub_cues<'a>(
         let Some((x, y, width, height, rgba)) = (if cue.regions.len() == 1 {
             prepare_single_region_bitmap(
                 &cue.regions[0],
-                options.screen_width,
                 options.screen_height,
                 options.even_height,
             )?
@@ -224,23 +223,11 @@ fn encode_normalized_vobsub_cues<'a>(
             options.allow_chg_colcon,
         );
 
-        let colcon_bands = if options.allow_chg_colcon {
-            quantized.colcon_bands.as_slice()
-        } else {
-            &[]
-        };
-
         let spu = build_spu_packet(
-            x,
-            y,
-            width,
-            height,
+            (x, y, width, height),
             duration_ms,
             cue.forced,
-            &quantized.indices,
-            quantized.color_indices,
-            quantized.alpha_values,
-            colcon_bands,
+            &quantized,
             options.max_spu_bytes,
         )?;
 
@@ -293,34 +280,52 @@ fn validate_options(options: &VobSubEncodeOptions) -> Result<(), EncodeError> {
     Ok(())
 }
 
+fn resolve_even_height(
+    y: &mut u16,
+    height: &mut u16,
+    width: u16,
+    screen_height: u16,
+    even_height: bool,
+) -> Result<bool, EncodeError> {
+    if !even_height || (*height & 1) == 0 {
+        return Ok(false);
+    }
+    if (*y as u32) + (*height as u32) < screen_height as u32 {
+        *height += 1;
+        Ok(false)
+    } else if *y > 0 {
+        *y -= 1;
+        *height += 1;
+        Ok(true)
+    } else if screen_height < 2 {
+        Err(EncodeError::InvalidDimensions {
+            width,
+            height: screen_height,
+            reason: "even_height requires screen_height >= 2".to_string(),
+        })
+    } else {
+        Ok(false)
+    }
+}
+
 fn prepare_single_region_bitmap(
     region: &EncodeRegion,
-    screen_width: u16,
     screen_height: u16,
     even_height: bool,
 ) -> Result<Option<(u16, u16, u16, u16, Cow<'_, [u8]>)>, EncodeError> {
     let w = region.width as usize;
     let h = region.height as usize;
-    if w == 0 || h == 0 {
-        return Ok(None);
-    }
 
-    let eff_w = w.min((screen_width as usize).saturating_sub(region.x as usize));
-    let eff_h = h.min((screen_height as usize).saturating_sub(region.y as usize));
-    if eff_w == 0 || eff_h == 0 {
-        return Ok(None);
-    }
-
-    let mut min_x = eff_w;
-    let mut min_y = eff_h;
+    let mut min_x = w;
+    let mut min_y = h;
     let mut max_x = 0usize;
     let mut max_y = 0usize;
 
     match &region.pixels {
         PixelBuffer::Rgba(buf) => {
-            for y in 0..eff_h {
-                let row = &buf[y * w * 4..(y * w + eff_w) * 4];
-                for x in 0..eff_w {
+            for y in 0..h {
+                let row = &buf[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
                     if row[x * 4 + 3] != 0 {
                         min_x = min_x.min(x);
                         min_y = min_y.min(y);
@@ -331,8 +336,8 @@ fn prepare_single_region_bitmap(
             }
         }
         PixelBuffer::Indexed { indices, palette } => {
-            for y in 0..eff_h {
-                let row = &indices[y * w..y * w + eff_w];
+            for y in 0..h {
+                let row = &indices[y * w..(y + 1) * w];
                 for (x, &idx) in row.iter().enumerate() {
                     if palette.get(idx as usize).is_some_and(|c| c[3] != 0) {
                         min_x = min_x.min(x);
@@ -351,27 +356,10 @@ fn prepare_single_region_bitmap(
 
     let new_w = (max_x - min_x + 1) as u16;
     let new_h = (max_y - min_y + 1) as u16;
-    let x = (region.x + min_x as u16).min(4095);
+    let x = region.x + min_x as u16;
     let mut y = region.y + min_y as u16;
     let mut height = new_h;
-    let mut pad_top = false;
-
-    if even_height && (height == 1 || height % 2 == 1) {
-        if (y as u32) + (height as u32) < screen_height as u32 {
-            height += 1;
-        } else if y > 0 {
-            pad_top = true;
-            y -= 1;
-            height += 1;
-        } else if screen_height < 2 {
-            return Err(EncodeError::InvalidDimensions {
-                width: new_w,
-                height: screen_height,
-                reason: "even_height requires screen_height >= 2".to_string(),
-            });
-        }
-    }
-    y = y.min(4095);
+    let pad_top = resolve_even_height(&mut y, &mut height, new_w, screen_height, even_height)?;
 
     if let PixelBuffer::Rgba(buf) = &region.pixels {
         if min_x == 0
@@ -379,7 +367,6 @@ fn prepare_single_region_bitmap(
             && new_w == region.width
             && new_h == region.height
             && height == new_h
-            && !pad_top
         {
             return Ok(Some((x, y, new_w, height, Cow::Borrowed(buf.as_slice()))));
         }
@@ -420,7 +407,7 @@ fn prepare_cue_bitmap(
     screen_height: u16,
     even_height: bool,
 ) -> Result<(u16, u16, u16, u16, Cow<'static, [u8]>), EncodeError> {
-    let mut x = region.x;
+    let x = region.x;
     let mut y = region.y;
     let width = region.width;
     let mut height = region.height;
@@ -429,28 +416,19 @@ fn prepare_cue_bitmap(
         other => other.to_rgba(),
     };
 
-    if even_height && (height == 1 || height % 2 == 1) {
+    let orig_height = height;
+    let pad_top = resolve_even_height(&mut y, &mut height, width, screen_height, even_height)?;
+    if height != orig_height {
         let row_bytes = width as usize * 4;
-        if (y as u32) + (height as u32) < screen_height as u32 {
-            rgba.resize(rgba.len() + row_bytes, 0);
-            height += 1;
-        } else if y > 0 {
+        if pad_top {
             let mut padded = vec![0u8; row_bytes + rgba.len()];
             padded[row_bytes..].copy_from_slice(&rgba);
             rgba = padded;
-            y -= 1;
-            height += 1;
-        } else if screen_height < 2 {
-            return Err(EncodeError::InvalidDimensions {
-                width,
-                height: screen_height,
-                reason: "even_height requires screen_height >= 2".to_string(),
-            });
+        } else {
+            rgba.resize(rgba.len() + row_bytes, 0);
         }
     }
 
-    x = x.min(4095);
-    y = y.min(4095);
     Ok((x, y, width, height, Cow::Owned(rgba)))
 }
 
@@ -532,22 +510,18 @@ pub fn encode_vobsub_rle_field(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_spu_packet(
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
+    (x, y, width, height): (u16, u16, u16, u16),
     duration_ms: u32,
     forced: bool,
-    indices: &[u8],
-    color_indices: [u8; 4],
-    alpha_values: [u8; 4],
-    colcon_bands: &[ColconBand],
+    quantized: &VobSubQuantizedCue,
     max_spu_bytes: usize,
 ) -> Result<Vec<u8>, EncodeError> {
-    let even_field = encode_vobsub_rle_field(indices, width as usize, height as usize, 0);
-    let odd_field = encode_vobsub_rle_field(indices, width as usize, height as usize, 1);
+    let color_indices = quantized.color_indices;
+    let alpha_values = quantized.alpha_values;
+    let even_field =
+        encode_vobsub_rle_field(&quantized.indices, width as usize, height as usize, 0);
+    let odd_field = encode_vobsub_rle_field(&quantized.indices, width as usize, height as usize, 1);
 
     let top_field_offset = 4usize;
     let bottom_field_offset = top_field_offset + even_field.len();
@@ -578,7 +552,7 @@ fn build_spu_packet(
     dcsq1_cmds.push((((y1 & 0x0F) << 4) | ((y2 >> 8) & 0x0F)) as u8);
     dcsq1_cmds.push((y2 & 0xFF) as u8);
 
-    if bottom_field_offset > u16::MAX as usize || dcsq1_offset > u16::MAX as usize {
+    if dcsq1_offset > u16::MAX as usize {
         return Err(EncodeError::PayloadTooLarge {
             format: "VobSub SPU",
             size: dcsq1_offset + 28,
@@ -594,8 +568,8 @@ fn build_spu_packet(
     // display start, coordinates, base palette, and field offsets.
     dcsq1_cmds.push(if forced { 0x00 } else { 0x01 });
 
-    if !colcon_bands.is_empty() {
-        append_chg_colcon(&mut dcsq1_cmds, x, y, colcon_bands);
+    if !quantized.colcon_bands.is_empty() {
+        append_chg_colcon(&mut dcsq1_cmds, x, y, &quantized.colcon_bands);
     }
 
     dcsq1_cmds.push(0xFF);
@@ -603,7 +577,7 @@ fn build_spu_packet(
     let dcsq2_offset = dcsq1_offset + 4 + dcsq1_cmds.len();
     let total_spu_size = dcsq2_offset + 6;
 
-    if total_spu_size > max_spu_bytes || total_spu_size > u16::MAX as usize {
+    if total_spu_size > max_spu_bytes {
         return Err(EncodeError::PayloadTooLarge {
             format: "VobSub SPU",
             size: total_spu_size,
@@ -686,9 +660,6 @@ fn mux_raw_track_to_vobsub(raw: &RawVobSubTrack, track_index: u8) -> EncodedVobS
 
     idx.push_str("# VobSub index file, v7 (do not modify this line!)\n\n");
     idx.push_str(&raw.codec_private);
-    if !idx.ends_with('\n') {
-        idx.push('\n');
-    }
     let _ = writeln!(idx, "langidx: {track_index}\n");
     let _ = writeln!(
         idx,
@@ -717,7 +688,7 @@ fn mux_raw_track_to_vobsub(raw: &RawVobSubTrack, track_index: u8) -> EncodedVobS
 }
 
 fn append_spu_as_mpeg2_sectors(out: &mut Vec<u8>, start_ms: u32, substream_id: u8, spu: &[u8]) {
-    let pts_bytes = encode_pts_90k(start_ms as u64 * 90);
+    let pts_bytes = encode_pes_pts(start_ms as u64 * 90);
     let mut offset = 0usize;
     let mut is_first = true;
 
@@ -725,59 +696,35 @@ fn append_spu_as_mpeg2_sectors(out: &mut Vec<u8>, start_ms: u32, substream_id: u
         let sector_start = out.len();
         out.extend_from_slice(&MPEG2_PACK_HEADER);
 
+        let pts_len = if is_first { 5 } else { 0 };
+        let base_overhead = 24 + pts_len;
+        let max_chunk = SUB_SECTOR_SIZE - base_overhead;
+        let chunk_len = (spu.len() - offset).min(max_chunk);
+        let rem = SUB_SECTOR_SIZE - (base_overhead + chunk_len);
+        let stuffing = if (1..=5).contains(&rem) { rem } else { 0 };
+
+        let pes_header_data_len = pts_len + stuffing;
+        let pes_length = 3 + pes_header_data_len + 1 + chunk_len;
+
+        out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBD]);
+        out.extend_from_slice(&(pes_length as u16).to_be_bytes());
+        out.push(0x81);
+        out.push(if is_first { 0x80 } else { 0x00 });
+        out.push(pes_header_data_len as u8);
         if is_first {
-            const FIRST_BASE_OVERHEAD: usize = 29;
-            let max_chunk = SUB_SECTOR_SIZE - FIRST_BASE_OVERHEAD;
-            let chunk_len = (spu.len() - offset).min(max_chunk);
-            let rem = SUB_SECTOR_SIZE - (FIRST_BASE_OVERHEAD + chunk_len);
-            let stuffing = if (1..=5).contains(&rem) { rem } else { 0 };
-
-            let pes_header_data_len = 5 + stuffing;
-            let pes_length = 3 + pes_header_data_len + 1 + chunk_len;
-
-            out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBD]);
-            out.extend_from_slice(&(pes_length as u16).to_be_bytes());
-            out.push(0x81);
-            out.push(0x80);
-            out.push(pes_header_data_len as u8);
             out.extend_from_slice(&pts_bytes);
-            for _ in 0..stuffing {
-                out.push(0xFF);
-            }
-            out.push(substream_id);
-            out.extend_from_slice(&spu[offset..offset + chunk_len]);
-            offset += chunk_len;
-
-            if rem >= 6 {
-                append_padding_stream(out, rem);
-            }
-            is_first = false;
-        } else {
-            const CONT_BASE_OVERHEAD: usize = 24;
-            let max_chunk = SUB_SECTOR_SIZE - CONT_BASE_OVERHEAD;
-            let chunk_len = (spu.len() - offset).min(max_chunk);
-            let rem = SUB_SECTOR_SIZE - (CONT_BASE_OVERHEAD + chunk_len);
-            let stuffing = if (1..=5).contains(&rem) { rem } else { 0 };
-
-            let pes_header_data_len = stuffing;
-            let pes_length = 3 + pes_header_data_len + 1 + chunk_len;
-
-            out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBD]);
-            out.extend_from_slice(&(pes_length as u16).to_be_bytes());
-            out.push(0x81);
-            out.push(0x00);
-            out.push(pes_header_data_len as u8);
-            for _ in 0..stuffing {
-                out.push(0xFF);
-            }
-            out.push(substream_id);
-            out.extend_from_slice(&spu[offset..offset + chunk_len]);
-            offset += chunk_len;
-
-            if rem >= 6 {
-                append_padding_stream(out, rem);
-            }
         }
+        for _ in 0..stuffing {
+            out.push(0xFF);
+        }
+        out.push(substream_id);
+        out.extend_from_slice(&spu[offset..offset + chunk_len]);
+        offset += chunk_len;
+
+        if rem >= 6 {
+            append_padding_stream(out, rem);
+        }
+        is_first = false;
 
         debug_assert_eq!(out.len() - sector_start, SUB_SECTOR_SIZE);
     }
@@ -790,18 +737,6 @@ fn append_padding_stream(out: &mut Vec<u8>, total_bytes: usize) {
     out.extend_from_slice(&[0x00, 0x00, 0x01, 0xBE]);
     out.extend_from_slice(&(pad_len as u16).to_be_bytes());
     out.resize(out.len() + pad_len, 0xFF);
-}
-
-#[inline]
-fn encode_pts_90k(pts_90k: u64) -> [u8; 5] {
-    let pts = pts_90k & 0x1_FFFF_FFFF;
-    [
-        ((((pts >> 30) & 0x07) << 1) as u8) | 0x21,
-        ((pts >> 22) & 0xFF) as u8,
-        ((((pts >> 15) & 0x7F) << 1) as u8) | 0x01,
-        ((pts >> 7) & 0xFF) as u8,
-        (((pts & 0x7F) << 1) as u8) | 0x01,
-    ]
 }
 
 /// Format stripped v7 `.idx` header suitable for Matroska `S_VOBSUB` `CodecPrivate`.
@@ -860,9 +795,6 @@ fn normalize_track_language(lang: &str) -> String {
 
 fn normalize_idx_language(lang: &str) -> String {
     let trimmed = lang.trim().to_ascii_lowercase();
-    if trimmed == "--" {
-        return "--".to_string();
-    }
     let primary = trimmed.split(['-', '_']).next().unwrap_or("");
     if primary.len() == 2 && primary.bytes().all(|b| b.is_ascii_alphabetic()) {
         return primary.to_string();
@@ -953,17 +885,9 @@ fn normalize_idx_language(lang: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::EncodeRegion;
+    use crate::encode::{EncodeRegion, solid_rgba};
     use crate::vobsub::VobSubParser;
     use std::collections::HashSet;
-
-    fn solid_rgba(w: u16, h: u16, color: [u8; 4]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-        for _ in 0..(w as usize * h as usize) {
-            out.extend_from_slice(&color);
-        }
-        out
-    }
 
     #[test]
     fn roundtrip_single_and_multi_cue_vobsub_exact_pixels() {
@@ -1337,7 +1261,7 @@ mod tests {
     fn single_region_zero_copy_and_trimmed_paths_roundtrip_exact() {
         let tight_rgba = solid_rgba(24, 8, [255, 255, 255, 255]);
         let tight_region = EncodeRegion::from_rgba(40, 300, 24, 8, tight_rgba.clone());
-        let (_, _, w, h, borrowed) = prepare_single_region_bitmap(&tight_region, 720, 480, true)
+        let (_, _, w, h, borrowed) = prepare_single_region_bitmap(&tight_region, 480, true)
             .unwrap()
             .unwrap();
         assert_eq!((w, h), (24, 8));

@@ -1,12 +1,11 @@
-import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
+import { beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { encodeDvb, encodePgs, initEncodeWasm, transcodeSubtitles } from '../encode/index'
+import { ensureImageDataPolyfill } from './compatibility/imagedata-polyfill'
 import { DvbParser, PgsParser, UnifiedSubtitleParser, VobSubParserLowLevel, openSubtitles } from './parsers'
 import { initWasm } from './wasm'
-
-const originalImageData = globalThis.ImageData
 
 const testfilesDir = join(import.meta.dir, '..', 'testfiles')
 const vobIdx = readFileSync(join(testfilesDir, 'vobsub.idx'), 'utf8')
@@ -15,17 +14,6 @@ const vobMks = new Uint8Array(readFileSync(join(testfilesDir, 'vobsub.mks')))
 
 let pgsBytes: Uint8Array
 let dvbBytes: Uint8Array
-
-function makeSolidRgba(w: number, h: number, r: number, g: number, b: number, a: number): Uint8Array {
-  const out = new Uint8Array(w * h * 4)
-  for (let i = 0; i < out.length; i += 4) {
-    out[i] = r
-    out[i + 1] = g
-    out[i + 2] = b
-    out[i + 3] = a
-  }
-  return out
-}
 
 function pgsEndDisplaySet(pts90k: number): Uint8Array {
   return new Uint8Array([
@@ -67,50 +55,44 @@ function dvbClearCue(pts90k: number): Uint8Array {
 }
 
 beforeAll(async () => {
-  if (typeof globalThis.ImageData === 'undefined') {
-    globalThis.ImageData = class ImageData {
-      data: Uint8ClampedArray
-      width: number
-      height: number
-      colorSpace = 'srgb' as const
-      constructor(dataOrWidth: Uint8ClampedArray | number, widthOrHeight: number, height?: number) {
-        if (typeof dataOrWidth === 'number') {
-          this.width = dataOrWidth
-          this.height = widthOrHeight
-          this.data = new Uint8ClampedArray(this.width * this.height * 4)
-        } else {
-          this.data = dataOrWidth
-          this.width = widthOrHeight
-          this.height = height ?? dataOrWidth.length / (widthOrHeight * 4)
-        }
-      }
-    } as unknown as typeof ImageData
-  }
+  ensureImageDataPolyfill()
 
   await initWasm()
   await initEncodeWasm()
 
-  const rgba1 = makeSolidRgba(32, 16, 255, 255, 255, 255)
-  const rgba2 = makeSolidRgba(40, 20, 255, 220, 100, 255)
+  const region1 = {
+    width: 32,
+    height: 16,
+    indices: new Uint8Array(32 * 16).fill(1),
+    palette: [
+      [0, 0, 0, 0],
+      [255, 255, 255, 255]
+    ] as const
+  }
+  const region2 = {
+    width: 40,
+    height: 20,
+    indices: new Uint8Array(40 * 20).fill(1),
+    palette: [
+      [0, 0, 0, 0],
+      [255, 220, 100, 255]
+    ] as const
+  }
   pgsBytes = await encodePgs(
     [
-      { startMs: 1000, endMs: 3000, regions: [{ x: 100, y: 400, width: 32, height: 16, rgba: rgba1 }] },
-      { startMs: 4000, endMs: 6000, regions: [{ x: 120, y: 410, width: 40, height: 20, rgba: rgba2 }] }
+      { startMs: 1000, endMs: 3000, regions: [{ x: 100, y: 400, ...region1 }] },
+      { startMs: 4000, endMs: 6000, regions: [{ x: 120, y: 410, ...region2 }] }
     ],
     { screenWidth: 1280, screenHeight: 720 }
   )
 
   dvbBytes = await encodeDvb(
     [
-      { startMs: 1000, endMs: 3000, regions: [{ x: 80, y: 300, width: 32, height: 16, rgba: rgba1 }] },
-      { startMs: 4000, endMs: 6000, regions: [{ x: 96, y: 320, width: 40, height: 20, rgba: rgba2 }] }
+      { startMs: 1000, endMs: 3000, regions: [{ x: 80, y: 300, ...region1 }] },
+      { startMs: 4000, endMs: 6000, regions: [{ x: 96, y: 320, ...region2 }] }
     ],
     { screenWidth: 1280, screenHeight: 720, framing: 'dv' }
   )
-})
-
-afterAll(() => {
-  globalThis.ImageData = originalImageData
 })
 
 describe('Parser bounded LRU frame cache & fast interval lookup', () => {
@@ -179,83 +161,74 @@ describe('Parser bounded LRU frame cache & fast interval lookup', () => {
     }
   })
 
-  test('PgsParser caches frames and invalidates on load, feed, finishFeed, reset, clearCache', () => {
-    const parser = new PgsParser()
-    try {
-      parser.load(pgsBytes)
-      const inner = (
-        parser as unknown as { parser: { renderAtIndex: () => unknown; findIndexAtTimestamp: () => number } }
-      ).parser
-      const renderSpy = spyOn(inner, 'renderAtIndex')
-      const findSpy = spyOn(inner, 'findIndexAtTimestamp')
-
-      const f1 = parser.renderAtTimestamp(1.5)
-      expect(f1).toBeDefined()
-      for (let i = 0; i < 30; i += 1) {
-        expect(parser.renderAtTimestamp(1.5 + i * 0.01)).toBe(f1)
-      }
-      expect(renderSpy).toHaveBeenCalledTimes(1)
-      expect(findSpy).toHaveBeenCalledTimes(1)
-
-      parser.clearCache()
-      expect(parser.renderAtIndex(0)).not.toBe(f1)
-      expect(renderSpy).toHaveBeenCalledTimes(2)
-
-      parser.reset()
-      expect(parser.count).toBe(0)
-      expect(parser.renderAtIndex(0)).toBeUndefined()
-
-      parser.feed(pgsBytes)
-      const fFeed = parser.renderAtIndex(0)
-      expect(fFeed).toBeDefined()
-      parser.feed(pgsEndDisplaySet(900_000))
-      expect(parser.renderAtIndex(0)).not.toBe(fFeed)
-
-      const fBeforeFinish = parser.renderAtIndex(0)
-      parser.finishFeed()
-      expect(parser.renderAtIndex(0)).not.toBe(fBeforeFinish)
-    } finally {
-      parser.dispose()
+  for (const { name, create, getBytes, makeClearPacket } of [
+    {
+      name: 'PgsParser',
+      create: () => new PgsParser(),
+      getBytes: () => pgsBytes,
+      makeClearPacket: () => pgsEndDisplaySet(900_000)
+    },
+    {
+      name: 'DvbParser',
+      create: () => new DvbParser(),
+      getBytes: () => dvbBytes,
+      makeClearPacket: () => dvbClearCue(900_000)
     }
-  })
+  ]) {
+    test(`${name} caches frames and invalidates on load, feed, finishFeed, reset, clearCache`, () => {
+      const parser = create()
+      const bytes = getBytes()
+      try {
+        parser.load(bytes)
+        const inner = (
+          parser as unknown as { parser: { renderAtIndex: () => unknown; findIndexAtTimestamp: () => number } }
+        ).parser
+        const renderSpy = spyOn(inner, 'renderAtIndex')
+        const findSpy = spyOn(inner, 'findIndexAtTimestamp')
 
-  test('DvbParser caches frames and invalidates on load, feed, finishFeed, reset, clearCache', () => {
-    const parser = new DvbParser()
-    try {
-      parser.load(dvbBytes)
-      const inner = (
-        parser as unknown as { parser: { renderAtIndex: () => unknown; findIndexAtTimestamp: () => number } }
-      ).parser
-      const renderSpy = spyOn(inner, 'renderAtIndex')
-      const findSpy = spyOn(inner, 'findIndexAtTimestamp')
+        const f1 = parser.renderAtTimestamp(1.5)
+        expect(f1).toBeDefined()
+        for (let i = 0; i < 30; i += 1) {
+          expect(parser.renderAtTimestamp(1.5 + i * 0.01)).toBe(f1)
+        }
+        expect(renderSpy).toHaveBeenCalledTimes(1)
+        expect(findSpy).toHaveBeenCalledTimes(1)
 
-      const f1 = parser.renderAtTimestamp(1.5)
-      expect(f1).toBeDefined()
-      for (let i = 0; i < 30; i += 1) {
-        expect(parser.renderAtTimestamp(1.5 + i * 0.01)).toBe(f1)
+        parser.clearCache()
+        const afterClear = parser.renderAtIndex(0)
+        expect(afterClear).toBeDefined()
+        expect(afterClear).not.toBe(f1)
+        expect(renderSpy).toHaveBeenCalledTimes(2)
+
+        parser.load(bytes)
+        const afterReload = parser.renderAtIndex(0)
+        expect(afterReload).toBeDefined()
+        expect(afterReload).not.toBe(afterClear)
+        expect(renderSpy).toHaveBeenCalledTimes(3)
+
+        parser.reset()
+        expect(parser.count).toBe(0)
+        expect(parser.renderAtIndex(0)).toBeUndefined()
+
+        parser.feed(bytes)
+        const fFeed = parser.renderAtIndex(0)
+        expect(fFeed).toBeDefined()
+        parser.feed(makeClearPacket())
+        const afterFeedClear = parser.renderAtIndex(0)
+        expect(afterFeedClear).toBeDefined()
+        expect(afterFeedClear).not.toBe(fFeed)
+
+        const fBeforeFinish = parser.renderAtIndex(0)
+        expect(fBeforeFinish).toBeDefined()
+        parser.finishFeed()
+        const afterFinish = parser.renderAtIndex(0)
+        expect(afterFinish).toBeDefined()
+        expect(afterFinish).not.toBe(fBeforeFinish)
+      } finally {
+        parser.dispose()
       }
-      expect(renderSpy).toHaveBeenCalledTimes(1)
-      expect(findSpy).toHaveBeenCalledTimes(1)
-
-      parser.clearCache()
-      expect(parser.renderAtIndex(0)).not.toBe(f1)
-      expect(renderSpy).toHaveBeenCalledTimes(2)
-
-      parser.reset()
-      expect(parser.count).toBe(0)
-      parser.feed(dvbBytes)
-      const fFeed = parser.renderAtIndex(0)
-      expect(fFeed).toBeDefined()
-      parser.feed(dvbClearCue(900_000))
-      expect(parser.renderAtIndex(0)).not.toBe(fFeed)
-
-      const fBeforeFinish = parser.renderAtIndex(0)
-      parser.finishFeed()
-      expect(parser.renderAtIndex(0)).not.toBe(fBeforeFinish)
-    } finally {
-      parser.dispose()
-    }
-  })
+    })
+  }
 
   test('VobSubParserLowLevel invalidates cache on setDebandEnabled/Threshold/Range, attachSubData, and loaders', () => {
     const parser = new VobSubParserLowLevel()
@@ -275,15 +248,36 @@ describe('Parser bounded LRU frame cache & fast interval lookup', () => {
 
       parser.setDebandThreshold(32)
       const f3 = parser.renderAtIndex(0)
+      expect(f3).toBeDefined()
       expect(f3).not.toBe(f2)
 
       parser.setDebandRange(8)
       const f4 = parser.renderAtIndex(0)
+      expect(f4).toBeDefined()
       expect(f4).not.toBe(f3)
 
       parser.clearCache()
       const f5 = parser.renderAtIndex(0)
+      expect(f5).toBeDefined()
       expect(f5).not.toBe(f4)
+
+      parser.loadFromData(vobIdx, vobSub)
+      const fData = parser.renderAtIndex(0)
+      expect(fData).toBeDefined()
+      expect(fData).not.toBe(f5)
+
+      parser.loadFromMks(vobMks)
+      const fMks = parser.renderAtIndex(0)
+      expect(fMks).toBeDefined()
+      expect(fMks).not.toBe(fData)
+
+      parser.loadFromSubOnly(vobSub)
+      const fSubOnly = parser.renderAtIndex(0)
+      expect(fSubOnly).toBeDefined()
+      expect(fSubOnly).not.toBe(fMks)
+
+      parser.loadFromIdx(vobIdx)
+      expect(parser.renderAtIndex(0)).toBeUndefined()
     } finally {
       parser.dispose()
     }

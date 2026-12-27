@@ -28,6 +28,8 @@ pub(crate) struct TimedPayloadSpan {
     pub end: usize,
 }
 
+#[deprecated(note = "unused internal type")]
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedParseAttempt {
     Complete(usize),
@@ -69,11 +71,7 @@ fn looks_like_dvb_payload(data: &[u8]) -> bool {
         return false;
     }
 
-    let mut known = 0u32;
     while offset + 6 <= data.len() {
-        if data[offset] == STUFFING {
-            break;
-        }
         if data[offset] != SYNC_BYTE {
             break;
         }
@@ -86,16 +84,13 @@ fn looks_like_dvb_payload(data: &[u8]) -> bool {
         }
 
         if Segment::is_known_type(segment_type) {
-            known += 1;
-            if known >= 2 || segment_type == super::segment::PAGE_COMPOSITION {
-                return true;
-            }
+            return true;
         }
 
         offset += total;
     }
 
-    known > 0
+    false
 }
 
 fn looks_like_mpeg_pes_dvb(data: &[u8]) -> bool {
@@ -103,7 +98,7 @@ fn looks_like_mpeg_pes_dvb(data: &[u8]) -> bool {
         return false;
     }
     let limit = data.len().saturating_sub(9).min(65_536);
-    let search_end = (limit + 4).min(data.len());
+    let search_end = limit + 4;
     let mut index = 0usize;
 
     while index <= limit {
@@ -111,11 +106,8 @@ fn looks_like_mpeg_pes_dvb(data: &[u8]) -> bool {
             break;
         };
         index += rel;
-        if index > limit {
-            break;
-        }
-        if let Some(payload) = extract_pes_payload(&data[index..]) {
-            if looks_like_dvb_payload(payload) {
+        if let Some((_, start, end)) = parse_pes_packet_range(&data[index..]) {
+            if looks_like_dvb_payload(&data[index + start..index + end]) {
                 return true;
             }
         }
@@ -294,10 +286,6 @@ fn find_pes_start(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn extract_pes_payload(packet: &[u8]) -> Option<&[u8]> {
-    parse_pes_packet(packet).map(|(_, payload)| payload)
-}
-
 fn parse_pes_packet_range(packet: &[u8]) -> Option<(u64, usize, usize)> {
     if packet.len() < 9 {
         return None;
@@ -321,7 +309,7 @@ fn parse_pes_packet_range(packet: &[u8]) -> Option<(u64, usize, usize)> {
 
     let pts_dts_flags = (flags >> 6) & 0x03;
     let pts_90k = if pts_dts_flags >= 2 && header_data_length >= 5 {
-        read_pes_pts(&packet[9..14])?
+        read_pes_pts(packet[9..14].try_into().unwrap())?
     } else {
         return None;
     };
@@ -329,15 +317,7 @@ fn parse_pes_packet_range(packet: &[u8]) -> Option<(u64, usize, usize)> {
     Some((pts_90k, header_end, packet_end))
 }
 
-fn parse_pes_packet(packet: &[u8]) -> Option<(u64, &[u8])> {
-    let (pts_90k, start, end) = parse_pes_packet_range(packet)?;
-    Some((pts_90k, &packet[start..end]))
-}
-
-fn read_pes_pts(data: &[u8]) -> Option<u64> {
-    if data.len() < 5 {
-        return None;
-    }
+fn read_pes_pts(data: &[u8; 5]) -> Option<u64> {
     if !matches!(data[0] & 0xF0, 0x20 | 0x30)
         || data[0] & 1 == 0
         || data[2] & 1 == 0
@@ -418,6 +398,24 @@ pub fn encode_dv_frame(pts_90k: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+pub(super) fn encode_pes_packet(pts: u64, payload: &[u8]) -> Vec<u8> {
+    let pts_bytes = [
+        0x20 | (((pts >> 30) as u8 & 0x07) << 1) | 1,
+        (pts >> 22) as u8,
+        (((pts >> 15) as u8 & 0x7F) << 1) | 1,
+        (pts >> 7) as u8,
+        ((pts as u8 & 0x7F) << 1) | 1,
+    ];
+    let packet_length = 8usize + payload.len();
+    let mut packet = vec![0x00, 0x00, 0x01, 0xBD];
+    packet.extend_from_slice(&(packet_length as u16).to_be_bytes());
+    packet.extend_from_slice(&[0x80, 0x80, 0x05]);
+    packet.extend_from_slice(&pts_bytes);
+    packet.extend_from_slice(payload);
+    packet
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dvb::segment::{END_OF_DISPLAY_SET, PAGE_COMPOSITION, SYNC_BYTE};
@@ -474,23 +472,6 @@ mod tests {
         assert_eq!(consumed, 0);
     }
 
-    fn encode_pes_packet(pts: u64, payload: &[u8]) -> Vec<u8> {
-        let pts_bytes = [
-            0x20 | (((pts >> 30) as u8 & 0x07) << 1) | 1,
-            (pts >> 22) as u8,
-            (((pts >> 15) as u8 & 0x7F) << 1) | 1,
-            (pts >> 7) as u8,
-            ((pts as u8 & 0x7F) << 1) | 1,
-        ];
-        let packet_length = 8usize + payload.len();
-        let mut packet = vec![0x00, 0x00, 0x01, 0xBD];
-        packet.extend_from_slice(&(packet_length as u16).to_be_bytes());
-        packet.extend_from_slice(&[0x80, 0x80, 0x05]);
-        packet.extend_from_slice(&pts_bytes);
-        packet.extend_from_slice(payload);
-        packet
-    }
-
     #[test]
     fn timed_stream_resynchronizes_to_a_leading_pes_packet() {
         let payload = [
@@ -544,7 +525,7 @@ mod tests {
         packet.resize(300, 0);
 
         assert!(!looks_like_dvb(&packet));
-        assert!(parse_pes_packet(&packet).is_none());
+        assert!(parse_pes_packet_range(&packet).is_none());
     }
 
     #[test]

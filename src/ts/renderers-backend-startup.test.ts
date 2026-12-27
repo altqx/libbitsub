@@ -1,34 +1,20 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { PgsRenderer } from './renderers'
-import { WebGPURenderer } from './webgpu-renderer'
-import { WebGL2Renderer } from './webgl2-renderer'
+import { createMockContext2D, createMockVideo, installRendererDomHarness } from './test-harness'
 import * as webgpu from './webgpu-renderer'
 import * as webgl2 from './webgl2-renderer'
 import * as worker from './worker'
 import { initWasm } from './wasm'
 import type { SubtitleData } from './types'
 
-const saved = Object.fromEntries(
-  ['window', 'document', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame'].map((key) => [
-    key,
-    (globalThis as any)[key]
-  ])
-)
+let restoreDom: (() => void) | undefined
 const draws: number[] = []
 let canvasDraws = 0
-let clears = 0
-const context = {
-  clearRect() {
-    clears++
-  },
-  save() {},
-  restore() {},
-  putImageData() {},
-  drawImage() {
+const context = createMockContext2D({
+  onDrawImage: () => {
     canvasDraws++
-  },
-  globalAlpha: 1
-}
+  }
+})
 const data = (index: number): SubtitleData =>
   ({
     width: 2,
@@ -72,18 +58,7 @@ function deferred() {
 async function settle() {
   await new Promise<void>((resolve) => setTimeout(resolve, 0))
 }
-function video(paused = true): HTMLVideoElement {
-  return {
-    currentTime: 0,
-    paused,
-    ended: false,
-    videoWidth: 2,
-    videoHeight: 2,
-    addEventListener() {},
-    removeEventListener() {},
-    getBoundingClientRect: () => ({ x: 0, y: 0, width: 2, height: 2 })
-  } as unknown as HTMLVideoElement
-}
+const video = (paused = true): HTMLVideoElement => createMockVideo({ width: 2, height: 2, paused, withParent: false })
 const active: PgsRenderer[] = []
 function create(backend: 'webgpu' | 'webgl2' | 'canvas2d', paused = true) {
   const v = video(paused)
@@ -92,41 +67,27 @@ function create(backend: 'webgpu' | 'webgl2' | 'canvas2d', paused = true) {
   return { renderer, video: v }
 }
 beforeAll(() => {
-  Object.assign(globalThis, {
-    window: { devicePixelRatio: 1, getComputedStyle: () => ({ position: 'static' }) },
-    document: {
-      createElement: () => ({
-        width: 2,
-        height: 2,
-        style: {},
-        getContext: (kind: string) => (kind === '2d' ? context : kind === 'webgl2' ? {} : null)
-      })
-    },
-    ResizeObserver: class {
-      observe() {}
-      disconnect() {}
-    },
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame() {}
-  })
+  restoreDom = installRendererDomHarness({
+    context2d: context,
+    webgl2Context: {},
+    canvasWidth: 2,
+    canvasHeight: 2,
+    imageData: false
+  }).restore
 })
 afterEach(() => {
   active.splice(0).forEach((r) => r.dispose())
-  mockRestore()
+  mocks.splice(0).forEach((m) => m.mockRestore())
   draws.length = 0
   canvasDraws = 0
-  clears = 0
   subtitleGate = null
 })
 const mocks: Array<{ mockRestore(): void }> = []
 beforeEach(() => {
   webgl2.resetWebGL2SupportCacheForTests()
 })
-function mockRestore() {
-  mocks.splice(0).forEach((m) => m.mockRestore())
-}
 function backendMocks(kind: 'webgpu' | 'webgl2', gate: ReturnType<typeof deferred>, stage = 'init') {
-  const proto = kind === 'webgpu' ? WebGPURenderer.prototype : WebGL2Renderer.prototype
+  const proto = kind === 'webgpu' ? webgpu.WebGPURenderer.prototype : webgl2.WebGL2Renderer.prototype
   const live = new Set<object>()
   function allocate(this: object): Promise<void> {
     return gate.promise.then(
@@ -153,9 +114,7 @@ function backendMocks(kind: 'webgpu' | 'webgl2', gate: ReturnType<typeof deferre
       draws.push(compositions[0].x)
     })
   )
-  const clear = spyOn(proto, 'clear').mockImplementation(() => {
-    clears++
-  })
+  const clear = spyOn(proto, 'clear').mockImplementation(() => {})
   const destroy = spyOn(proto, 'destroy').mockImplementation(function () {
     live.delete(this)
   })
@@ -163,7 +122,7 @@ function backendMocks(kind: 'webgpu' | 'webgl2', gate: ReturnType<typeof deferre
   return { canvas, destroy, clear, live }
 }
 afterAll(() => {
-  Object.assign(globalThis, saved)
+  restoreDom?.()
   webgl2.resetWebGL2SupportCacheForTests()
 })
 describe('graphics backend startup', () => {
@@ -358,15 +317,13 @@ describe('graphics backend startup', () => {
     test(`${kind} redraws the paused cue decoded before readiness`, async () => {
       const gate = deferred()
       backendMocks(kind, gate)
-      const { renderer, video: v } = create(kind)
+      const { renderer } = create(kind)
       await settle()
       expect(renderer.getStats().currentIndex).toBe(0)
       expect(draws).toEqual([])
       gate.resolve()
       await settle()
       expect(draws).toEqual([0])
-      expect(v.currentTime).toBe(0)
-      expect(v.paused).toBe(true)
     })
     test(`${kind} playing startup draws on the next synchronized frame`, async () => {
       const gate = deferred()

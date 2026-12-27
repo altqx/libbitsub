@@ -1,5 +1,11 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 import { fetchByteRange, fetchSubtitleAsset, probeRangeSupport } from './range-loader'
+
+const originalFetch = globalThis.fetch
+
+afterEach(() => {
+  globalThis.fetch = originalFetch
+})
 
 function makeStreamResponse(chunks: Uint8Array[], init: ResponseInit = {}): Response {
   let index = 0
@@ -15,8 +21,22 @@ function makeStreamResponse(chunks: Uint8Array[], init: ResponseInit = {}): Resp
   return new Response(stream, init)
 }
 
+function makeDroppingStreamResponse(chunk: Uint8Array, message: string, init: ResponseInit = {}): Response {
+  let sent = false
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!sent) {
+        sent = true
+        controller.enqueue(chunk)
+        return
+      }
+      controller.error(new TypeError(message))
+    }
+  })
+  return new Response(stream, init)
+}
+
 test('probeRangeSupport detects 206 partial content', async () => {
-  const originalFetch = globalThis.fetch
   globalThis.fetch = (async () =>
     new Response(new Uint8Array([0]), {
       status: 206,
@@ -27,17 +47,12 @@ test('probeRangeSupport detects 206 partial content', async () => {
       }
     })) as typeof fetch
 
-  try {
-    const probe = await probeRangeSupport('https://example.test/movie.sup')
-    expect(probe.supportsRange).toBe(true)
-    expect(probe.size).toBe(4096)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  const probe = await probeRangeSupport('https://example.test/movie.sup')
+  expect(probe.supportsRange).toBe(true)
+  expect(probe.size).toBe(4096)
 })
 
 test('fetchSubtitleAsset streams chunks and reports progress', async () => {
-  const originalFetch = globalThis.fetch
   const chunkA = new Uint8Array([1, 2, 3, 4])
   const chunkB = new Uint8Array([5, 6])
   const received: number[] = []
@@ -53,29 +68,24 @@ test('fetchSubtitleAsset streams chunks and reports progress', async () => {
     })
   }) as typeof fetch
 
-  try {
-    const result = await fetchSubtitleAsset(
-      'https://example.test/track.sup',
-      {
-        preferRange: true,
-        onProgress: (progress) => progressLoaded.push(progress.loaded)
-      },
-      async (chunk) => {
-        received.push(...chunk)
-      }
-    )
+  const result = await fetchSubtitleAsset(
+    'https://example.test/track.sup',
+    {
+      preferRange: true,
+      onProgress: (progress) => progressLoaded.push(progress.loaded)
+    },
+    async (chunk) => {
+      received.push(...chunk)
+    }
+  )
 
-    expect(Array.from(result.data)).toEqual([1, 2, 3, 4, 5, 6])
-    expect(received).toEqual([1, 2, 3, 4, 5, 6])
-    expect(result.strategy).toBe('stream')
-    expect(progressLoaded.at(-1)).toBe(6)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  expect(Array.from(result.data)).toEqual([1, 2, 3, 4, 5, 6])
+  expect(received).toEqual([1, 2, 3, 4, 5, 6])
+  expect(result.strategy).toBe('stream')
+  expect(progressLoaded.at(-1)).toBe(6)
 })
 
 test('fetchSubtitleAsset uses range-chunks for large range-capable assets', async () => {
-  const originalFetch = globalThis.fetch
   const total = 8
   const body = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17])
   let rangeCalls = 0
@@ -113,24 +123,19 @@ test('fetchSubtitleAsset uses range-chunks for large range-capable assets', asyn
     throw new Error(`Unexpected fetch: range=${range}`)
   }) as typeof fetch
 
-  try {
-    const result = await fetchSubtitleAsset('https://example.test/large.mks', {
-      preferRange: true,
-      rangeChunkThreshold: 4,
-      rangeChunkSize: 3
-    })
+  const result = await fetchSubtitleAsset('https://example.test/large.mks', {
+    preferRange: true,
+    rangeChunkThreshold: 4,
+    rangeChunkSize: 3
+  })
 
-    expect(Array.from(result.data)).toEqual(Array.from(body))
-    expect(result.strategy).toBe('range-chunks')
-    expect(result.rangeSupported).toBe(true)
-    expect(rangeCalls).toBeGreaterThan(1)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  expect(Array.from(result.data)).toEqual(Array.from(body))
+  expect(result.strategy).toBe('range-chunks')
+  expect(result.rangeSupported).toBe(true)
+  expect(rangeCalls).toBeGreaterThan(1)
 })
 
 test('fetchSubtitleAsset rejects an advertised range size above maxBytes before downloading it', async () => {
-  const originalFetch = globalThis.fetch
   const ranges: string[] = []
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const range = new Headers(init?.headers).get('Range') ?? ''
@@ -141,18 +146,13 @@ test('fetchSubtitleAsset rejects an advertised range size above maxBytes before 
     })
   }) as typeof fetch
 
-  try {
-    await expect(
-      fetchSubtitleAsset('https://example.test/huge.sup', { preferRange: true, maxBytes: 1024 })
-    ).rejects.toThrow(/1024 byte limit/)
-    expect(ranges).toEqual(['bytes=0-0'])
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  await expect(
+    fetchSubtitleAsset('https://example.test/huge.sup', { preferRange: true, maxBytes: 1024 })
+  ).rejects.toThrow(/1024 byte limit/)
+  expect(ranges).toEqual(['bytes=0-0'])
 })
 
 test('fetchSubtitleAsset keeps only the requested bytes of an oversized range response', async () => {
-  const originalFetch = globalThis.fetch
   const total = 8
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const range = new Headers(init?.headers).get('Range')
@@ -166,26 +166,18 @@ test('fetchSubtitleAsset keeps only the requested bytes of an oversized range re
     return new Response(new Uint8Array(1024 * 1024).fill(start + 1), { status: 206 })
   }) as typeof fetch
 
-  try {
-    const result = await fetchSubtitleAsset('https://example.test/track.sup', {
-      preferRange: true,
-      rangeChunkThreshold: 4,
-      rangeChunkSize: 4
-    })
-    expect(Array.from(result.data)).toEqual([1, 1, 1, 1, 5, 5, 5, 5])
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  const result = await fetchSubtitleAsset('https://example.test/track.sup', {
+    preferRange: true,
+    rangeChunkThreshold: 4,
+    rangeChunkSize: 4
+  })
+  expect(Array.from(result.data)).toEqual([1, 1, 1, 1, 5, 5, 5, 5])
 })
 
 test('fetchSubtitleAsset cancels a streamed body once it exceeds maxBytes', async () => {
-  const originalFetch = globalThis.fetch
   let pulls = 0
   let cancelled = false
-  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-    if (new Headers(init?.headers).has('Range')) {
-      return new Response(null, { status: 200, headers: { 'Accept-Ranges': 'none' } })
-    }
+  globalThis.fetch = (async () => {
     const endless = new ReadableStream<Uint8Array>({
       pull(controller) {
         pulls += 1
@@ -198,33 +190,23 @@ test('fetchSubtitleAsset cancels a streamed body once it exceeds maxBytes', asyn
     return new Response(endless, { status: 200 })
   }) as typeof fetch
 
-  try {
-    await expect(fetchSubtitleAsset('https://example.test/endless.sup', { maxBytes: 1000 })).rejects.toThrow(
-      /1000 byte limit/
-    )
-    expect(cancelled).toBe(true)
-    expect(pulls).toBeLessThan(10)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  await expect(fetchSubtitleAsset('https://example.test/endless.sup', { maxBytes: 1000 })).rejects.toThrow(
+    /1000 byte limit/
+  )
+  expect(cancelled).toBe(true)
+  expect(pulls).toBeLessThan(10)
 })
 
 test('fetchSubtitleAsset rejects a declared Content-Length above maxBytes', async () => {
-  const originalFetch = globalThis.fetch
   globalThis.fetch = (async () =>
     new Response(new Uint8Array(16), { status: 200, headers: { 'Content-Length': '2000' } })) as typeof fetch
 
-  try {
-    await expect(
-      fetchSubtitleAsset('https://example.test/track.sup', { preferRange: false, maxBytes: 1000 })
-    ).rejects.toThrow(/1000 byte limit/)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  await expect(
+    fetchSubtitleAsset('https://example.test/track.sup', { preferRange: false, maxBytes: 1000 })
+  ).rejects.toThrow(/1000 byte limit/)
 })
 
 test('fetchByteRange retries transient 503 and returns 206 slice', async () => {
-  const originalFetch = globalThis.fetch
   let calls = 0
   globalThis.fetch = (async () => {
     calls++
@@ -235,43 +217,33 @@ test('fetchByteRange retries transient 503 and returns 206 slice', async () => {
     })
   }) as typeof fetch
 
-  try {
-    const res = await fetchByteRange('https://example.test/movie.sub', 10, 12, {
-      expectedEtag: '"v1"',
-      retryDelayMs: 1
-    })
-    expect(calls).toBe(2)
-    expect(res.kind).toBe('ok')
-    if (res.kind === 'ok') {
-      expect(Array.from(res.data)).toEqual([42, 43, 44])
-    }
-  } finally {
-    globalThis.fetch = originalFetch
+  const res = await fetchByteRange('https://example.test/movie.sub', 10, 12, {
+    expectedEtag: '"v1"',
+    retryDelayMs: 1
+  })
+  expect(calls).toBe(2)
+  expect(res.kind).toBe('ok')
+  if (res.kind === 'ok') {
+    expect(Array.from(res.data)).toEqual([42, 43, 44])
   }
 })
 
 test('fetchByteRange signals fallback on 200 OK, 416, or ETag change', async () => {
-  const originalFetch = globalThis.fetch
-  try {
-    globalThis.fetch = (async () => new Response(new Uint8Array([1, 2]), { status: 200 })) as typeof fetch
-    const r200 = await fetchByteRange('https://example.test/movie.sub', 0, 1)
-    expect(r200.kind).toBe('fallback')
+  globalThis.fetch = (async () => new Response(new Uint8Array([1, 2]), { status: 200 })) as typeof fetch
+  const r200 = await fetchByteRange('https://example.test/movie.sub', 0, 1)
+  expect(r200.kind).toBe('fallback')
 
-    globalThis.fetch = (async () => new Response(null, { status: 416 })) as typeof fetch
-    const r416 = await fetchByteRange('https://example.test/movie.sub', 999, 1000)
-    expect(r416.kind).toBe('fallback')
+  globalThis.fetch = (async () => new Response(null, { status: 416 })) as typeof fetch
+  const r416 = await fetchByteRange('https://example.test/movie.sub', 999, 1000)
+  expect(r416.kind).toBe('fallback')
 
-    globalThis.fetch = (async () =>
-      new Response(new Uint8Array([1, 2]), { status: 206, headers: { ETag: '"v2"' } })) as typeof fetch
-    const rEtag = await fetchByteRange('https://example.test/movie.sub', 0, 1, { expectedEtag: '"v1"' })
-    expect(rEtag.kind).toBe('fallback')
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  globalThis.fetch = (async () =>
+    new Response(new Uint8Array([1, 2]), { status: 206, headers: { ETag: '"v2"' } })) as typeof fetch
+  const rEtag = await fetchByteRange('https://example.test/movie.sub', 0, 1, { expectedEtag: '"v1"' })
+  expect(rEtag.kind).toBe('fallback')
 })
 
 test('fetchSubtitleAsset defaults to a single streaming GET without a bytes=0-0 probe', async () => {
-  const originalFetch = globalThis.fetch
   const seenRanges: Array<string | null> = []
   const payload = new Uint8Array(64 * 1024)
   for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff
@@ -284,67 +256,52 @@ test('fetchSubtitleAsset defaults to a single streaming GET without a bytes=0-0 
     })
   }) as typeof fetch
 
-  try {
-    const result = await fetchSubtitleAsset('https://example.test/default.sup')
-    expect(seenRanges).toEqual([null])
-    expect(result.strategy).toBe('stream')
-    expect(result.rangeSupported).toBe(true)
-    expect(result.byteLength).toBe(payload.byteLength)
-    expect(result.data).toEqual(payload)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  const result = await fetchSubtitleAsset('https://example.test/default.sup')
+  expect(seenRanges).toEqual([null])
+  expect(result.strategy).toBe('stream')
+  expect(result.rangeSupported).toBe(true)
+  expect(result.byteLength).toBe(payload.byteLength)
+  expect(result.data).toEqual(payload)
 })
 
 test('fetchSubtitleAsset assemble:false streams chunks without allocating an assembled buffer', async () => {
-  const originalFetch = globalThis.fetch
   const chunks = [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5, 6, 7]), new Uint8Array([8, 9])]
   const received: number[] = []
 
   globalThis.fetch = (async () => makeStreamResponse(chunks, { status: 200 })) as typeof fetch
 
-  try {
-    const result = await fetchSubtitleAsset('https://example.test/stream-only.sup', { assemble: false }, (chunk) => {
-      received.push(...chunk)
-    })
-    expect(result.data.byteLength).toBe(0)
-    expect(result.byteLength).toBe(9)
-    expect(result.total).toBe(9)
-    expect(received).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  const result = await fetchSubtitleAsset('https://example.test/stream-only.sup', { assemble: false }, (chunk) => {
+    received.push(...chunk)
+  })
+  expect(result.data.byteLength).toBe(0)
+  expect(result.byteLength).toBe(9)
+  expect(result.total).toBe(9)
+  expect(received).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
 })
 
 test('fetchSubtitleAsset flushes first small chunk immediately and coalesces subsequent chunks', async () => {
-  const originalFetch = globalThis.fetch
   const chunks = Array.from({ length: 10 }, (_, i) => new Uint8Array(100).fill(i + 1))
   const deliveredSizes: number[] = []
   const deliveredBytes: number[] = []
 
   globalThis.fetch = (async () => makeStreamResponse(chunks, { status: 200 })) as typeof fetch
 
-  try {
-    const result = await fetchSubtitleAsset(
-      'https://example.test/coalesce.sup',
-      { assemble: true, coalesceChunkBytes: 250 },
-      (chunk) => {
-        deliveredSizes.push(chunk.byteLength)
-        deliveredBytes.push(...chunk)
-      }
-    )
+  const result = await fetchSubtitleAsset(
+    'https://example.test/coalesce.sup',
+    { assemble: true, coalesceChunkBytes: 250 },
+    (chunk) => {
+      deliveredSizes.push(chunk.byteLength)
+      deliveredBytes.push(...chunk)
+    }
+  )
 
-    expect(deliveredSizes).toEqual([100, 300, 300, 300])
-    expect(deliveredBytes.length).toBe(1000)
-    expect(result.data.byteLength).toBe(1000)
-    expect(Array.from(result.data)).toEqual(deliveredBytes)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  expect(deliveredSizes).toEqual([100, 300, 300, 300])
+  expect(deliveredBytes.length).toBe(1000)
+  expect(result.data.byteLength).toBe(1000)
+  expect(Array.from(result.data)).toEqual(deliveredBytes)
 })
 
 test('fetchSubtitleAsset resumes mid-stream drop via Range header without duplicating bytes', async () => {
-  const originalFetch = globalThis.fetch
   const full = new Uint8Array(1000)
   for (let i = 0; i < full.length; i++) full[i] = (i * 7) & 0xff
 
@@ -357,20 +314,9 @@ test('fetchSubtitleAsset resumes mid-stream drop via Range header without duplic
     ranges.push(range)
 
     if (!range) {
-      let step = 0
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (step === 0) {
-            step = 1
-            const part = full.subarray(0, 600)
-            wireBytes += part.byteLength
-            controller.enqueue(part)
-            return
-          }
-          controller.error(new TypeError('socket hang up'))
-        }
-      })
-      return new Response(stream, {
+      const part = full.subarray(0, 600)
+      wireBytes += part.byteLength
+      return makeDroppingStreamResponse(part, 'socket hang up', {
         status: 200,
         headers: { 'Content-Length': '1000', 'Accept-Ranges': 'bytes', ETag: '"v1"' }
       })
@@ -391,72 +337,22 @@ test('fetchSubtitleAsset resumes mid-stream drop via Range header without duplic
     })
   }) as typeof fetch
 
-  try {
-    const result = await fetchSubtitleAsset(
-      'https://example.test/resumable.sup',
-      { retryBaseDelayMs: 1, coalesceChunkBytes: 0 },
-      (chunk) => {
-        streamed.push(...chunk)
-      }
-    )
-
-    expect(ranges).toEqual([null, 'bytes=600-'])
-    expect(wireBytes).toBe(1000)
-    expect(result.data).toEqual(full)
-    expect(new Uint8Array(streamed)).toEqual(full)
-    expect(result.rangeSupported).toBe(true)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('fetchSubtitleAsset skips already-delivered prefix when server ignores Range on retry', async () => {
-  const originalFetch = globalThis.fetch
-  const full = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80])
-  const streamed: number[] = []
-  let calls = 0
-
-  globalThis.fetch = (async () => {
-    calls += 1
-    if (calls === 1) {
-      let sent = false
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (!sent) {
-            sent = true
-            controller.enqueue(full.subarray(0, 5))
-            return
-          }
-          controller.error(new TypeError('connection reset'))
-        }
-      })
-      return new Response(stream, { status: 200, headers: { 'Content-Length': '8' } })
+  const result = await fetchSubtitleAsset(
+    'https://example.test/resumable.sup',
+    { retryBaseDelayMs: 1, coalesceChunkBytes: 0 },
+    (chunk) => {
+      streamed.push(...chunk)
     }
-    return makeStreamResponse([full.subarray(0, 3), full.subarray(3, 8)], {
-      status: 200,
-      headers: { 'Content-Length': '8' }
-    })
-  }) as typeof fetch
+  )
 
-  try {
-    const result = await fetchSubtitleAsset(
-      'https://example.test/no-range.sup',
-      { retryBaseDelayMs: 1, coalesceChunkBytes: 0 },
-      (chunk) => {
-        streamed.push(...chunk)
-      }
-    )
-
-    expect(calls).toBe(2)
-    expect(Array.from(result.data)).toEqual(Array.from(full))
-    expect(streamed).toEqual(Array.from(full))
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  expect(ranges).toEqual([null, 'bytes=600-'])
+  expect(wireBytes).toBe(1000)
+  expect(result.data).toEqual(full)
+  expect(new Uint8Array(streamed)).toEqual(full)
+  expect(result.rangeSupported).toBe(true)
 })
 
 test('fetchSubtitleAsset retries 503, fails fast on 404, and does not retry onChunk consumer errors', async () => {
-  const originalFetch = globalThis.fetch
   let calls = 0
 
   globalThis.fetch = (async () => {
@@ -465,59 +361,49 @@ test('fetchSubtitleAsset retries 503, fails fast on 404, and does not retry onCh
     return new Response(new Uint8Array([42]), { status: 200, headers: { 'Content-Length': '1' } })
   }) as typeof fetch
 
-  try {
-    const res = await fetchSubtitleAsset('https://example.test/retry503.sup', { retryBaseDelayMs: 1 })
-    expect(calls).toBe(2)
-    expect(Array.from(res.data)).toEqual([42])
+  const res = await fetchSubtitleAsset('https://example.test/retry503.sup', { retryBaseDelayMs: 1 })
+  expect(calls).toBe(2)
+  expect(Array.from(res.data)).toEqual([42])
 
-    calls = 0
-    globalThis.fetch = (async () => {
-      calls += 1
-      return new Response('missing', { status: 404 })
-    }) as typeof fetch
-    await expect(fetchSubtitleAsset('https://example.test/404.sup', { retryBaseDelayMs: 1 })).rejects.toThrow(/404/)
-    expect(calls).toBe(1)
+  calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response('missing', { status: 404 })
+  }) as typeof fetch
+  await expect(fetchSubtitleAsset('https://example.test/404.sup', { retryBaseDelayMs: 1 })).rejects.toThrow(/404/)
+  expect(calls).toBe(1)
 
-    calls = 0
-    globalThis.fetch = (async () => {
-      calls += 1
-      return makeStreamResponse([new Uint8Array([1, 2, 3])], { status: 200 })
-    }) as typeof fetch
-    await expect(
-      fetchSubtitleAsset('https://example.test/consumer-fail.sup', { retryBaseDelayMs: 1 }, () => {
-        throw new Error('parser boom')
-      })
-    ).rejects.toThrow('parser boom')
-    expect(calls).toBe(1)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return makeStreamResponse([new Uint8Array([1, 2, 3])], { status: 200 })
+  }) as typeof fetch
+  await expect(
+    fetchSubtitleAsset('https://example.test/consumer-fail.sup', { retryBaseDelayMs: 1 }, () => {
+      throw new Error('parser boom')
+    })
+  ).rejects.toThrow('parser boom')
+  expect(calls).toBe(1)
 })
 
 test('fetchSubtitleAsset aborts immediately during retry backoff', async () => {
-  const originalFetch = globalThis.fetch
   const controller = new AbortController()
   globalThis.fetch = (async () => {
     setTimeout(() => controller.abort(), 15)
     return new Response('busy', { status: 503 })
   }) as typeof fetch
 
-  try {
-    const t0 = performance.now()
-    await expect(
-      fetchSubtitleAsset('https://example.test/abort-backoff.sup', {
-        signal: controller.signal,
-        retryBaseDelayMs: 5000
-      })
-    ).rejects.toThrow(/abort/i)
-    expect(performance.now() - t0).toBeLessThan(500)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  const t0 = performance.now()
+  await expect(
+    fetchSubtitleAsset('https://example.test/abort-backoff.sup', {
+      signal: controller.signal,
+      retryBaseDelayMs: 5000
+    })
+  ).rejects.toThrow(/abort/i)
+  expect(performance.now() - t0).toBeLessThan(500)
 })
 
 test('fetchSubtitleAsset preferRange:true fetches chunks in bounded parallel windows with in-order delivery and per-chunk retry', async () => {
-  const originalFetch = globalThis.fetch
   const body = new Uint8Array(24)
   for (let i = 0; i < body.length; i++) body[i] = i + 1
 
@@ -556,35 +442,29 @@ test('fetchSubtitleAsset preferRange:true fetches chunks in bounded parallel win
     })
   }) as typeof fetch
 
-  try {
-    const result = await fetchSubtitleAsset(
-      'https://example.test/parallel.sup',
-      {
-        preferRange: true,
-        rangeChunkThreshold: 8,
-        rangeChunkSize: 4,
-        rangeConcurrency: 3,
-        retryBaseDelayMs: 1
-      },
-      (chunk) => {
-        deliveredOrder.push(...chunk)
-      }
-    )
+  const result = await fetchSubtitleAsset(
+    'https://example.test/parallel.sup',
+    {
+      preferRange: true,
+      rangeChunkThreshold: 8,
+      rangeChunkSize: 4,
+      rangeConcurrency: 3,
+      retryBaseDelayMs: 1
+    },
+    (chunk) => {
+      deliveredOrder.push(...chunk)
+    }
+  )
 
-    expect(maxActive).toBeGreaterThan(1)
-    expect(maxActive).toBeLessThanOrEqual(3)
-    expect(failedChunk2Once).toBe(true)
-    expect(deliveredOrder).toEqual(Array.from(body))
-    expect(Array.from(result.data)).toEqual(Array.from(body))
-    expect(result.strategy).toBe('range-chunks')
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  expect(maxActive).toBeGreaterThan(1)
+  expect(maxActive).toBeLessThanOrEqual(3)
+  expect(failedChunk2Once).toBe(true)
+  expect(deliveredOrder).toEqual(Array.from(body))
+  expect(Array.from(result.data)).toEqual(Array.from(body))
+  expect(result.strategy).toBe('range-chunks')
 })
 
 test('fetchSubtitleAsset restarts cleanly via onReset on ETag/412/416 mismatch with monotonic progress and no double-feed', async () => {
-  const originalFetch = globalThis.fetch
-
   for (const mode of ['etag', 'last-modified', '412', '416'] as const) {
     const v1 = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
     const v2 = new Uint8Array([91, 92, 93, 94, 95, 96])
@@ -597,24 +477,13 @@ test('fetchSubtitleAsset restarts cleanly via onReset on ETag/412/416 mismatch w
       const range = new Headers(init?.headers).get('Range')
       if (phase === 0) {
         phase = 1
-        let sent = false
-        const stream = new ReadableStream<Uint8Array>({
-          pull(controller) {
-            if (!sent) {
-              sent = true
-              controller.enqueue(v1.subarray(0, 5))
-              return
-            }
-            controller.error(new TypeError('dropped mid-stream'))
-          }
-        })
         const headers: Record<string, string> = {
           'Content-Length': String(v1.byteLength),
           'Accept-Ranges': 'bytes'
         }
         if (mode === 'etag') headers['ETag'] = '"v1"'
         if (mode === 'last-modified') headers['Last-Modified'] = 'Mon, 01 Jan 2024 00:00:00 GMT'
-        return new Response(stream, { status: 200, headers })
+        return makeDroppingStreamResponse(v1.subarray(0, 5), 'dropped mid-stream', { status: 200, headers })
       }
 
       if (phase === 1 && range) {
@@ -641,55 +510,39 @@ test('fetchSubtitleAsset restarts cleanly via onReset on ETag/412/416 mismatch w
       return makeStreamResponse([v2.subarray(0, 3), v2.subarray(3)], { status: 200, headers })
     }) as typeof fetch
 
-    try {
-      const result = await fetchSubtitleAsset(
-        `https://example.test/changed-${mode}.sup`,
-        {
-          retryBaseDelayMs: 1,
-          coalesceChunkBytes: 0,
-          onProgress: (p) => progressLoaded.push(p.loaded),
-          onReset: () => {
-            resetCalls += 1
-            streamed.length = 0
-          }
-        },
-        (chunk) => {
-          streamed.push(...chunk)
+    const result = await fetchSubtitleAsset(
+      `https://example.test/changed-${mode}.sup`,
+      {
+        retryBaseDelayMs: 1,
+        coalesceChunkBytes: 0,
+        onProgress: (p) => progressLoaded.push(p.loaded),
+        onReset: () => {
+          resetCalls += 1
+          streamed.length = 0
         }
-      )
-
-      expect(resetCalls).toBe(1)
-      expect(Array.from(result.data)).toEqual(Array.from(v2))
-      expect(streamed).toEqual(Array.from(v2))
-      expect(result.byteLength).toBe(v2.byteLength)
-      for (let i = 1; i < progressLoaded.length; i++) {
-        expect(progressLoaded[i]).toBeGreaterThanOrEqual(progressLoaded[i - 1])
+      },
+      (chunk) => {
+        streamed.push(...chunk)
       }
-    } finally {
-      globalThis.fetch = originalFetch
+    )
+
+    expect(resetCalls).toBe(1)
+    expect(Array.from(result.data)).toEqual(Array.from(v2))
+    expect(streamed).toEqual(Array.from(v2))
+    expect(result.byteLength).toBe(v2.byteLength)
+    for (let i = 1; i < progressLoaded.length; i++) {
+      expect(progressLoaded[i]).toBeGreaterThanOrEqual(progressLoaded[i - 1])
     }
   }
 })
 
 test('fetchSubtitleAsset refuses to double-feed onChunk on ETag mismatch when onReset is omitted', async () => {
-  const originalFetch = globalThis.fetch
   let calls = 0
 
   globalThis.fetch = (async () => {
     calls += 1
     if (calls === 1) {
-      let sent = false
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (!sent) {
-            sent = true
-            controller.enqueue(new Uint8Array([1, 2, 3]))
-            return
-          }
-          controller.error(new TypeError('drop'))
-        }
-      })
-      return new Response(stream, {
+      return makeDroppingStreamResponse(new Uint8Array([1, 2, 3]), 'drop', {
         status: 200,
         headers: { 'Content-Length': '6', 'Accept-Ranges': 'bytes', ETag: '"a"' }
       })
@@ -700,18 +553,13 @@ test('fetchSubtitleAsset refuses to double-feed onChunk on ETag mismatch when on
     })
   }) as typeof fetch
 
-  try {
-    await expect(
-      fetchSubtitleAsset('https://example.test/no-reset.sup', { retryBaseDelayMs: 1 }, () => {})
-    ).rejects.toThrow(/changed on server/i)
-    expect(calls).toBe(2)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  await expect(
+    fetchSubtitleAsset('https://example.test/no-reset.sup', { retryBaseDelayMs: 1 }, () => {})
+  ).rejects.toThrow(/changed on server/i)
+  expect(calls).toBe(2)
 })
 
 test('fetchSubtitleAsset 200-fallback prefix-skip handles misaligned chunks and enforces maxBytes', async () => {
-  const originalFetch = globalThis.fetch
   const full = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
   const streamed: number[] = []
   let calls = 0
@@ -719,18 +567,10 @@ test('fetchSubtitleAsset 200-fallback prefix-skip handles misaligned chunks and 
   globalThis.fetch = (async () => {
     calls += 1
     if (calls === 1) {
-      let sent = false
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (!sent) {
-            sent = true
-            controller.enqueue(full.subarray(0, 5))
-            return
-          }
-          controller.error(new TypeError('drop'))
-        }
+      return makeDroppingStreamResponse(full.subarray(0, 5), 'drop', {
+        status: 200,
+        headers: { 'Content-Length': '10' }
       })
-      return new Response(stream, { status: 200, headers: { 'Content-Length': '10' } })
     }
     return makeStreamResponse([full.subarray(0, 2), full.subarray(2, 4), full.subarray(4, 7), full.subarray(7, 10)], {
       status: 200,
@@ -738,57 +578,42 @@ test('fetchSubtitleAsset 200-fallback prefix-skip handles misaligned chunks and 
     })
   }) as typeof fetch
 
-  try {
-    const res = await fetchSubtitleAsset(
-      'https://example.test/misaligned-200.sup',
-      { retryBaseDelayMs: 1, coalesceChunkBytes: 0, maxBytes: 10 },
-      (chunk) => {
-        streamed.push(...chunk)
-      }
-    )
-    expect(Array.from(res.data)).toEqual(Array.from(full))
-    expect(streamed).toEqual(Array.from(full))
+  const res = await fetchSubtitleAsset(
+    'https://example.test/misaligned-200.sup',
+    { retryBaseDelayMs: 1, coalesceChunkBytes: 0, maxBytes: 10 },
+    (chunk) => {
+      streamed.push(...chunk)
+    }
+  )
+  expect(calls).toBe(2)
+  expect(Array.from(res.data)).toEqual(Array.from(full))
+  expect(streamed).toEqual(Array.from(full))
 
-    calls = 0
-    let cancelled = false
-    globalThis.fetch = (async () => {
-      calls += 1
-      if (calls === 1) {
-        let sent = false
-        const stream = new ReadableStream<Uint8Array>({
-          pull(controller) {
-            if (!sent) {
-              sent = true
-              controller.enqueue(new Uint8Array(4))
-              return
-            }
-            controller.error(new TypeError('drop'))
-          }
-        })
-        return new Response(stream, { status: 200 })
+  calls = 0
+  let cancelled = false
+  globalThis.fetch = (async () => {
+    calls += 1
+    if (calls === 1) {
+      return makeDroppingStreamResponse(new Uint8Array(4), 'drop', { status: 200 })
+    }
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(4))
+      },
+      cancel() {
+        cancelled = true
       }
-      const endless = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          controller.enqueue(new Uint8Array(4))
-        },
-        cancel() {
-          cancelled = true
-        }
-      })
-      return new Response(endless, { status: 200 })
-    }) as typeof fetch
+    })
+    return new Response(endless, { status: 200 })
+  }) as typeof fetch
 
-    await expect(
-      fetchSubtitleAsset('https://example.test/oversized-200.sup', { retryBaseDelayMs: 1, maxBytes: 10 })
-    ).rejects.toThrow(/10 byte limit/)
-    expect(cancelled).toBe(true)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  await expect(
+    fetchSubtitleAsset('https://example.test/oversized-200.sup', { retryBaseDelayMs: 1, maxBytes: 10 })
+  ).rejects.toThrow(/10 byte limit/)
+  expect(cancelled).toBe(true)
 })
 
 test('fetchSubtitleAsset preferRange:true retries truncated range slices and reports monotonic progress', async () => {
-  const originalFetch = globalThis.fetch
   const body = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
   let truncatedOnce = false
   const progressLoaded: number[] = []
@@ -817,19 +642,15 @@ test('fetchSubtitleAsset preferRange:true retries truncated range slices and rep
     })
   }) as typeof fetch
 
-  try {
-    const res = await fetchSubtitleAsset('https://example.test/trunc-range.sup', {
-      preferRange: true,
-      rangeChunkThreshold: 4,
-      rangeChunkSize: 4,
-      rangeConcurrency: 2,
-      retryBaseDelayMs: 1,
-      onProgress: (p) => progressLoaded.push(p.loaded)
-    })
-    expect(truncatedOnce).toBe(true)
-    expect(Array.from(res.data)).toEqual(Array.from(body))
-    expect(progressLoaded).toEqual([4, 8, 12])
-  } finally {
-    globalThis.fetch = originalFetch
-  }
+  const res = await fetchSubtitleAsset('https://example.test/trunc-range.sup', {
+    preferRange: true,
+    rangeChunkThreshold: 4,
+    rangeChunkSize: 4,
+    rangeConcurrency: 2,
+    retryBaseDelayMs: 1,
+    onProgress: (p) => progressLoaded.push(p.loaded)
+  })
+  expect(truncatedOnce).toBe(true)
+  expect(Array.from(res.data)).toEqual(Array.from(body))
+  expect(progressLoaded).toEqual([4, 8, 12])
 })

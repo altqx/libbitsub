@@ -9,7 +9,6 @@ ensureImageDataPolyfill()
 interface MockCanvas2D {
   putImageDataCalls: Array<{ width: number; height: number; pixels: Uint8ClampedArray }>
   drawImageCalls: Array<{ source: MockOffscreenCanvas; args: number[] }>
-  clearRectCalls: number
   globalAlpha: number
   clearRect(): void
   save(): void
@@ -19,7 +18,6 @@ interface MockCanvas2D {
 }
 
 class MockOffscreenCanvas {
-  static created: MockOffscreenCanvas[] = []
   width: number
   height: number
   readonly ctx: MockCanvas2D
@@ -30,11 +28,8 @@ class MockOffscreenCanvas {
     const ctx: MockCanvas2D = {
       putImageDataCalls: [],
       drawImageCalls: [],
-      clearRectCalls: 0,
       globalAlpha: 1,
-      clearRect() {
-        ctx.clearRectCalls += 1
-      },
+      clearRect() {},
       save() {},
       restore() {},
       putImageData(imageData: ImageData) {
@@ -49,7 +44,6 @@ class MockOffscreenCanvas {
       }
     }
     this.ctx = ctx
-    MockOffscreenCanvas.created.push(this)
   }
 
   getContext(type: string) {
@@ -71,8 +65,6 @@ interface MockWorkerHarness {
 }
 
 async function createWorkerHarness(): Promise<MockWorkerHarness> {
-  MockOffscreenCanvas.created = []
-
   const wasmMemory = new WebAssembly.Memory({ initial: 2, maximum: 64 })
   const counts = {
     pgsRenders: 0,
@@ -96,6 +88,28 @@ async function createWorkerHarness(): Promise<MockWorkerHarness> {
     return { ptr: offset, len }
   }
 
+  function createMockCompositionFrame(x: number, y: number, width: number, height: number, ptr: number, len: number) {
+    return {
+      width: 1920,
+      height: 1080,
+      compositionCount: 1,
+      getCompositionCount: () => 1,
+      getCompositionX: () => x,
+      getCompositionY: () => y,
+      getCompositionWidth: () => width,
+      getCompositionHeight: () => height,
+      getCompositionRgbaPtr: () => ptr,
+      getCompositionRgbaLen: () => len,
+      getCompositionRgba: () => {
+        counts.fallbackRgbaCopies += 1
+        return new Uint8Array(wasmMemory.buffer.slice(ptr, ptr + len))
+      },
+      free: () => {
+        counts.framesFreed += 1
+      }
+    }
+  }
+
   const mockWasmModule = {
     async default() {
       return { memory: wasmMemory }
@@ -108,20 +122,9 @@ async function createWorkerHarness(): Promise<MockWorkerHarness> {
       parse() {
         return this.count
       }
-      reset() {}
-      feed() {
-        return 1
-      }
-      finishFeed() {
-        return this.count
-      }
       getTimestamps() {
         return new Float64Array(this.count)
       }
-      getTimestampsFrom() {
-        return new Float64Array([1000])
-      }
-      clearCache() {}
       free() {}
       renderAtIndex(index: number) {
         counts.pgsRenders += 1
@@ -132,25 +135,7 @@ async function createWorkerHarness(): Promise<MockWorkerHarness> {
         const width = 40
         const height = 20
         const { ptr, len } = writePixelBlockToWasm(4096, width, height, (index * 17) & 0xff, 120, 200)
-        return {
-          width: 1920,
-          height: 1080,
-          compositionCount: 1,
-          getCompositionCount: () => 1,
-          getCompositionX: () => 100 + index,
-          getCompositionY: () => 800,
-          getCompositionWidth: () => width,
-          getCompositionHeight: () => height,
-          getCompositionRgbaPtr: () => ptr,
-          getCompositionRgbaLen: () => len,
-          getCompositionRgba: () => {
-            counts.fallbackRgbaCopies += 1
-            return new Uint8Array(wasmMemory.buffer.slice(ptr, ptr + len))
-          },
-          free: () => {
-            counts.framesFreed += 1
-          }
-        }
+        return createMockCompositionFrame(100 + index, 800, width, height, ptr, len)
       }
     },
     DvbParser: class {
@@ -162,23 +147,11 @@ async function createWorkerHarness(): Promise<MockWorkerHarness> {
         return this.count
       }
       reset() {}
-      feed() {
-        return 1
-      }
-      finishFeed() {
-        return this.count
-      }
       getTimestamps() {
         return new Float64Array(this.count)
       }
       getEndTimestamps() {
         return new Float64Array(this.count)
-      }
-      getTimestampsFrom() {
-        return new Float64Array([1000])
-      }
-      getEndTimestampsFrom() {
-        return new Float64Array([2000])
       }
       clearCache() {}
       free() {}
@@ -187,25 +160,7 @@ async function createWorkerHarness(): Promise<MockWorkerHarness> {
         const width = 32
         const height = 16
         const { ptr, len } = writePixelBlockToWasm(8192, width, height, 200, (index * 31) & 0xff, 50)
-        return {
-          width: 1920,
-          height: 1080,
-          compositionCount: 1,
-          getCompositionCount: () => 1,
-          getCompositionX: () => 50,
-          getCompositionY: () => 900,
-          getCompositionWidth: () => width,
-          getCompositionHeight: () => height,
-          getCompositionRgbaPtr: () => ptr,
-          getCompositionRgbaLen: () => len,
-          getCompositionRgba: () => {
-            counts.fallbackRgbaCopies += 1
-            return new Uint8Array(wasmMemory.buffer.slice(ptr, ptr + len))
-          },
-          free: () => {
-            counts.framesFreed += 1
-          }
-        }
+        return createMockCompositionFrame(50, 900, width, height, ptr, len)
       }
     },
     VobSubParser: class {
@@ -218,9 +173,6 @@ async function createWorkerHarness(): Promise<MockWorkerHarness> {
       hasSubData = true
       lastRenderIssue = ''
       loadFromData() {}
-      loadFromIdx() {
-        this.hasSubData = false
-      }
       attachSubData() {
         this.hasSubData = true
       }
@@ -495,6 +447,25 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
       displaySettings: DEFAULT_SETTINGS
     })
     expect(harness.counts.dvbRenders).toBe(3)
+
+    const cachedDvbCanvas = dvbCanvas.ctx.drawImageCalls.at(-1)!.source
+    expect(cachedDvbCanvas.width).toBe(32)
+    await harness.send({ type: 'detachOffscreenCanvas', sessionId: dvbSession })
+    expect(cachedDvbCanvas.width).toBe(0)
+    expect(cachedDvbCanvas.height).toBe(0)
+
+    const reattachedDvbCanvas = new MockOffscreenCanvas(1920, 1080)
+    await harness.send({ type: 'attachOffscreenCanvas', sessionId: dvbSession, canvas: reattachedDvbCanvas })
+    await harness.send({
+      type: 'presentOffscreen',
+      sessionId: dvbSession,
+      format: 'dvb',
+      index: 0,
+      canvasWidth: 1920,
+      canvasHeight: 1080,
+      displaySettings: DEFAULT_SETTINGS
+    })
+    expect(harness.counts.dvbRenders).toBe(4)
   })
 
   test('remains safe when WASM linear memory grows and detaches previous ArrayBuffer', async () => {

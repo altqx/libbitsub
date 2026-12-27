@@ -22,8 +22,7 @@
       "target/",
       "node_modules/",
       "dist/",
-      "pkg-bundler/",
-      "resources/"
+      "pkg-bundler/"
     ]
   }
 }

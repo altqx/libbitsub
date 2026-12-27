@@ -2,6 +2,8 @@
 //! DVB-SUB graphical subtitle encoding, text/SRT/WebVTT/ASS rasterization, and
 //! cross-format subtitle transcoding).
 
+#![allow(clippy::too_many_arguments)]
+
 use js_sys::Uint8Array;
 use libbitsub_core as core;
 use wasm_bindgen::prelude::*;
@@ -109,7 +111,6 @@ fn decode_border_style(code: u8) -> Result<core::BorderStyle, JsValue> {
     decode_border_style_str(code).map_err(err_js)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_style_layout(
     st: &mut core::TextStyle,
     alignment: u8,
@@ -212,7 +213,6 @@ fn build_pgs_options(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_vobsub_options(
     width: u16,
     height: u16,
@@ -268,7 +268,31 @@ fn build_mks_options(
     opts
 }
 
-#[allow(clippy::too_many_arguments)]
+fn encode_single_track_mks(
+    cues: Vec<core::EncodeCue>,
+    options: core::VobSubEncodeOptions,
+    track_name: Option<String>,
+    language_bcp47: Option<String>,
+    is_default: bool,
+    is_forced: bool,
+    use_zlib: bool,
+    muxing_app: &str,
+    writing_app: &str,
+) -> Result<Uint8Array, JsValue> {
+    let mks_opts = build_mks_options(muxing_app, writing_app, use_zlib);
+    let track = core::MksTrackInput {
+        cues,
+        options,
+        track_name,
+        language_bcp47,
+        is_default,
+        is_forced,
+        compression: mks_opts.default_compression,
+    };
+    let bytes = core::encode_vobsub_mks_multi(&[track], mks_opts).map_err(err_js)?;
+    Ok(Uint8Array::from(bytes.as_slice()))
+}
+
 fn build_dvb_options(
     width: u16,
     height: u16,
@@ -333,6 +357,46 @@ impl PendingCue {
     }
 }
 
+fn push_rgba_region(
+    pending_cue: &mut Option<PendingCue>,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    rgba: &[u8],
+) -> Result<(), JsValue> {
+    let cue = pending_cue
+        .as_mut()
+        .ok_or_else(|| err_js("call beginCue() before addRgbaRegion()"))?;
+    cue.regions
+        .push(core::EncodeRegion::from_rgba(x, y, w, h, rgba.to_vec()));
+    Ok(())
+}
+
+fn push_indexed_region(
+    pending_cue: &mut Option<PendingCue>,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    indices: &[u8],
+    palette_rgba: &[u8],
+) -> Result<(), JsValue> {
+    let cue = pending_cue
+        .as_mut()
+        .ok_or_else(|| err_js("call beginCue() before addIndexedRegion()"))?;
+    let palette = decode_indexed_palette(palette_rgba)?;
+    cue.regions.push(core::EncodeRegion::from_indexed(
+        x,
+        y,
+        w,
+        h,
+        indices.to_vec(),
+        palette,
+    ));
+    Ok(())
+}
+
 /// Stateful and incremental Blu-ray PGS (`.sup`) encoder.
 #[wasm_bindgen]
 pub struct WasmPgsEncoder {
@@ -343,7 +407,6 @@ pub struct WasmPgsEncoder {
 #[wasm_bindgen]
 impl WasmPgsEncoder {
     #[wasm_bindgen(constructor)]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         width: u16,
         height: u16,
@@ -402,13 +465,7 @@ impl WasmPgsEncoder {
         h: u16,
         rgba: &[u8],
     ) -> Result<(), JsValue> {
-        let cue = self
-            .pending_cue
-            .as_mut()
-            .ok_or_else(|| err_js("call beginCue() before addRgbaRegion()"))?;
-        cue.regions
-            .push(core::EncodeRegion::from_rgba(x, y, w, h, rgba.to_vec()));
-        Ok(())
+        push_rgba_region(&mut self.pending_cue, x, y, w, h, rgba)
     }
 
     #[wasm_bindgen(js_name = addIndexedRegion)]
@@ -421,20 +478,7 @@ impl WasmPgsEncoder {
         indices: &[u8],
         palette_rgba: &[u8],
     ) -> Result<(), JsValue> {
-        let cue = self
-            .pending_cue
-            .as_mut()
-            .ok_or_else(|| err_js("call beginCue() before addIndexedRegion()"))?;
-        let palette = decode_indexed_palette(palette_rgba)?;
-        cue.regions.push(core::EncodeRegion::from_indexed(
-            x,
-            y,
-            w,
-            h,
-            indices.to_vec(),
-            palette,
-        ));
-        Ok(())
+        push_indexed_region(&mut self.pending_cue, x, y, w, h, indices, palette_rgba)
     }
 
     #[wasm_bindgen(js_name = commitCue)]
@@ -564,7 +608,6 @@ pub struct WasmVobSubEncoder {
 #[wasm_bindgen]
 impl WasmVobSubEncoder {
     #[wasm_bindgen(constructor)]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         width: u16,
         height: u16,
@@ -613,13 +656,7 @@ impl WasmVobSubEncoder {
         h: u16,
         rgba: &[u8],
     ) -> Result<(), JsValue> {
-        let cue = self
-            .pending_cue
-            .as_mut()
-            .ok_or_else(|| err_js("call beginCue() before addRgbaRegion()"))?;
-        cue.regions
-            .push(core::EncodeRegion::from_rgba(x, y, w, h, rgba.to_vec()));
-        Ok(())
+        push_rgba_region(&mut self.pending_cue, x, y, w, h, rgba)
     }
 
     #[wasm_bindgen(js_name = addIndexedRegion)]
@@ -632,20 +669,7 @@ impl WasmVobSubEncoder {
         indices: &[u8],
         palette_rgba: &[u8],
     ) -> Result<(), JsValue> {
-        let cue = self
-            .pending_cue
-            .as_mut()
-            .ok_or_else(|| err_js("call beginCue() before addIndexedRegion()"))?;
-        let palette = decode_indexed_palette(palette_rgba)?;
-        cue.regions.push(core::EncodeRegion::from_indexed(
-            x,
-            y,
-            w,
-            h,
-            indices.to_vec(),
-            palette,
-        ));
-        Ok(())
+        push_indexed_region(&mut self.pending_cue, x, y, w, h, indices, palette_rgba)
     }
 
     #[wasm_bindgen(js_name = commitCue)]
@@ -715,7 +739,6 @@ impl WasmMksEncoder {
     }
 
     #[wasm_bindgen(js_name = beginTrack)]
-    #[allow(clippy::too_many_arguments)]
     pub fn begin_track(
         &mut self,
         width: u16,
@@ -783,13 +806,7 @@ impl WasmMksEncoder {
         h: u16,
         rgba: &[u8],
     ) -> Result<(), JsValue> {
-        let cue = self
-            .pending_cue
-            .as_mut()
-            .ok_or_else(|| err_js("call beginCue() before addRgbaRegion()"))?;
-        cue.regions
-            .push(core::EncodeRegion::from_rgba(x, y, w, h, rgba.to_vec()));
-        Ok(())
+        push_rgba_region(&mut self.pending_cue, x, y, w, h, rgba)
     }
 
     #[wasm_bindgen(js_name = addIndexedRegion)]
@@ -802,20 +819,7 @@ impl WasmMksEncoder {
         indices: &[u8],
         palette_rgba: &[u8],
     ) -> Result<(), JsValue> {
-        let cue = self
-            .pending_cue
-            .as_mut()
-            .ok_or_else(|| err_js("call beginCue() before addIndexedRegion()"))?;
-        let palette = decode_indexed_palette(palette_rgba)?;
-        cue.regions.push(core::EncodeRegion::from_indexed(
-            x,
-            y,
-            w,
-            h,
-            indices.to_vec(),
-            palette,
-        ));
-        Ok(())
+        push_indexed_region(&mut self.pending_cue, x, y, w, h, indices, palette_rgba)
     }
 
     #[wasm_bindgen(js_name = commitCue)]
@@ -913,7 +917,6 @@ pub struct WasmDvbEncoder {
 #[wasm_bindgen]
 impl WasmDvbEncoder {
     #[wasm_bindgen(constructor)]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         width: u16,
         height: u16,
@@ -963,13 +966,7 @@ impl WasmDvbEncoder {
         h: u16,
         rgba: &[u8],
     ) -> Result<(), JsValue> {
-        let cue = self
-            .pending_cue
-            .as_mut()
-            .ok_or_else(|| err_js("call beginCue() before addRgbaRegion()"))?;
-        cue.regions
-            .push(core::EncodeRegion::from_rgba(x, y, w, h, rgba.to_vec()));
-        Ok(())
+        push_rgba_region(&mut self.pending_cue, x, y, w, h, rgba)
     }
 
     #[wasm_bindgen(js_name = addIndexedRegion)]
@@ -982,20 +979,7 @@ impl WasmDvbEncoder {
         indices: &[u8],
         palette_rgba: &[u8],
     ) -> Result<(), JsValue> {
-        let cue = self
-            .pending_cue
-            .as_mut()
-            .ok_or_else(|| err_js("call beginCue() before addIndexedRegion()"))?;
-        let palette = decode_indexed_palette(palette_rgba)?;
-        cue.regions.push(core::EncodeRegion::from_indexed(
-            x,
-            y,
-            w,
-            h,
-            indices.to_vec(),
-            palette,
-        ));
-        Ok(())
+        push_indexed_region(&mut self.pending_cue, x, y, w, h, indices, palette_rgba)
     }
 
     #[wasm_bindgen(js_name = commitCue)]
@@ -1161,6 +1145,23 @@ impl Default for WasmTextSubtitleEngine {
     }
 }
 
+impl WasmTextSubtitleEngine {
+    fn render_plain_cues_with(
+        &mut self,
+        width: u16,
+        height: u16,
+        configure: impl FnOnce(&mut core::TextRenderOptions),
+    ) -> Result<Vec<core::EncodeCue>, JsValue> {
+        let mut opts = self.render_options.clone();
+        opts.screen_width = width;
+        opts.screen_height = height;
+        configure(&mut opts);
+        self.engine
+            .render_plain_cues(&self.plain_cues, &opts)
+            .map_err(err_js)
+    }
+}
+
 #[wasm_bindgen]
 impl WasmTextSubtitleEngine {
     #[wasm_bindgen(constructor)]
@@ -1257,7 +1258,6 @@ impl WasmTextSubtitleEngine {
     }
 
     #[wasm_bindgen(js_name = setDefaultStyleLayout)]
-    #[allow(clippy::too_many_arguments)]
     pub fn set_default_style_layout(
         &mut self,
         alignment: u8,
@@ -1354,7 +1354,6 @@ impl WasmTextSubtitleEngine {
     }
 
     #[wasm_bindgen(js_name = setPlainCueStyleLayout)]
-    #[allow(clippy::too_many_arguments)]
     pub fn set_plain_cue_style_layout(
         &mut self,
         alignment: u8,
@@ -1413,7 +1412,6 @@ impl WasmTextSubtitleEngine {
     }
 
     #[wasm_bindgen(js_name = encodeTextToPgs)]
-    #[allow(clippy::too_many_arguments)]
     pub fn encode_text_to_pgs(
         &mut self,
         input: &str,
@@ -1450,7 +1448,6 @@ impl WasmTextSubtitleEngine {
     }
 
     #[wasm_bindgen(js_name = encodeTextToVobSub)]
-    #[allow(clippy::too_many_arguments)]
     pub fn encode_text_to_vobsub(
         &mut self,
         input: &str,
@@ -1491,7 +1488,6 @@ impl WasmTextSubtitleEngine {
     }
 
     #[wasm_bindgen(js_name = encodeTextToMks)]
-    #[allow(clippy::too_many_arguments)]
     pub fn encode_text_to_mks(
         &mut self,
         input: &str,
@@ -1535,26 +1531,20 @@ impl WasmTextSubtitleEngine {
             opts.animation_fps = Some(12.0);
         }
         let cues = self.engine.render_document(&doc, &opts).map_err(err_js)?;
-        let mks_opts = build_mks_options(muxing_app, writing_app, use_zlib);
-        let track = core::MksTrackInput {
+        encode_single_track_mks(
             cues,
-            options: vobsub_options,
+            vobsub_options,
             track_name,
             language_bcp47,
             is_default,
             is_forced,
-            compression: if use_zlib {
-                core::MksCompression::Zlib
-            } else {
-                core::MksCompression::None
-            },
-        };
-        let bytes = core::encode_vobsub_mks_multi(&[track], mks_opts).map_err(err_js)?;
-        Ok(Uint8Array::from(bytes.as_slice()))
+            use_zlib,
+            muxing_app,
+            writing_app,
+        )
     }
 
     #[wasm_bindgen(js_name = encodeTextToDvb)]
-    #[allow(clippy::too_many_arguments)]
     pub fn encode_text_to_dvb(
         &mut self,
         input: &str,
@@ -1595,7 +1585,6 @@ impl WasmTextSubtitleEngine {
     }
 
     #[wasm_bindgen(js_name = encodePlainCuesToPgs)]
-    #[allow(clippy::too_many_arguments)]
     pub fn encode_plain_cues_to_pgs(
         &mut self,
         width: u16,
@@ -1617,22 +1606,20 @@ impl WasmTextSubtitleEngine {
             strict_bluray,
             palette_fade_fps,
         )?;
-        let mut opts = self.render_options.clone();
-        opts.screen_width = pgs_options.screen_width;
-        opts.screen_height = pgs_options.screen_height;
-        if opts.animation_fps.is_none() {
-            opts.animation_fps = Some(pgs_options.frame_rate.fps());
-        }
-        let cues = self
-            .engine
-            .render_plain_cues(&self.plain_cues, &opts)
-            .map_err(err_js)?;
+        let cues = self.render_plain_cues_with(
+            pgs_options.screen_width,
+            pgs_options.screen_height,
+            |opts| {
+                if opts.animation_fps.is_none() {
+                    opts.animation_fps = Some(pgs_options.frame_rate.fps());
+                }
+            },
+        )?;
         let bytes = core::encode_pgs(&cues, pgs_options).map_err(err_js)?;
         Ok(Uint8Array::from(bytes.as_slice()))
     }
 
     #[wasm_bindgen(js_name = encodePlainCuesToVobSub)]
-    #[allow(clippy::too_many_arguments)]
     pub fn encode_plain_cues_to_vobsub(
         &mut self,
         width: u16,
@@ -1658,20 +1645,16 @@ impl WasmTextSubtitleEngine {
             even_height,
             max_spu_bytes,
         )?;
-        let mut opts = self.render_options.clone();
-        opts.screen_width = vobsub_options.screen_width;
-        opts.screen_height = vobsub_options.screen_height;
-        opts.optimize_simple_fade = false;
-        let cues = self
-            .engine
-            .render_plain_cues(&self.plain_cues, &opts)
-            .map_err(err_js)?;
+        let cues = self.render_plain_cues_with(
+            vobsub_options.screen_width,
+            vobsub_options.screen_height,
+            |opts| opts.optimize_simple_fade = false,
+        )?;
         let inner = core::encode_vobsub(&cues, vobsub_options).map_err(err_js)?;
         Ok(WasmEncodedVobSub { inner })
     }
 
     #[wasm_bindgen(js_name = encodePlainCuesToMks)]
-    #[allow(clippy::too_many_arguments)]
     pub fn encode_plain_cues_to_mks(
         &mut self,
         width: u16,
@@ -1703,34 +1686,25 @@ impl WasmTextSubtitleEngine {
             even_height,
             max_spu_bytes,
         )?;
-        let mut opts = self.render_options.clone();
-        opts.screen_width = vobsub_options.screen_width;
-        opts.screen_height = vobsub_options.screen_height;
-        opts.optimize_simple_fade = false;
-        let cues = self
-            .engine
-            .render_plain_cues(&self.plain_cues, &opts)
-            .map_err(err_js)?;
-        let mks_opts = build_mks_options(muxing_app, writing_app, use_zlib);
-        let track = core::MksTrackInput {
+        let cues = self.render_plain_cues_with(
+            vobsub_options.screen_width,
+            vobsub_options.screen_height,
+            |opts| opts.optimize_simple_fade = false,
+        )?;
+        encode_single_track_mks(
             cues,
-            options: vobsub_options,
+            vobsub_options,
             track_name,
             language_bcp47,
             is_default,
             is_forced,
-            compression: if use_zlib {
-                core::MksCompression::Zlib
-            } else {
-                core::MksCompression::None
-            },
-        };
-        let bytes = core::encode_vobsub_mks_multi(&[track], mks_opts).map_err(err_js)?;
-        Ok(Uint8Array::from(bytes.as_slice()))
+            use_zlib,
+            muxing_app,
+            writing_app,
+        )
     }
 
     #[wasm_bindgen(js_name = encodePlainCuesToDvb)]
-    #[allow(clippy::too_many_arguments)]
     pub fn encode_plain_cues_to_dvb(
         &mut self,
         width: u16,
@@ -1756,14 +1730,11 @@ impl WasmTextSubtitleEngine {
             timeline_code,
             even_height,
         )?;
-        let mut opts = self.render_options.clone();
-        opts.screen_width = dvb_options.screen_width;
-        opts.screen_height = dvb_options.screen_height;
-        opts.optimize_simple_fade = false;
-        let cues = self
-            .engine
-            .render_plain_cues(&self.plain_cues, &opts)
-            .map_err(err_js)?;
+        let cues = self.render_plain_cues_with(
+            dvb_options.screen_width,
+            dvb_options.screen_height,
+            |opts| opts.optimize_simple_fade = false,
+        )?;
         let bytes = core::encode_dvb(&cues, dvb_options).map_err(err_js)?;
         Ok(Uint8Array::from(bytes.as_slice()))
     }
@@ -1791,13 +1762,7 @@ impl WasmTextSubtitleEngine {
         width: u16,
         height: u16,
     ) -> Result<WasmRenderedCues, JsValue> {
-        let mut opts = self.render_options.clone();
-        opts.screen_width = width;
-        opts.screen_height = height;
-        let cues = self
-            .engine
-            .render_plain_cues(&self.plain_cues, &opts)
-            .map_err(err_js)?;
+        let cues = self.render_plain_cues_with(width, height, |_| {})?;
         Ok(WasmRenderedCues { cues })
     }
 }
@@ -1866,7 +1831,6 @@ fn parse_dvb_cues(dvb_data: &[u8]) -> (u16, u16, Vec<core::EncodeCue>) {
 }
 
 #[wasm_bindgen(js_name = transcodePgsToVobSub)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_pgs_to_vobsub(
     pgs_data: &[u8],
     language: &str,
@@ -1900,7 +1864,6 @@ pub fn transcode_pgs_to_vobsub(
 }
 
 #[wasm_bindgen(js_name = transcodePgsToMks)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_pgs_to_mks(
     pgs_data: &[u8],
     language: &str,
@@ -1935,26 +1898,20 @@ pub fn transcode_pgs_to_mks(
         even_height,
         max_spu_bytes,
     )?;
-    let mks_opts = build_mks_options(muxing_app, writing_app, use_zlib);
-    let track = core::MksTrackInput {
+    encode_single_track_mks(
         cues,
         options,
         track_name,
         language_bcp47,
         is_default,
         is_forced,
-        compression: if use_zlib {
-            core::MksCompression::Zlib
-        } else {
-            core::MksCompression::None
-        },
-    };
-    let bytes = core::encode_vobsub_mks_multi(&[track], mks_opts).map_err(err_js)?;
-    Ok(Uint8Array::from(bytes.as_slice()))
+        use_zlib,
+        muxing_app,
+        writing_app,
+    )
 }
 
 #[wasm_bindgen(js_name = transcodePgsToDvb)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_pgs_to_dvb(
     pgs_data: &[u8],
     bit_depth: u8,
@@ -1988,7 +1945,6 @@ pub fn transcode_pgs_to_dvb(
 }
 
 #[wasm_bindgen(js_name = transcodeVobSubToPgs)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_vobsub_to_pgs(
     idx_content: &str,
     sub_data: &[u8],
@@ -2019,7 +1975,6 @@ pub fn transcode_vobsub_to_pgs(
 }
 
 #[wasm_bindgen(js_name = transcodeVobSubToDvb)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_vobsub_to_dvb(
     idx_content: &str,
     sub_data: &[u8],
@@ -2054,7 +2009,6 @@ pub fn transcode_vobsub_to_dvb(
 }
 
 #[wasm_bindgen(js_name = transcodeVobSubToMks)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_vobsub_to_mks(
     idx_content: &str,
     sub_data: &[u8],
@@ -2095,26 +2049,20 @@ pub fn transcode_vobsub_to_mks(
         even_height,
         max_spu_bytes,
     )?;
-    let mks_opts = build_mks_options(muxing_app, writing_app, use_zlib);
-    let track = core::MksTrackInput {
+    encode_single_track_mks(
         cues,
         options,
         track_name,
         language_bcp47,
         is_default,
         is_forced,
-        compression: if use_zlib {
-            core::MksCompression::Zlib
-        } else {
-            core::MksCompression::None
-        },
-    };
-    let bytes = core::encode_vobsub_mks_multi(&[track], mks_opts).map_err(err_js)?;
-    Ok(Uint8Array::from(bytes.as_slice()))
+        use_zlib,
+        muxing_app,
+        writing_app,
+    )
 }
 
 #[wasm_bindgen(js_name = transcodeVobSubMksToPgs)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_vobsub_mks_to_pgs(
     mks_data: &[u8],
     fps_code: u8,
@@ -2144,7 +2092,6 @@ pub fn transcode_vobsub_mks_to_pgs(
 }
 
 #[wasm_bindgen(js_name = transcodeVobSubMksToVobSub)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_vobsub_mks_to_vobsub(
     mks_data: &[u8],
     language: &str,
@@ -2183,7 +2130,6 @@ pub fn transcode_vobsub_mks_to_vobsub(
 }
 
 #[wasm_bindgen(js_name = transcodeVobSubMksToDvb)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_vobsub_mks_to_dvb(
     mks_data: &[u8],
     bit_depth: u8,
@@ -2217,7 +2163,6 @@ pub fn transcode_vobsub_mks_to_dvb(
 }
 
 #[wasm_bindgen(js_name = transcodeDvbToPgs)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_dvb_to_pgs(
     dvb_data: &[u8],
     fps_code: u8,
@@ -2247,7 +2192,6 @@ pub fn transcode_dvb_to_pgs(
 }
 
 #[wasm_bindgen(js_name = transcodeDvbToVobSub)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_dvb_to_vobsub(
     dvb_data: &[u8],
     language: &str,
@@ -2281,7 +2225,6 @@ pub fn transcode_dvb_to_vobsub(
 }
 
 #[wasm_bindgen(js_name = transcodeDvbToMks)]
-#[allow(clippy::too_many_arguments)]
 pub fn transcode_dvb_to_mks(
     dvb_data: &[u8],
     language: &str,
@@ -2316,22 +2259,17 @@ pub fn transcode_dvb_to_mks(
         even_height,
         max_spu_bytes,
     )?;
-    let mks_opts = build_mks_options(muxing_app, writing_app, use_zlib);
-    let track = core::MksTrackInput {
+    encode_single_track_mks(
         cues,
         options,
         track_name,
         language_bcp47,
         is_default,
         is_forced,
-        compression: if use_zlib {
-            core::MksCompression::Zlib
-        } else {
-            core::MksCompression::None
-        },
-    };
-    let bytes = core::encode_vobsub_mks_multi(&[track], mks_opts).map_err(err_js)?;
-    Ok(Uint8Array::from(bytes.as_slice()))
+        use_zlib,
+        muxing_app,
+        writing_app,
+    )
 }
 
 #[cfg(test)]

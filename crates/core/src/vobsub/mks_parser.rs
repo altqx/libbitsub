@@ -187,12 +187,21 @@ fn is_segment_or_top_level_id(id: u32) -> bool {
     )
 }
 
-pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
+struct ScannedVobSubMks {
+    idx_header: String,
+    language: Option<String>,
+    track_id: Option<String>,
+    compression: TrackCompression,
+    timescale_ns: u64,
+    raw_cues: Vec<RawMksCue>,
+}
+
+fn scan_vobsub_mks(data: &[u8]) -> Result<ScannedVobSubMks, String> {
     let segment = find_segment(data)?;
     let mut timescale_ns = 1_000_000u64;
     let mut selected_track: Option<ParsedTrack> = None;
     let mut raw_cues = RawMksCues::default();
-    let mut deferred_clusters: Vec<(Range<usize>, bool)> = Vec::new();
+    let mut deferred_clusters: Vec<Range<usize>> = Vec::new();
 
     let mut pos = segment.data_start;
     while pos < segment.data_end {
@@ -229,7 +238,7 @@ pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
                     } else {
                         data_end
                     };
-                    deferred_clusters.push((data_start..cluster_end, false));
+                    deferred_clusters.push(data_start..cluster_end);
                     pos = cluster_end;
                 }
             }
@@ -257,12 +266,12 @@ pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
         );
     }
 
-    for (cluster, is_unknown) in deferred_clusters {
+    for cluster in deferred_clusters {
         index_cluster(
             data,
             cluster.start,
             cluster.end,
-            is_unknown,
+            false,
             &selected_track,
             &mut raw_cues,
         )?;
@@ -272,12 +281,33 @@ pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
         return Err("Selected S_VOBSUB track contained no subtitle blocks".to_string());
     }
 
-    let mut cues = Vec::with_capacity(raw_cues.cues.len());
-    for raw in raw_cues.cues {
-        let timestamp_ms = timestamp_to_ms(raw.timestamp_ticks, timescale_ns)?;
+    let language = selected_track.language.filter(|value| !value.is_empty());
+    let track_id = Some(
+        selected_track
+            .name
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| selected_track.track_num.to_string()),
+    );
+
+    Ok(ScannedVobSubMks {
+        idx_header,
+        language,
+        track_id,
+        compression: selected_track.compression,
+        timescale_ns,
+        raw_cues: raw_cues.cues,
+    })
+}
+
+pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
+    let scanned = scan_vobsub_mks(data)?;
+
+    let mut cues = Vec::with_capacity(scanned.raw_cues.len());
+    for raw in scanned.raw_cues {
+        let timestamp_ms = timestamp_to_ms(raw.timestamp_ticks, scanned.timescale_ns);
         let duration_ms = match raw.duration_ticks {
             Some(ticks) if ticks > 0 => {
-                let ms = timestamp_to_ms(ticks, timescale_ns)?;
+                let ms = timestamp_to_ms(ticks, scanned.timescale_ns);
                 if ms > 0 { Some(ms) } else { None }
             }
             _ => None,
@@ -293,15 +323,10 @@ pub(crate) fn index_vobsub_mks(data: &[u8]) -> Result<MksIndex, String> {
     cues.sort_by_key(|cue| cue.timestamp_ms);
 
     Ok(MksIndex {
-        idx_header,
-        language: selected_track.language.filter(|value| !value.is_empty()),
-        track_id: Some(
-            selected_track
-                .name
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| selected_track.track_num.to_string()),
-        ),
-        compression: selected_track.compression,
+        idx_header: scanned.idx_header,
+        language: scanned.language,
+        track_id: scanned.track_id,
+        compression: scanned.compression,
         cues,
     })
 }
@@ -394,95 +419,13 @@ fn select_trailing_complete_spu(
 }
 
 pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
-    let segment = find_segment(data)?;
-    let mut timescale_ns = 1_000_000u64;
-    let mut selected_track: Option<ParsedTrack> = None;
-    let mut raw_cues = RawMksCues::default();
-    let mut deferred_clusters: Vec<(Range<usize>, bool)> = Vec::new();
-
-    let mut pos = segment.data_start;
-    while pos < segment.data_end {
-        if segment.is_unknown_size
-            && let Some((next_id, _)) = read_element_id(&data[..segment.data_end], pos)
-            && matches!(next_id, EBML_ID_HEADER | EBML_ID_SEGMENT)
-        {
-            break;
-        }
-        let (id, data_start, data_end, is_unknown_size) =
-            next_element(data, pos, segment.data_end)?;
-        match id {
-            EBML_ID_SEGMENT_INFO => {
-                parse_segment_info(data, data_start, data_end, &mut timescale_ns)?;
-                pos = data_end;
-            }
-            EBML_ID_TRACKS if selected_track.is_none() => {
-                selected_track = parse_tracks_first_vobsub(data, data_start, data_end)?;
-                pos = data_end;
-            }
-            EBML_ID_CLUSTER => {
-                if let Some(track) = selected_track.as_ref() {
-                    pos = index_cluster(
-                        data,
-                        data_start,
-                        data_end,
-                        is_unknown_size,
-                        track,
-                        &mut raw_cues,
-                    )?;
-                } else {
-                    let cluster_end = if is_unknown_size {
-                        find_unknown_cluster_end(data, data_start, data_end)?
-                    } else {
-                        data_end
-                    };
-                    deferred_clusters.push((data_start..cluster_end, false));
-                    pos = cluster_end;
-                }
-            }
-            _ => {
-                pos = data_end;
-            }
-        }
-    }
-
-    let selected_track = selected_track
-        .ok_or_else(|| "No S_VOBSUB track found in Matroska subtitle container".to_string())?;
-
-    let codec_private = selected_track
-        .codec_private
-        .clone()
-        .ok_or_else(|| "Selected S_VOBSUB track is missing CodecPrivate metadata".to_string())?;
-    if codec_private.is_empty() {
-        return Err("Selected S_VOBSUB track is missing CodecPrivate metadata".to_string());
-    }
-
-    let idx_header = normalize_idx_header(&data[codec_private]);
-    if idx_header.trim().is_empty() {
-        return Err(
-            "Selected S_VOBSUB track has an empty or invalid CodecPrivate header".to_string(),
-        );
-    }
-
-    for (cluster, is_unknown) in deferred_clusters {
-        index_cluster(
-            data,
-            cluster.start,
-            cluster.end,
-            is_unknown,
-            &selected_track,
-            &mut raw_cues,
-        )?;
-    }
-
-    if raw_cues.cues.is_empty() {
-        return Err("Selected S_VOBSUB track contained no subtitle blocks".to_string());
-    }
+    let scanned = scan_vobsub_mks(data)?;
 
     let mut frames = TrackFrames::default();
-    frames.frames.reserve(raw_cues.cues.len());
-    for raw in raw_cues.cues {
-        let timestamp_ms = timestamp_to_ms(raw.timestamp_ticks, timescale_ns)?;
-        let decoded = decode_raw_cue_payload(&raw, data, &selected_track.compression)?;
+    frames.frames.reserve(scanned.raw_cues.len());
+    for raw in scanned.raw_cues {
+        let timestamp_ms = timestamp_to_ms(raw.timestamp_ticks, scanned.timescale_ns);
+        let decoded = decode_raw_cue_payload(&raw, data, &scanned.compression)?;
         let ranges = split_vobsub_packets(decoded.as_slice(data))?;
         if ranges.len() == 1 {
             let range = &ranges[0];
@@ -532,13 +475,10 @@ pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
         .min(MAX_EXTRACTED_SUB_SIZE);
     let mut sub_data = Vec::with_capacity(estimated_sub);
     let mut idx_content =
-        String::with_capacity(idx_header.len() + frames.frames.len().saturating_mul(44));
-    idx_content.push_str(&idx_header);
+        String::with_capacity(scanned.idx_header.len() + frames.frames.len().saturating_mul(44));
+    idx_content.push_str(&scanned.idx_header);
 
     for frame in &frames.frames {
-        if sub_data.len() >= MAX_EXTRACTED_SUB_SIZE {
-            return Err("Extracted VobSub output exceeds supported size limit".to_string());
-        }
         let file_position = sub_data.len() as u64;
         append_ps_pes_packet(
             &mut sub_data,
@@ -546,9 +486,6 @@ pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
             0x20,
             frame.payload.as_slice(data),
         )?;
-        if sub_data.len() > MAX_EXTRACTED_SUB_SIZE {
-            return Err("Extracted VobSub output exceeds supported size limit".to_string());
-        }
         let _ = writeln!(
             idx_content,
             "timestamp: {}, filepos: {:08X}",
@@ -560,13 +497,8 @@ pub fn extract_vobsub_from_mks(data: &[u8]) -> Result<ExtractedVobSub, String> {
     Ok(ExtractedVobSub {
         idx_content,
         sub_data,
-        language: selected_track.language.filter(|value| !value.is_empty()),
-        track_id: Some(
-            selected_track
-                .name
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| selected_track.track_num.to_string()),
-        ),
+        language: scanned.language,
+        track_id: scanned.track_id,
     })
 }
 
@@ -574,26 +506,13 @@ fn find_segment(data: &[u8]) -> Result<SegmentBounds, String> {
     let mut pos = 0usize;
 
     while pos < data.len() {
-        let (id, id_len) =
-            read_element_id(data, pos).ok_or_else(|| "Invalid EBML element ID".to_string())?;
-        let size_pos = pos + id_len;
-        let (size, size_len) = read_size_vint(data, size_pos)
-            .ok_or_else(|| "Invalid EBML element size".to_string())?;
-        let data_start = size_pos + size_len;
-        let data_end = match size {
-            Some(size) => usize::try_from(size)
-                .ok()
-                .and_then(|size| data_start.checked_add(size))
-                .filter(|end| *end <= data.len())
-                .ok_or_else(|| "Truncated Matroska element payload".to_string())?,
-            None => data.len(),
-        };
+        let (id, data_start, data_end, is_unknown_size) = next_element(data, pos, data.len())?;
 
         if id == EBML_ID_SEGMENT {
             return Ok(SegmentBounds {
                 data_start,
                 data_end,
-                is_unknown_size: size.is_none(),
+                is_unknown_size,
             });
         }
 
@@ -986,10 +905,6 @@ fn parse_content_compression(
     start: usize,
     end: usize,
 ) -> Result<TrackCompression, String> {
-    if start == end {
-        return Ok(TrackCompression::Zlib);
-    }
-
     let mut algo = 0u64;
     let mut settings = None;
     let mut pos = start;
@@ -1092,10 +1007,6 @@ fn append_ps_pes_packet(
     sub_stream_id: u8,
     payload: &[u8],
 ) -> Result<(), String> {
-    if out.len() >= MAX_EXTRACTED_SUB_SIZE {
-        return Err("Extracted VobSub output exceeds supported size limit".to_string());
-    }
-
     let pes_length = payload
         .len()
         .checked_add(9)
@@ -1104,11 +1015,7 @@ fn append_ps_pes_packet(
         return Err("VobSub payload exceeds maximum PES packet length".to_string());
     }
 
-    let packet_size = MPEG_PACK_HEADER
-        .len()
-        .checked_add(6)
-        .and_then(|size| size.checked_add(pes_length))
-        .ok_or_else(|| "VobSub PES packet size overflowed".to_string())?;
+    let packet_size = MPEG_PACK_HEADER.len() + 6 + pes_length;
     if out.len().saturating_add(packet_size) > MAX_EXTRACTED_SUB_SIZE {
         return Err("Extracted VobSub output exceeds supported size limit".to_string());
     }
@@ -1134,12 +1041,9 @@ fn encode_pts(pts: u64) -> [u8; 5] {
     ]
 }
 
-fn timestamp_to_ms(timestamp_ticks: u64, timescale_ns: u64) -> Result<u32, String> {
-    let value = (timestamp_ticks as u128)
-        .checked_mul(timescale_ns as u128)
-        .ok_or_else(|| "Matroska subtitle timestamp overflowed".to_string())?
-        / 1_000_000u128;
-    Ok(value.min(u32::MAX as u128) as u32)
+fn timestamp_to_ms(timestamp_ticks: u64, timescale_ns: u64) -> u32 {
+    let value = (timestamp_ticks as u128 * timescale_ns as u128) / 1_000_000u128;
+    value.min(u32::MAX as u128) as u32
 }
 
 fn format_timestamp(timestamp_ms: u32) -> String {
@@ -1310,7 +1214,6 @@ fn vint_width(first: u8) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::vobsub::{VobSubParser, parse_idx, parse_subtitle_packet};
-    use memchr::memchr;
     use miniz_oxide::deflate::compress_to_vec_zlib;
 
     #[test]
@@ -1637,23 +1540,8 @@ mod tests {
         let idx_header = extract_idx_header(idx_content);
         let spu = extract_first_spu_payload(sub_data);
 
-        let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
-        let info = element(
-            EBML_ID_SEGMENT_INFO,
-            &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
-        );
-        let track_entry = element(
-            EBML_ID_TRACK_ENTRY,
-            &[
-                element(EBML_ID_TRACK_NUMBER, &[1]),
-                element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
-                element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
-                element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
-                element(EBML_ID_LANGUAGE, b"eng"),
-            ]
-            .concat(),
-        );
-        let tracks = element(EBML_ID_TRACKS, &track_entry);
+        let (ebml_header, info, tracks) =
+            build_vobsub_track_fixture(&idx_header, 1_000_000, Some("eng"));
 
         let unknown_vint = [0x01u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
         let unknown_element = |id: u32, payload: &[u8]| -> Vec<u8> {
@@ -1738,24 +1626,8 @@ mod tests {
             block.push(flags);
             block.extend_from_slice(&spu);
 
-            let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
-            let info = element(
-                EBML_ID_SEGMENT_INFO,
-                &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
-            );
-            let tracks = element(
-                EBML_ID_TRACKS,
-                &element(
-                    EBML_ID_TRACK_ENTRY,
-                    &[
-                        element(EBML_ID_TRACK_NUMBER, &[1]),
-                        element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
-                        element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
-                        element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
-                    ]
-                    .concat(),
-                ),
-            );
+            let (ebml_header, info, tracks) =
+                build_vobsub_track_fixture(idx_header, 1_000_000, None);
             let cluster = element(
                 EBML_ID_CLUSTER,
                 &[
@@ -1792,24 +1664,8 @@ mod tests {
             (500_000u64, 4_000u64, 3_000u64, 2_000.0, 1_500.0),
             (2_000_000u64, 1_500u64, 1_250u64, 3_000.0, 2_500.0),
         ] {
-            let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
-            let info = element(
-                EBML_ID_SEGMENT_INFO,
-                &element(EBML_ID_TIMECODE_SCALE, &encode_uint(scale_ns)),
-            );
-            let tracks = element(
-                EBML_ID_TRACKS,
-                &element(
-                    EBML_ID_TRACK_ENTRY,
-                    &[
-                        element(EBML_ID_TRACK_NUMBER, &[1]),
-                        element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
-                        element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
-                        element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
-                    ]
-                    .concat(),
-                ),
-            );
+            let (ebml_header, info, tracks) =
+                build_vobsub_track_fixture(&idx_header, scale_ns, None);
             let bg = [
                 element(EBML_ID_BLOCK, &build_simple_block(1, 0, &spu)),
                 element(EBML_ID_BLOCK_DURATION, &encode_uint(dur_ticks)),
@@ -1857,24 +1713,8 @@ mod tests {
         let spu = extract_first_spu_payload(sub_data);
 
         let build = |cluster_ts: u64, rels: &[i16]| -> Vec<u8> {
-            let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
-            let info = element(
-                EBML_ID_SEGMENT_INFO,
-                &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
-            );
-            let tracks = element(
-                EBML_ID_TRACKS,
-                &element(
-                    EBML_ID_TRACK_ENTRY,
-                    &[
-                        element(EBML_ID_TRACK_NUMBER, &[1]),
-                        element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
-                        element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
-                        element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
-                    ]
-                    .concat(),
-                ),
-            );
+            let (ebml_header, info, tracks) =
+                build_vobsub_track_fixture(&idx_header, 1_000_000, None);
             let mut cluster_body = element(EBML_ID_CLUSTER_TIMESTAMP, &encode_uint(cluster_ts));
             for &rel in rels {
                 cluster_body.extend_from_slice(&element(
@@ -1932,24 +1772,7 @@ mod tests {
         let spu_dur_ms = (ref_parser.get_cue_end_time(0) - 1_000.0) as u64;
         assert!(spu_dur_ms > 500 && spu_dur_ms != 5000);
 
-        let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
-        let info = element(
-            EBML_ID_SEGMENT_INFO,
-            &element(EBML_ID_TIMECODE_SCALE, &[0x0F, 0x42, 0x40]),
-        );
-        let tracks = element(
-            EBML_ID_TRACKS,
-            &element(
-                EBML_ID_TRACK_ENTRY,
-                &[
-                    element(EBML_ID_TRACK_NUMBER, &[1]),
-                    element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
-                    element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
-                    element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
-                ]
-                .concat(),
-            ),
-        );
+        let (ebml_header, info, tracks) = build_vobsub_track_fixture(&idx_header, 1_000_000, None);
 
         let bg0 = element(
             EBML_ID_BLOCK_GROUP,
@@ -2460,77 +2283,36 @@ mod tests {
         header
     }
 
-    fn extract_first_spu_payload(sub_data: &[u8]) -> Vec<u8> {
-        let mut offset = 0usize;
-        let len = sub_data.len();
-        let mut chunks = Vec::new();
-        let mut expected_size = 0usize;
-        let mut collected = 0usize;
-
-        while offset < len.saturating_sub(4) {
-            let Some(pos) = memchr(0x00, &sub_data[offset..]) else {
-                break;
-            };
-            let candidate = offset + pos;
-            if candidate + 3 >= len
-                || sub_data[candidate + 1] != 0x00
-                || sub_data[candidate + 2] != 0x01
-            {
-                offset = candidate + 1;
-                continue;
-            }
-
-            let stream_id = sub_data[candidate + 3];
-            offset = candidate + 4;
-
-            if stream_id == 0xBA {
-                if offset < len && (sub_data[offset] & 0xC0) == 0x40 {
-                    offset += 9;
-                    let stuffing = sub_data[offset] as usize & 0x07;
-                    offset += 1 + stuffing;
-                } else {
-                    offset += 8;
-                }
-                continue;
-            }
-
-            if stream_id != 0xBD {
-                if offset + 2 > len {
-                    break;
-                }
-                let packet_len =
-                    u16::from_be_bytes([sub_data[offset], sub_data[offset + 1]]) as usize;
-                offset += 2 + packet_len;
-                continue;
-            }
-
-            if offset + 2 > len {
-                break;
-            }
-            let packet_len = u16::from_be_bytes([sub_data[offset], sub_data[offset + 1]]) as usize;
-            offset += 2;
-            let packet_end = offset + packet_len;
-
-            let header_data_len = sub_data[offset + 2] as usize;
-            offset += 3 + header_data_len;
-            offset += 1;
-
-            let payload = &sub_data[offset..packet_end];
-            if expected_size == 0 && payload.len() >= 2 {
-                expected_size = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-            }
-            collected += payload.len();
-            chunks.extend_from_slice(payload);
-
-            if expected_size > 0 && collected >= expected_size {
-                chunks.truncate(expected_size);
-                return chunks;
-            }
-
-            offset = packet_end;
+    fn build_vobsub_track_fixture(
+        idx_header: &str,
+        scale_ns: u64,
+        language: Option<&str>,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let ebml_header = element(EBML_ID_HEADER, &element(0x4286, &[0x01]));
+        let info = element(
+            EBML_ID_SEGMENT_INFO,
+            &element(EBML_ID_TIMECODE_SCALE, &encode_uint(scale_ns)),
+        );
+        let mut track_children = vec![
+            element(EBML_ID_TRACK_NUMBER, &[1]),
+            element(EBML_ID_TRACK_TYPE, &[MATROSKA_SUBTITLE_TRACK_TYPE as u8]),
+            element(EBML_ID_CODEC_ID, b"S_VOBSUB"),
+            element(EBML_ID_CODEC_PRIVATE, idx_header.as_bytes()),
+        ];
+        if let Some(lang) = language {
+            track_children.push(element(EBML_ID_LANGUAGE, lang.as_bytes()));
         }
+        let tracks = element(
+            EBML_ID_TRACKS,
+            &element(EBML_ID_TRACK_ENTRY, &track_children.concat()),
+        );
+        (ebml_header, info, tracks)
+    }
 
-        panic!("failed to extract raw VobSub payload from test fixture")
+    fn extract_first_spu_payload(sub_data: &[u8]) -> Vec<u8> {
+        let (packet, _, _) = crate::vobsub::sub_parser::scan_subtitle_packet_checked(sub_data, 0);
+        let packet = packet.expect("failed to extract raw VobSub payload from test fixture");
+        packet.packet_data.as_slice(sub_data).to_vec()
     }
 
     fn build_test_mks(
@@ -2573,22 +2355,20 @@ mod tests {
             element(EBML_ID_LANGUAGE, language.as_bytes()),
         ];
 
-        if !matches!(compression, TrackCompression::None) {
-            let compression_payload = match compression {
-                TrackCompression::Zlib => Vec::new(),
-                TrackCompression::HeaderStrip(_) => panic!(
-                    "header-strip test helper is not implemented for borrowed range compression state"
-                ),
-                TrackCompression::None => Vec::new(),
-            };
-
-            track_children.push(element(
-                EBML_ID_CONTENT_ENCODINGS,
-                &element(
-                    EBML_ID_CONTENT_ENCODING,
-                    &element(EBML_ID_CONTENT_COMPRESSION, &compression_payload),
-                ),
-            ));
+        match compression {
+            TrackCompression::None => {}
+            TrackCompression::Zlib => {
+                track_children.push(element(
+                    EBML_ID_CONTENT_ENCODINGS,
+                    &element(
+                        EBML_ID_CONTENT_ENCODING,
+                        &element(EBML_ID_CONTENT_COMPRESSION, &[]),
+                    ),
+                ));
+            }
+            TrackCompression::HeaderStrip(_) => panic!(
+                "header-strip test helper is not implemented for borrowed range compression state"
+            ),
         }
 
         let track_entry = element(EBML_ID_TRACK_ENTRY, &track_children.concat());

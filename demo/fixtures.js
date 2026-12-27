@@ -177,7 +177,7 @@ function encodeDvbField(bitmap, parity) {
   return out
 }
 
-function dvbObject(width, height, bitmap) {
+function dvbObject(bitmap) {
   const top = encodeDvbField(bitmap, 0)
   const bottom = encodeDvbField(bitmap, 1)
   return [
@@ -224,7 +224,7 @@ function dvbDisplaySet(pts90k, text, version) {
     0x00
   ]
   const clut = [0x00, version << 4, 0x01, 0x21, 0xff, 0x80, 0x80, 0x00]
-  const object = dvbObject(width, height, bitmap)
+  const object = dvbObject(bitmap)
   const payload = [0x20, 0x00]
   payload.push(...dvbSegment(0x10, 1, page))
   payload.push(...dvbSegment(0x11, 1, region))

@@ -160,60 +160,106 @@ describe('VideoFrameScheduler', () => {
   })
 })
 
-function createWatchdogFixture(withPlaybackState = true) {
+interface SchedulerFixtureOptions {
+  withPlaybackState?: boolean
+  evented?: boolean
+  frameAware?: boolean
+  paused?: boolean
+  ended?: boolean
+}
+
+function createSchedulerFixture(options: SchedulerFixtureOptions = {}) {
+  const {
+    withPlaybackState = true,
+    evented = false,
+    frameAware = true,
+    paused = false,
+    ended = false
+  } = options
   let now = 0
   let nextHandle = 1
+  let timerRequests = 0
+  let rafRequests = 0
   const timers = new Map<number, () => void>()
   const frames = new Map<number, VideoCallback>()
   const cancelledFrames: number[] = []
+  const listeners = new Map<string, Set<() => void>>()
   const animationFrames = createAnimationFrames()
   const ticks: number[] = []
-  const video = {
-    currentTime: 0,
-    paused: withPlaybackState ? false : undefined,
-    seeking: withPlaybackState ? false : undefined,
-    ended: withPlaybackState ? false : undefined,
-    readyState: withPlaybackState ? 4 : undefined,
-    requestVideoFrameCallback(callback: VideoCallback) {
-      const handle = nextHandle++
-      frames.set(handle, callback)
-      return handle
+
+  const animScheduler = {
+    request(callback: AnimationCallback): number {
+      rafRequests++
+      return animationFrames.scheduler.request(callback)
     },
-    cancelVideoFrameCallback(handle: number) {
-      cancelledFrames.push(handle)
-      frames.delete(handle)
+    cancel(handle: number): void {
+      animationFrames.scheduler.cancel(handle)
     }
   }
+
   const timer = {
     now: () => now,
     request(callback: () => void) {
+      timerRequests++
       const handle = nextHandle++
       timers.set(handle, callback)
-      return handle
+      return handle as unknown as ReturnType<typeof setTimeout>
     },
-    cancel(handle: number) {
-      timers.delete(handle)
+    cancel(handle: ReturnType<typeof setTimeout>) {
+      timers.delete(handle as unknown as number)
     }
   }
+
+  const video: {
+    currentTime: number
+    paused: boolean | undefined
+    seeking: boolean | undefined
+    ended: boolean | undefined
+    readyState: number | undefined
+    requestVideoFrameCallback?: (callback: VideoCallback) => number
+    cancelVideoFrameCallback?: (handle: number) => void
+    addEventListener?: (type: string, listener: () => void) => void
+    removeEventListener?: (type: string, listener: () => void) => void
+  } = {
+    currentTime: 0,
+    paused: withPlaybackState ? paused : undefined,
+    seeking: withPlaybackState ? false : undefined,
+    ended: withPlaybackState ? ended : undefined,
+    readyState: withPlaybackState ? 4 : undefined,
+    ...(frameAware
+      ? {
+          requestVideoFrameCallback(callback: VideoCallback) {
+            const handle = nextHandle++
+            frames.set(handle, callback)
+            return handle
+          },
+          cancelVideoFrameCallback(handle: number) {
+            cancelledFrames.push(handle)
+            frames.delete(handle)
+          }
+        }
+      : {}),
+    ...(evented
+      ? {
+          addEventListener(type: string, listener: () => void) {
+            if (!listeners.has(type)) listeners.set(type, new Set())
+            listeners.get(type)!.add(listener)
+          },
+          removeEventListener(type: string, listener: () => void) {
+            listeners.get(type)?.delete(listener)
+          }
+        }
+      : {})
+  }
+
   const scheduler = new VideoFrameScheduler(
     video,
-    true,
+    frameAware,
     (tick) => ticks.push(tick.mediaTime),
-    animationFrames.scheduler,
+    animScheduler,
     timer
   )
-  function sample(progress = 0.25, elapsed = 250) {
-    now += elapsed
-    video.currentTime += progress
-    const [handle, callback] = timers.entries().next().value!
-    timers.delete(handle)
-    callback()
-  }
-  function frame() {
-    const [handle, callback] = frames.entries().next().value!
-    frames.delete(handle)
-    callback(now, { mediaTime: video.currentTime, presentedFrames: 1 } as VideoFrameCallbackMetadata)
-  }
+
   return {
     scheduler,
     video,
@@ -221,19 +267,35 @@ function createWatchdogFixture(withPlaybackState = true) {
     timers,
     frames,
     cancelledFrames,
+    listeners,
     animationFrames,
     ticks,
-    sample,
-    frame,
+    getTimerRequests: () => timerRequests,
+    getRafRequests: () => rafRequests,
     setNow: (value: number) => {
       now = value
+    },
+    fire(type: string) {
+      for (const listener of [...(listeners.get(type) ?? [])]) listener()
+    },
+    frame(mediaTime?: number) {
+      const [handle, callback] = frames.entries().next().value!
+      frames.delete(handle)
+      callback(now, { mediaTime: mediaTime ?? video.currentTime, presentedFrames: 1 } as VideoFrameCallbackMetadata)
+    },
+    sample(progress = 0.25, elapsed = 250) {
+      now += elapsed
+      video.currentTime += progress
+      const [handle, callback] = timers.entries().next().value!
+      timers.delete(handle)
+      callback()
     }
   }
 }
 
 describe('VideoFrameScheduler watchdog', () => {
   test('recovers missing callbacks and ignores their late delivery', () => {
-    const f = createWatchdogFixture()
+    const f = createSchedulerFixture()
     f.scheduler.start()
     const stale = [...f.frames.values()][0]!
     for (let i = 0; i < 4; i++) f.sample()
@@ -250,7 +312,7 @@ describe('VideoFrameScheduler watchdog', () => {
   })
 
   test('recovers with lightweight video sources that omit playback state', () => {
-    const f = createWatchdogFixture(false)
+    const f = createSchedulerFixture({ withPlaybackState: false })
     f.scheduler.start()
     for (let i = 0; i < 4; i++) f.sample()
     expect(f.scheduler.mode).toBe('animation-frame')
@@ -258,7 +320,7 @@ describe('VideoFrameScheduler watchdog', () => {
   })
 
   test('keeps scheduling when the frame consumer throws', () => {
-    const f = createWatchdogFixture()
+    const f = createSchedulerFixture()
     const scheduler = new VideoFrameScheduler(
       f.video,
       true,
@@ -278,7 +340,7 @@ describe('VideoFrameScheduler watchdog', () => {
   })
 
   test('healthy and sparse callbacks reset evidence, then dropout recovers', () => {
-    const f = createWatchdogFixture()
+    const f = createSchedulerFixture()
     f.scheduler.start()
     for (let cycle = 0; cycle < 3; cycle++) {
       for (let i = 0; i < 3; i++) f.sample()
@@ -292,7 +354,7 @@ describe('VideoFrameScheduler watchdog', () => {
 
   test('identical currentTime and interrupted playback reset evidence', () => {
     for (const state of ['paused', 'seeking', 'ended', 'buffering', 'stationary', 'gap'] as const) {
-      const f = createWatchdogFixture()
+      const f = createSchedulerFixture()
       f.scheduler.start()
       for (let i = 0; i < 3; i++) f.sample()
       if (state === 'buffering') f.video.readyState = 2
@@ -314,7 +376,7 @@ describe('VideoFrameScheduler watchdog', () => {
   })
 
   test('quantized currentTime preserves progress but equal samples never trigger fallback', () => {
-    const f = createWatchdogFixture()
+    const f = createSchedulerFixture()
     f.scheduler.start()
     for (const progress of [0.1, 0, 0.1, 0, 0.1]) {
       f.sample(progress)
@@ -326,7 +388,7 @@ describe('VideoFrameScheduler watchdog', () => {
 
   test('backwards and nonfinite media clocks reset evidence and can recover', () => {
     for (const currentTime of [-1, Number.NaN, Infinity]) {
-      const f = createWatchdogFixture()
+      const f = createSchedulerFixture()
       f.scheduler.start()
       for (let i = 0; i < 3; i++) f.sample()
       f.video.currentTime = currentTime
@@ -345,7 +407,7 @@ describe('VideoFrameScheduler watchdog', () => {
 
   test('backwards and nonfinite watchdog clocks discard stale evidence', () => {
     for (const now of [-100, Number.NaN, Infinity]) {
-      const f = createWatchdogFixture()
+      const f = createSchedulerFixture()
       f.scheduler.start()
       for (let i = 0; i < 3; i++) f.sample()
       f.setNow(now)
@@ -363,7 +425,7 @@ describe('VideoFrameScheduler watchdog', () => {
 
   test('absent or throwing cancellation cannot revive callbacks after fallback', () => {
     for (const throws of [false, true]) {
-      const f = createWatchdogFixture()
+      const f = createSchedulerFixture()
       if (throws)
         f.video.cancelVideoFrameCallback = () => {
           throw new Error('detached')
@@ -388,7 +450,7 @@ describe('VideoFrameScheduler watchdog', () => {
     const timers = new Map<number, () => void>()
     const delays: number[] = []
     const cancelled: number[] = []
-    const f = createWatchdogFixture()
+    const f = createSchedulerFixture()
     const scheduler = new VideoFrameScheduler(f.video, true, () => {}, f.animationFrames.scheduler)
     try {
       Object.defineProperty(performance, 'now', { configurable: true, value: () => now })
@@ -432,7 +494,7 @@ describe('VideoFrameScheduler watchdog', () => {
   })
 
   test('stop cancels watchdog and frames; stale callbacks cannot alter restarted work', () => {
-    const f = createWatchdogFixture()
+    const f = createSchedulerFixture()
     f.scheduler.start()
     const staleTimer = [...f.timers.values()][0]!
     const staleFrame = [...f.frames.values()][0]!
@@ -452,8 +514,8 @@ describe('VideoFrameScheduler watchdog', () => {
 
   test('request exceptions immediately fall back, including after a healthy frame', () => {
     for (const afterFrame of [false, true]) {
-      const f = createWatchdogFixture()
-      const request = f.video.requestVideoFrameCallback
+      const f = createSchedulerFixture()
+      const request = f.video.requestVideoFrameCallback!
       let requests = 0
       f.video.requestVideoFrameCallback = (callback) => {
         if (!afterFrame || requests++ > 0) throw new Error('unavailable')
@@ -469,7 +531,7 @@ describe('VideoFrameScheduler watchdog', () => {
   })
 
   test('stale animation callback cannot clear restarted animation work', () => {
-    const f = createWatchdogFixture()
+    const f = createSchedulerFixture()
     f.video.requestVideoFrameCallback = () => {
       throw new Error('unavailable')
     }
@@ -483,107 +545,9 @@ describe('VideoFrameScheduler watchdog', () => {
   })
 })
 
-function createEventedVideoFixture(options: { frameAware?: boolean; paused?: boolean; ended?: boolean } = {}) {
-  const { frameAware = true, paused = true, ended = false } = options
-  let now = 0
-  let nextHandle = 1
-  const timers = new Map<number, () => void>()
-  const frames = new Map<number, VideoCallback>()
-  const listeners = new Map<string, Set<() => void>>()
-  const animationFrames = createAnimationFrames()
-  const ticks: number[] = []
-  let timerRequests = 0
-  let rafRequests = 0
-
-  const animScheduler = {
-    request(cb: AnimationCallback): number {
-      rafRequests++
-      return animationFrames.scheduler.request(cb)
-    },
-    cancel(handle: number): void {
-      animationFrames.scheduler.cancel(handle)
-    }
-  }
-
-  const timer = {
-    now: () => now,
-    request(callback: () => void) {
-      timerRequests++
-      const handle = nextHandle++
-      timers.set(handle, callback)
-      return handle as unknown as ReturnType<typeof setTimeout>
-    },
-    cancel(handle: ReturnType<typeof setTimeout>) {
-      timers.delete(handle as unknown as number)
-    }
-  }
-
-  const video = {
-    currentTime: 0,
-    paused,
-    seeking: false,
-    ended,
-    readyState: 4,
-    ...(frameAware
-      ? {
-          requestVideoFrameCallback(callback: VideoCallback) {
-            const handle = nextHandle++
-            frames.set(handle, callback)
-            return handle
-          },
-          cancelVideoFrameCallback(handle: number) {
-            frames.delete(handle)
-          }
-        }
-      : {}),
-    addEventListener(type: string, listener: () => void) {
-      if (!listeners.has(type)) listeners.set(type, new Set())
-      listeners.get(type)!.add(listener)
-    },
-    removeEventListener(type: string, listener: () => void) {
-      listeners.get(type)?.delete(listener)
-    }
-  }
-
-  const scheduler = new VideoFrameScheduler(
-    video,
-    frameAware,
-    (tick) => ticks.push(tick.mediaTime),
-    animScheduler,
-    timer
-  )
-
-  return {
-    scheduler,
-    video,
-    timers,
-    frames,
-    listeners,
-    animationFrames,
-    ticks,
-    getTimerRequests: () => timerRequests,
-    getRafRequests: () => rafRequests,
-    fire(type: string) {
-      for (const listener of [...(listeners.get(type) ?? [])]) listener()
-    },
-    frame(mediaTime?: number) {
-      const [handle, cb] = frames.entries().next().value!
-      frames.delete(handle)
-      cb(now, { mediaTime: mediaTime ?? video.currentTime, presentedFrames: 1 } as VideoFrameCallbackMetadata)
-    },
-    sample(progress = 0.25, elapsed = 250) {
-      now += elapsed
-      video.currentTime += progress
-      const [handle, cb] = timers.entries().next().value!
-      timers.delete(handle)
-      cb()
-    }
-  }
-}
-
 describe('VideoFrameScheduler idle suspension and healthy watchdog disarm', () => {
   test('suspends animation-frame loop while paused or ended and resumes on play/playing', () => {
-    const f = createEventedVideoFixture({ frameAware: false, paused: true })
+    const f = createSchedulerFixture({ evented: true, frameAware: false, paused: true })
     f.scheduler.start()
 
     expect(f.scheduler.mode).toBe('animation-frame')
@@ -614,7 +578,7 @@ describe('VideoFrameScheduler idle suspension and healthy watchdog disarm', () =
   })
 
   test('suspends video-frame watchdog while paused and disarms once RVFC is healthy', () => {
-    const f = createEventedVideoFixture({ frameAware: true, paused: true })
+    const f = createSchedulerFixture({ evented: true, frameAware: true, paused: true })
     f.scheduler.start()
 
     expect(f.frames.size).toBe(0)

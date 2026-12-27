@@ -421,27 +421,6 @@ export interface FrameData {
   preTrimmed?: boolean
 }
 
-export interface WorkerSessionMetadata {
-  format: SubtitleFormatName
-  cueCount: number
-  screenWidth: number
-  screenHeight: number
-  language?: string
-  trackId?: string
-  hasIdxMetadata?: boolean
-}
-
-export interface WorkerOffscreenDisplaySettings {
-  scale: number
-  aspectMode: SubtitleAspectMode
-  verticalOffset: number
-  horizontalOffset: number
-  horizontalAlign: SubtitleHorizontalAlign
-  bottomPadding: number
-  safeArea: number
-  opacity: number
-}
-
 export type WorkerRequest =
   | { type: 'init'; wasmUrl: string; glueUrl?: string }
   | { type: 'loadPgs'; sessionId: string; data: ArrayBuffer }
@@ -499,20 +478,20 @@ export type WorkerRequest =
       epoch?: number
       canvasWidth: number
       canvasHeight: number
-      displaySettings: WorkerOffscreenDisplaySettings
+      displaySettings: SubtitleDisplaySettings
     }
 
 export type WorkerOffscreenPresentStatus = 'rendered' | 'cleared' | 'empty' | 'failed'
 
 export type WorkerResponse =
   | { type: 'initComplete'; success: boolean; error?: string }
-  | { type: 'pgsLoaded'; count: number; byteLength: number; metadata: WorkerSessionMetadata; timestamps: Float64Array }
+  | { type: 'pgsLoaded'; count: number; byteLength: number; metadata: SubtitleParserMetadata; timestamps: Float64Array }
   | {
       type: 'pgsProgress'
       count: number
       added: number
       partial: boolean
-      metadata: WorkerSessionMetadata
+      metadata: SubtitleParserMetadata
       timestamps: Float64Array
       timestampBase?: number
     }
@@ -520,7 +499,7 @@ export type WorkerResponse =
       type: 'dvbLoaded'
       count: number
       byteLength: number
-      metadata: WorkerSessionMetadata
+      metadata: SubtitleParserMetadata
       timestamps: Float64Array
       endTimestamps: Float64Array
     }
@@ -529,18 +508,18 @@ export type WorkerResponse =
       count: number
       added: number
       partial: boolean
-      metadata: WorkerSessionMetadata
+      metadata: SubtitleParserMetadata
       timestamps: Float64Array
       endTimestamps: Float64Array
       timestampBase?: number
     }
-  | { type: 'vobSubLoaded'; count: number; metadata: WorkerSessionMetadata; timestamps: Float64Array }
+  | { type: 'vobSubLoaded'; count: number; metadata: SubtitleParserMetadata; timestamps: Float64Array }
   | {
       type: 'vobSubProgress'
       count: number
       partial: boolean
       hasSubData: boolean
-      metadata: WorkerSessionMetadata
+      metadata: SubtitleParserMetadata
       timestamps: Float64Array
       filePositions?: Float64Array
     }
@@ -604,8 +583,4 @@ export interface AutoSubtitleSource {
 }
 
 /** Options for auto-detecting PGS/VobSub/DVB input. */
-export interface AutoVideoSubtitleOptions extends Omit<VideoVobSubOptions, 'subUrl' | 'idxUrl'> {
-  subUrl?: string
-  idxUrl?: string
-  fileName?: string
-}
+export type AutoVideoSubtitleOptions = VideoVobSubOptions

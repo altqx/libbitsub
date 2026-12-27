@@ -84,7 +84,7 @@ function resolveVideoElement(player: VideoJsPlayerLike): HTMLVideoElement | null
  * Safe to call multiple times — subsequent calls are no-ops once registered.
  */
 export function registerBitSubPlugin(videojs: VideoJsLike, pluginName = 'bitsub'): void {
-  const existing = typeof videojs.getPlugin === 'function' ? videojs.getPlugin(pluginName) : undefined
+  const existing = videojs.getPlugin(pluginName)
   if (existing && (existing as { __libbitsubPlugin?: boolean }).__libbitsubPlugin) {
     return
   }
@@ -194,14 +194,7 @@ export function registerBitSubPlugin(videojs: VideoJsLike, pluginName = 'bitsub'
 }
 
 /**
- * Ambient augmentation helper for apps using the default plugin name `bitsub`.
- *
- * @example
- * ```ts
- * import 'libbitsub/videojs' // side-effect free; types only when referenced
- * // or in a global.d.ts:
- * // import type {} from 'libbitsub/videojs'
- * ```
+ * Video.js player intersection type with the default `bitsub` plugin method.
  *
  * For full player typing, extend your video.js module:
  * ```ts

@@ -882,47 +882,30 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
         glueUrl: 'https://example.test/libbitsub_encode.js'
       })
 
+      const encodePgsRequest = {
+        type: 'encodePgs' as const,
+        cues: [],
+        options: {
+          screenWidth: 640,
+          screenHeight: 360,
+          fpsCode: 0,
+          matrixCode: 0,
+          ditherCode: 0,
+          timelineCode: 0,
+          strictBluray: true,
+          paletteFadeFps: -1
+        }
+      }
+
       const progress: EncodeProgressEvent[] = []
-      const bytes = await worker.run<Uint8Array>(
-        {
-          type: 'encodePgs',
-          cues: [],
-          options: {
-            screenWidth: 640,
-            screenHeight: 360,
-            fpsCode: 0,
-            matrixCode: 0,
-            ditherCode: 0,
-            timelineCode: 0,
-            strictBluray: true,
-            paletteFadeFps: -1
-          }
-        },
-        { onProgress: (e) => progress.push(e) }
-      )
+      const bytes = await worker.run<Uint8Array>(encodePgsRequest, { onProgress: (e) => progress.push(e) })
       expect(Array.from(bytes)).toEqual([0x50, 0x47, 0x00])
       expect(progress.length).toBe(1)
       expect(worker.isReady).toBe(true)
 
       holdNextJob = true
       const abortController = new AbortController()
-      const hungPromise = worker.run<Uint8Array>(
-        {
-          type: 'encodePgs',
-          cues: [],
-          options: {
-            screenWidth: 640,
-            screenHeight: 360,
-            fpsCode: 0,
-            matrixCode: 0,
-            ditherCode: 0,
-            timelineCode: 0,
-            strictBluray: true,
-            paletteFadeFps: -1
-          }
-        },
-        { signal: abortController.signal }
-      )
+      const hungPromise = worker.run<Uint8Array>(encodePgsRequest, { signal: abortController.signal })
       abortController.abort()
       let abortErr: unknown
       try {
@@ -936,20 +919,7 @@ describe('Progress reporting, AbortSignal cancellation, and Web Worker fallback/
       expect(worker.isReady).toBe(false)
 
       holdNextJob = false
-      const respawnedBytes = await worker.run<Uint8Array>({
-        type: 'encodePgs',
-        cues: [],
-        options: {
-          screenWidth: 640,
-          screenHeight: 360,
-          fpsCode: 0,
-          matrixCode: 0,
-          ditherCode: 0,
-          timelineCode: 0,
-          strictBluray: true,
-          paletteFadeFps: -1
-        }
-      })
+      const respawnedBytes = await worker.run<Uint8Array>(encodePgsRequest)
       expect(Array.from(respawnedBytes)).toEqual([0x50, 0x47, 0x00])
       expect(initMessages.length).toBe(2)
       expect(initMessages[1].wasmModule).toBeInstanceOf(WebAssembly.Module)

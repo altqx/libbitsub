@@ -209,11 +209,9 @@ impl Default for DisplaySet {
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedDisplaySet {
     pub pts: u32,
-    pub dts: u32,
     pub composition: Option<PresentationCompositionSegment>,
     pub palettes: Vec<PaletteDefinitionSegment>,
     pub objects: Vec<IndexedObjectSegment>,
-    pub windows: Vec<WindowDefinitionSegment>,
 }
 
 impl IndexedDisplaySet {
@@ -221,11 +219,9 @@ impl IndexedDisplaySet {
     pub fn new() -> Self {
         Self {
             pts: 0,
-            dts: 0,
             composition: None,
             palettes: Vec::new(),
             objects: Vec::new(),
-            windows: Vec::new(),
         }
     }
 
@@ -243,7 +239,7 @@ impl IndexedDisplaySet {
         zero_copy: bool,
     ) -> SegmentFeedAttempt {
         let slice = &buf[base_offset..];
-        let (pts, dts, segment_type, header_len, segment_size) =
+        let (pts, _, segment_type, header_len, segment_size) =
             match parse_segment_header(slice, include_header) {
                 Ok(parsed) => parsed,
                 Err(attempt) => return attempt,
@@ -251,7 +247,6 @@ impl IndexedDisplaySet {
 
         if include_header && self.pts == 0 {
             self.pts = pts;
-            self.dts = dts;
         }
 
         let payload_start = base_offset + header_len;
@@ -284,23 +279,13 @@ impl IndexedDisplaySet {
                     PresentationCompositionSegment::parse(&mut segment_reader, segment_size)
                 {
                     self.pts = pts;
-                    self.dts = dts;
                     self.composition = Some(composition);
-                }
-            }
-            Ok(SegmentType::WindowDefinition) => {
-                let mut segment_reader =
-                    BigEndianReader::new(&buf[payload_start..payload_start + segment_size]);
-                if let Some(window) =
-                    WindowDefinitionSegment::parse(&mut segment_reader, segment_size)
-                {
-                    self.windows.push(window);
                 }
             }
             Ok(SegmentType::End) => {
                 return SegmentFeedAttempt::End(total);
             }
-            Err(_) => {}
+            Ok(SegmentType::WindowDefinition) | Err(_) => {}
         }
 
         SegmentFeedAttempt::Segment(total)

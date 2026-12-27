@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test'
 
+import { saveGlobals } from './test-harness'
 import { getOrCreateWorker, isWorkerReady, ready, resetWorkerForTests, sendToWorker, warmup } from './worker'
 
 class MockWorker {
@@ -43,20 +44,10 @@ class MockWorker {
   }
 }
 
-let originalWorkerDescriptor: PropertyDescriptor | undefined
-let originalWindowDescriptor: PropertyDescriptor | undefined
-
-function restoreGlobal(name: 'Worker' | 'window', descriptor: PropertyDescriptor | undefined): void {
-  if (descriptor) {
-    Object.defineProperty(globalThis, name, descriptor)
-  } else {
-    Reflect.deleteProperty(globalThis, name)
-  }
-}
+let restoreGlobals: (() => void) | undefined
 
 beforeAll(() => {
-  originalWorkerDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
-  originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  restoreGlobals = saveGlobals(['Worker', 'window'])
   Object.defineProperty(globalThis, 'Worker', {
     configurable: true,
     writable: true,
@@ -84,8 +75,7 @@ beforeEach(() => {
 
 afterAll(() => {
   resetWorkerForTests()
-  restoreGlobal('Worker', originalWorkerDescriptor)
-  restoreGlobal('window', originalWindowDescriptor)
+  restoreGlobals?.()
 })
 
 test('rejects an initialization error from the worker', async () => {
@@ -126,7 +116,8 @@ test('warmup and ready share a single worker-init promise', async () => {
   await Promise.all([warm, wait, viaGet])
   expect(isWorkerReady()).toBe(true)
   await expect(ready()).resolves.toBeUndefined()
-  expect(MockWorker.initMessages.filter((message) => message.type === 'init')).toHaveLength(1)
+  expect(MockWorker.initMessages).toHaveLength(1)
+  expect(MockWorker.instances).toHaveLength(1)
 })
 
 test('does not publish the shared worker when WASM init fails', async () => {

@@ -168,7 +168,6 @@ function readEbmlVint(binary: Uint8Array, offset: number, keepMarker: boolean): 
   while ((firstByte & mask) === 0) {
     mask >>= 1
     length += 1
-    if (mask === 0 || length > 8) return null
   }
 
   if (offset + length > binary.length) return null
@@ -208,13 +207,10 @@ function readEbmlElementBounds(
   return { id: id.value, dataStart, dataEnd }
 }
 
-function readMatroskaDocType(binary: Uint8Array, limit: number): string | null {
-  const header = readEbmlElementBounds(binary, 0, limit)
-  if (!header || header.id !== EBML_HEADER_ID) return null
-
-  let offset = header.dataStart
-  while (offset < header.dataEnd) {
-    const element = readEbmlElementBounds(binary, offset, header.dataEnd)
+function readMatroskaDocType(binary: Uint8Array, start: number, end: number): string | null {
+  let offset = start
+  while (offset < end) {
+    const element = readEbmlElementBounds(binary, offset, end)
     if (!element) return null
 
     if (element.id === EBML_DOC_TYPE_ID) {
@@ -310,11 +306,10 @@ function looksLikeMksBinary(binary: Uint8Array): boolean {
   const probeLength = Math.min(binary.length, MAX_MKS_PROBE_BYTES)
   if (probeLength < 4) return false
 
-  const docType = readMatroskaDocType(binary, probeLength)
-  if (docType !== 'matroska') return false
-
   const header = readEbmlElementBounds(binary, 0, probeLength)
   if (!header || header.id !== EBML_HEADER_ID) return false
+
+  if (readMatroskaDocType(binary, header.dataStart, header.dataEnd) !== 'matroska') return false
 
   return hasVobSubTrack(binary, header.dataEnd, probeLength)
 }
@@ -393,7 +388,7 @@ export function convertFrameData(frame: FrameData): SubtitleData {
   return { width: frame.width, height: frame.height, compositionData }
 }
 
-const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
+export const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
 
 export function trimTransparentImageData(
   pixels: Uint8Array | Uint8ClampedArray,
@@ -689,14 +684,7 @@ export function setCachedFrame(
   frame: SubtitleData | null,
   renderIssue: string | null = null
 ): void {
-  if (state.frameCache.has(index)) {
-    state.frameCache.delete(index)
-  }
-
-  if (state.renderIssues.has(index)) {
-    state.renderIssues.delete(index)
-  }
-
+  state.frameCache.delete(index)
   state.frameCache.set(index, frame)
   state.renderIssues.set(index, renderIssue)
 

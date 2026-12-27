@@ -29,9 +29,7 @@ impl PaletteDefinitionSegment {
             let cb = reader.read_u8()?;
             let a = reader.read_u8()?;
 
-            if entry_id < 256 {
-                rgba[entry_id] = ycbcr_to_rgba(y, cb, cr, a);
-            }
+            rgba[entry_id] = ycbcr_to_rgba(y, cb, cr, a);
         }
 
         Some(Self { id, version, rgba })

@@ -77,11 +77,6 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
-    fn get_bit(&mut self) -> Option<u32> {
-        self.get_bits(1)
-    }
-
-    #[inline(always)]
     fn byte_pos(&self) -> usize {
         self.byte_idx - (self.bit_count as usize >> 3)
     }
@@ -161,9 +156,6 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
     }
 
     while x_pos < width {
-        if reader.bit_count < MAX_2BIT_TOKEN_BITS {
-            reader.refill();
-        }
         while x_pos < width && reader.bit_count >= MAX_2BIT_TOKEN_BITS {
             let bits = reader.take_unchecked(2) as usize;
             if bits != 0 {
@@ -243,7 +235,7 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
             continue;
         }
 
-        let flag = reader.get_bit().unwrap_or(0);
+        let flag = reader.get_bits(1).unwrap_or(0);
         if flag == 1 {
             let run_length = reader.get_bits(3).unwrap_or(0) as usize + 3;
             let value = reader.get_bits(2).unwrap_or(0) as usize;
@@ -256,7 +248,7 @@ fn read_2bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
                 NON_MOD && value == 1,
             );
         } else {
-            let flag2 = reader.get_bit().unwrap_or(0);
+            let flag2 = reader.get_bits(1).unwrap_or(0);
             if flag2 == 0 {
                 match reader.get_bits(2).unwrap_or(0) {
                     2 => {
@@ -341,9 +333,6 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
     }
 
     while x_pos < width {
-        if reader.bit_count < MAX_4BIT_TOKEN_BITS {
-            reader.refill();
-        }
         while x_pos < width && reader.bit_count >= MAX_4BIT_TOKEN_BITS {
             let bits = reader.take_unchecked(4) as usize;
             if bits != 0 {
@@ -427,7 +416,7 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
             continue;
         }
 
-        let flag = reader.get_bit().unwrap_or(0);
+        let flag = reader.get_bits(1).unwrap_or(0);
         if flag == 0 {
             let run_length = reader.get_bits(3).unwrap_or(0) as usize;
             if run_length == 0 {
@@ -435,7 +424,7 @@ fn read_4bit_string_inner<const NON_MOD: bool, const IDENTITY: bool>(
             }
             write_run(dest, &mut x_pos, width, zero_mapped, run_length + 2, false);
         } else {
-            let flag2 = reader.get_bit().unwrap_or(0);
+            let flag2 = reader.get_bits(1).unwrap_or(0);
             if flag2 == 0 {
                 let run_length = reader.get_bits(2).unwrap_or(0) as usize + 4;
                 let value = reader.get_bits(4).unwrap_or(0) as usize;

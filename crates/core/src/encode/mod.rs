@@ -441,16 +441,41 @@ impl EncodeRegion {
     /// True if two regions have any overlapping screen pixels.
     #[inline]
     pub fn overlaps(&self, other: &Self) -> bool {
-        let ax1 = self.x as u32;
-        let ay1 = self.y as u32;
-        let ax2 = ax1 + self.width as u32;
-        let ay2 = ay1 + self.height as u32;
-        let bx1 = other.x as u32;
-        let by1 = other.y as u32;
-        let bx2 = bx1 + other.width as u32;
-        let by2 = by1 + other.height as u32;
-        ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
+        rects_overlap(
+            (self.x, self.y, self.width, self.height),
+            (other.x, other.y, other.width, other.height),
+        )
     }
+}
+
+#[inline]
+pub(crate) fn rects_overlap(a: (u16, u16, u16, u16), b: (u16, u16, u16, u16)) -> bool {
+    let ax1 = a.0 as u32;
+    let ay1 = a.1 as u32;
+    let ax2 = ax1 + a.2 as u32;
+    let ay2 = ay1 + a.3 as u32;
+    let bx1 = b.0 as u32;
+    let by1 = b.1 as u32;
+    let bx2 = bx1 + b.2 as u32;
+    let by2 = by1 + b.3 as u32;
+    ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
+}
+
+#[inline]
+pub(crate) fn encode_pes_pts(pts_90k: u64) -> [u8; 5] {
+    let pts = pts_90k & 0x1_FFFF_FFFF;
+    [
+        ((((pts >> 30) & 0x07) as u8) << 1) | 0x21,
+        ((pts >> 22) & 0xFF) as u8,
+        ((((pts >> 15) & 0x7F) as u8) << 1) | 0x01,
+        ((pts >> 7) & 0xFF) as u8,
+        (((pts & 0x7F) as u8) << 1) | 0x01,
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn solid_rgba(w: u16, h: u16, color: [u8; 4]) -> Vec<u8> {
+    color.repeat(w as usize * h as usize)
 }
 
 /// Optional fade metadata attached to a cue so PGS encoders can emit lightweight
@@ -517,10 +542,6 @@ pub fn blend_rgba_pixel(dst: &mut [u8; 4], src: [u8; 4]) {
     let da = dst[3] as u32;
     let inv_sa = 255 - sa;
     let out_a = sa * 255 + da * inv_sa;
-    if out_a == 0 {
-        *dst = [0, 0, 0, 0];
-        return;
-    }
     for c in 0..3 {
         let num = src[c] as u32 * sa * 255 + dst[c] as u32 * da * inv_sa;
         dst[c] = ((num + out_a / 2) / out_a).min(255) as u8;
@@ -766,7 +787,6 @@ pub(crate) fn composite_region_refs_to_rgba(
     Some(EncodeRegion::from_rgba(new_x, new_y, new_w, new_h, trimmed))
 }
 
-#[derive(Clone)]
 struct RegionBBoxGroup {
     member_indices: Vec<usize>,
     x1: u32,
@@ -1017,9 +1037,6 @@ fn flatten_overlapping_cues(
     for win in points.windows(2) {
         let seg_start = win[0];
         let seg_end = win[1];
-        if seg_end <= seg_start {
-            continue;
-        }
 
         while let Some(&Reverse((end_ms, rank))) = end_heap.peek() {
             if end_ms <= seg_start {
@@ -1274,14 +1291,64 @@ mod tests {
             EncodeCue::new(5000, 7000, vec![r2.clone()]),
             EncodeCue::new(1000, 3000, vec![r1.clone()]),
         ];
+        let ground_truth = vec![
+            EncodeCue::new(1000, 3000, vec![r1.clone()]),
+            EncodeCue::new(5000, 7000, vec![r2.clone()]),
+        ];
+
         let expected = flatten_timeline(&cues, 1920, 1080, TimelineMode::FlattenOverlaps).unwrap();
-        let owned = flatten_timeline_owned(cues.clone(), 1920, 1080, TimelineMode::FlattenOverlaps)
-            .unwrap();
+        assert_eq!(expected, ground_truth);
+
+        let owned_unsorted =
+            flatten_timeline_owned(cues.clone(), 1920, 1080, TimelineMode::FlattenOverlaps)
+                .unwrap();
+        assert_eq!(owned_unsorted, expected);
+
+        let owned_sorted = flatten_timeline_owned(
+            ground_truth.clone(),
+            1920,
+            1080,
+            TimelineMode::FlattenOverlaps,
+        )
+        .unwrap();
+        assert_eq!(owned_sorted, ground_truth);
+
         let cow = flatten_timeline_cow(&cues, 1920, 1080, TimelineMode::FlattenOverlaps).unwrap();
-        assert_eq!(owned, expected);
+        assert_eq!(cow.len(), 2);
+        assert!(cow.iter().all(|c| matches!(c, Cow::Borrowed(_))));
+        assert_eq!(cow[0].as_ref(), &ground_truth[0]);
+        assert_eq!(cow[1].as_ref(), &ground_truth[1]);
+
+        let overlapping = vec![
+            EncodeCue::new(1000, 5000, vec![r1.clone()]),
+            EncodeCue::new(3000, 6000, vec![r2.clone()]),
+        ];
+        let owned_overlap =
+            flatten_timeline_owned(overlapping, 1920, 1080, TimelineMode::FlattenOverlaps).unwrap();
+        assert_eq!(owned_overlap.len(), 3);
         assert_eq!(
-            cow.into_iter().map(Cow::into_owned).collect::<Vec<_>>(),
-            expected
+            (
+                owned_overlap[0].start_ms,
+                owned_overlap[0].end_ms,
+                owned_overlap[0].regions.len()
+            ),
+            (1000, 3000, 1)
+        );
+        assert_eq!(
+            (
+                owned_overlap[1].start_ms,
+                owned_overlap[1].end_ms,
+                owned_overlap[1].regions.len()
+            ),
+            (3000, 5000, 2)
+        );
+        assert_eq!(
+            (
+                owned_overlap[2].start_ms,
+                owned_overlap[2].end_ms,
+                owned_overlap[2].regions.len()
+            ),
+            (5000, 6000, 1)
         );
     }
 

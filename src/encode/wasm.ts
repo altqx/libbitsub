@@ -147,37 +147,27 @@ export async function initEncodeWasm(
 
   const pending = (async () => {
     const mod = await import('../../pkg-encode/libbitsub_encode')
+    let compiled: WebAssembly.Module
 
     if (wasmSource instanceof WebAssembly.Module) {
-      await mod.default({ module_or_path: wasmSource })
-      compiledEncodeWasmModule = wasmSource
-      encodeWasmModule = mod
-      return
-    }
-
-    if (wasmSource instanceof Uint8Array || wasmSource instanceof ArrayBuffer) {
+      compiled = wasmSource
+    } else if (wasmSource instanceof Uint8Array || wasmSource instanceof ArrayBuffer) {
       const bytes: BufferSource =
         wasmSource instanceof ArrayBuffer
           ? wasmSource
           : wasmSource.buffer instanceof ArrayBuffer
             ? (wasmSource as Uint8Array<ArrayBuffer>)
             : wasmSource.slice()
-      const compiled = await WebAssembly.compile(bytes)
-      await mod.default({ module_or_path: compiled })
-      compiledEncodeWasmModule = compiled
-      encodeWasmModule = mod
-      return
+      compiled = await WebAssembly.compile(bytes)
+    } else {
+      compiled =
+        !wasmSource && compiledEncodeWasmModule
+          ? compiledEncodeWasmModule
+          : await compileWasmFromUrl(resolveWasmUrl(wasmSource))
     }
-
-    const compiled =
-      !wasmSource && compiledEncodeWasmModule
-        ? compiledEncodeWasmModule
-        : await compileWasmFromUrl(resolveWasmUrl(wasmSource))
 
     await mod.default({ module_or_path: compiled })
-    if (!wasmSource || !compiledEncodeWasmModule) {
-      compiledEncodeWasmModule = compiled
-    }
+    compiledEncodeWasmModule ??= compiled
     encodeWasmModule = mod
   })()
 

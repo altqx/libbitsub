@@ -171,10 +171,6 @@ pub fn scan_indexed_opaque_bounds(
         None => (0, 0, width, height),
     };
 
-    if x0 >= x1_excl || y0 >= y1_excl {
-        return None;
-    }
-
     let mut any_opaque = false;
     let mut first_transparent: Option<u8> = None;
     for (idx, &is_opaque) in opaque.iter().enumerate() {
@@ -340,10 +336,6 @@ pub fn scan_indexed_opaque_bounds(
         }
     }
 
-    if min_x >= x1_excl || max_x < min_x {
-        return None;
-    }
-
     Some((
         min_x as u16,
         min_y as u16,
@@ -412,10 +404,6 @@ pub fn scan_rgba_opaque_bounds(
         if min_x == 0 && max_x + 1 == width {
             break;
         }
-    }
-
-    if min_x >= width || max_x < min_x {
-        return None;
     }
 
     Some((

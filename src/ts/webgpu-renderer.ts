@@ -419,12 +419,6 @@ export class WebGPURenderer {
         alphaMode: 'premultiplied'
       })
     }
-
-    this.uniformScratch[0] = width
-    this.uniformScratch[1] = height
-    this.uniformScratch[2] = 1
-    this.uniformScratch[3] = 0
-    this.device.queue.writeBuffer(this.uniformBuffer!, 0, this.uniformScratch)
   }
 
   updateSize(width: number, height: number): void {
@@ -435,12 +429,6 @@ export class WebGPURenderer {
     this._canvas.height = height
     this._lastCanvasWidth = width
     this._lastCanvasHeight = height
-
-    this.uniformScratch[0] = width
-    this.uniformScratch[1] = height
-    this.uniformScratch[2] = 1
-    this.uniformScratch[3] = 0
-    this.device.queue.writeBuffer(this.uniformBuffer!, 0, this.uniformScratch)
   }
 
   private createTextureInfo(capacityWidth: number, capacityHeight: number, forCopyExternalImage: boolean): TextureInfo {

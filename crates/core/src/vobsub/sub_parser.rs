@@ -45,6 +45,20 @@ pub enum SubtitlePacketData {
     },
 }
 
+impl SubtitlePacketData {
+    pub(crate) fn as_slice<'a>(&'a self, source_data: &'a [u8]) -> &'a [u8] {
+        match self {
+            SubtitlePacketData::SharedRange { start, end }
+            | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
+                &source_data[*start..*end]
+            }
+            SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
+                data.as_slice()
+            }
+        }
+    }
+}
+
 /// Parsed subtitle packet from the SUB file.
 #[derive(Debug, Clone)]
 pub struct SubtitlePacket {
@@ -52,13 +66,9 @@ pub struct SubtitlePacket {
     pub timestamp_ms: u32,
     /// Duration in milliseconds
     pub duration_ms: u32,
-    /// X position
     pub x: u16,
-    /// Y position
     pub y: u16,
-    /// Width
     pub width: u16,
-    /// Height
     pub height: u16,
     /// 4 color indices into the 16-color palette
     pub color_indices: [u8; 4],
@@ -70,25 +80,13 @@ pub struct SubtitlePacket {
 }
 
 impl SubtitlePacket {
-    fn packet_slice<'a>(&'a self, sub_data: &'a [u8]) -> &'a [u8] {
-        match &self.packet_data {
-            SubtitlePacketData::SharedRange { start, end }
-            | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
-                &sub_data[*start..*end]
-            }
-            SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
-                data
-            }
-        }
-    }
-
     pub fn even_field_data<'a>(&'a self, sub_data: &'a [u8]) -> &'a [u8] {
-        let packet = self.packet_slice(sub_data);
+        let packet = self.packet_data.as_slice(sub_data);
         &packet[self.even_field_range.clone()]
     }
 
     pub fn odd_field_data<'a>(&'a self, sub_data: &'a [u8]) -> &'a [u8] {
-        let packet = self.packet_slice(sub_data);
+        let packet = self.packet_data.as_slice(sub_data);
         &packet[self.odd_field_range.clone()]
     }
 
@@ -124,18 +122,10 @@ pub fn parse_subtitle_packet(
     start_offset: usize,
     _palette: &VobSubPalette,
 ) -> Option<(SubtitlePacket, usize)> {
-    match scan_subtitle_packet(data, start_offset) {
-        (Some(packet), end) => Some((packet, end)),
-        (None, _) => None,
+    match scan_subtitle_packet_checked(data, start_offset) {
+        (Some(packet), end, _) => Some((packet, end)),
+        (None, _, _) => None,
     }
-}
-
-pub(crate) fn scan_subtitle_packet(
-    data: &[u8],
-    start_offset: usize,
-) -> (Option<SubtitlePacket>, usize) {
-    let (packet, end, _truncated) = scan_subtitle_packet_checked(data, start_offset);
-    (packet, end)
 }
 
 pub(crate) fn scan_subtitle_packet_checked(
@@ -310,10 +300,6 @@ pub(crate) fn scan_subtitle_packet_checked(
             start,
             end: trimmed_end,
         };
-        let subtitle_data = &data[start..trimmed_end];
-        if subtitle_data.len() < 4 {
-            return (None, offset, truncated);
-        }
 
         (
             parse_subtitle_data(packet_source, data, pts),
@@ -336,10 +322,6 @@ pub(crate) fn scan_subtitle_packet_checked(
             let chunk = &data[start..end];
             let take = remaining.min(chunk.len());
             merged.extend_from_slice(&chunk[..take]);
-        }
-
-        if merged.len() < 4 {
-            return (None, offset, truncated);
         }
 
         (
@@ -558,6 +540,7 @@ pub(crate) fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
                 0x02 => {
                     duration = (delay * 1024) / 90;
                     found_stop = true;
+                    break;
                 }
                 0x03 | 0x04 => {
                     if ctrl_offset + 2 > end_offset {
@@ -602,15 +585,11 @@ pub(crate) fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
                     ctrl_offset = if param_size >= 2 {
                         ctrl_offset.saturating_add(param_size).min(end_offset)
                     } else {
-                        (ctrl_offset + 2).min(end_offset)
+                        ctrl_offset + 2
                     };
                 }
                 0xFF => break,
                 _ => {}
-            }
-
-            if cmd == 0xFF || cmd == 0x02 {
-                break;
             }
         }
 
@@ -628,21 +607,12 @@ pub(crate) fn parse_subtitle_data(
     source_data: &[u8],
     pts: u32,
 ) -> Option<SubtitlePacket> {
-    let data = match &packet_data {
-        SubtitlePacketData::SharedRange { start, end }
-        | SubtitlePacketData::SharedRangeWithColcon { start, end, .. } => {
-            &source_data[*start..*end]
-        }
-        SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
-            data.as_slice()
-        }
-    };
+    let data = packet_data.as_slice(source_data);
 
     if data.len() < 4 {
         return None;
     }
 
-    let packet_start = 0;
     let end_offset = data.len();
 
     let dcsq_offset = ((data[2] as usize) << 8) | (data[3] as usize);
@@ -662,7 +632,7 @@ pub(crate) fn parse_subtitle_data(
     let mut top_field_offset: usize = 0;
     let mut bottom_field_offset: usize = 0;
 
-    let mut ctrl_offset = packet_start + dcsq_offset;
+    let mut ctrl_offset = dcsq_offset;
     let mut iterations = 0;
     const MAX_ITERATIONS: usize = 1000;
 
@@ -692,6 +662,7 @@ pub(crate) fn parse_subtitle_data(
                     // Stop display - delay is when to stop (duration in 1024/90000 sec units)
                     duration = (delay * 1024) / 90;
                     found_stop = true;
+                    break;
                 }
                 0x03 => {
                     if ctrl_offset + 2 > end_offset {
@@ -762,7 +733,7 @@ pub(crate) fn parse_subtitle_data(
                     let param_end = if param_size >= 2 {
                         ctrl_offset.saturating_add(param_size).min(end_offset)
                     } else {
-                        (ctrl_offset + 2).min(end_offset)
+                        ctrl_offset + 2
                     };
                     if param_end > ctrl_offset + 2 {
                         colcon_bands = parse_chg_colcon(&data[ctrl_offset + 2..param_end]);
@@ -774,21 +745,14 @@ pub(crate) fn parse_subtitle_data(
                 0xFF => break,
                 _ => {}
             }
-
-            if cmd == 0xFF || cmd == 0x02 {
-                break;
-            }
         }
 
-        // Check if this is the last control block
         // The end of the chain is indicated by next_ctrl_offset pointing to the current block or earlier
-        let next_block_abs = packet_start + next_ctrl_offset;
-
-        if next_ctrl_offset < dcsq_offset || next_block_abs <= block_start {
+        if next_ctrl_offset < dcsq_offset || next_ctrl_offset <= block_start {
             break;
         }
 
-        ctrl_offset = next_block_abs;
+        ctrl_offset = next_ctrl_offset;
     }
 
     let even_start = if top_field_offset > 0 {
@@ -802,11 +766,10 @@ pub(crate) fn parse_subtitle_data(
         even_start
     };
 
-    let field_data_end = (packet_start + dcsq_offset).min(end_offset);
     let even_field_end = if odd_start > even_start {
-        odd_start.min(field_data_end)
+        odd_start.min(dcsq_offset)
     } else {
-        field_data_end
+        dcsq_offset
     };
 
     let even_field_range = if even_start < even_field_end {
@@ -815,8 +778,8 @@ pub(crate) fn parse_subtitle_data(
         0..0
     };
 
-    let odd_field_range = if odd_start < field_data_end {
-        odd_start..field_data_end
+    let odd_field_range = if odd_start < dcsq_offset {
+        odd_start..dcsq_offset
     } else {
         0..0
     };
@@ -917,7 +880,7 @@ fn parse_chg_colcon(params: &[u8]) -> Vec<VobSubColconBand> {
             });
         }
 
-        if end_line >= start_line && !segments.is_empty() {
+        if end_line >= start_line {
             segments.sort_by_key(|seg| seg.start_col);
             bands.push(VobSubColconBand {
                 start_line,

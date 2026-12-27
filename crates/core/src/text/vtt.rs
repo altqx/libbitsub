@@ -13,7 +13,6 @@
 //!   `<[HH:]MM:SS.mmm>` (populating `StyledSpan.reveal_offset_ms`), and character
 //!   references (`&amp;`, `&lt;`, `&gt;`, `&lrm;`, `&rlm;`, `&nbsp;`).
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::encode::EncodeError;
@@ -25,7 +24,7 @@ use crate::text::ir::{
 /// Parse a WebVTT (`.vtt`) document into the shared text IR.
 pub fn parse_vtt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
     let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    let normalized = normalize_newlines(stripped);
+    let normalized = super::normalize_newlines(stripped);
     let lines: Vec<&str> = normalized.split('\n').collect();
 
     let first_line = lines.first().copied().unwrap_or("");
@@ -58,9 +57,6 @@ pub fn parse_vtt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
             i += 1;
         }
         let block = &lines[block_start..i];
-        if block.is_empty() {
-            continue;
-        }
 
         let head = block[0].trim();
 
@@ -138,25 +134,6 @@ fn is_valid_webvtt_header(line: &str) -> bool {
     } else {
         false
     }
-}
-
-fn normalize_newlines(input: &str) -> Cow<'_, str> {
-    if !input.contains('\r') {
-        return Cow::Borrowed(input);
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -460,8 +437,8 @@ fn parse_vtt_timing_line(
 
     let mut right_tokens = right_full.split_whitespace();
     let end_token = right_tokens.next()?;
-    let start_ms = parse_vtt_timestamp(left)?;
-    let end_ms = parse_vtt_timestamp(end_token)?;
+    let start_ms = super::parse_hms_timestamp(left, false, true)?;
+    let end_ms = super::parse_hms_timestamp(end_token, false, true)?;
 
     let mut align: Option<HorizontalAlign> = None;
     let mut size_fraction: Option<f32> = None;
@@ -569,56 +546,6 @@ fn parse_percent_fraction(s: &str) -> Option<f32> {
     }
 }
 
-fn parse_vtt_timestamp(s: &str) -> Option<u32> {
-    let s = s.trim();
-    let dot_pos = s.rfind('.')?;
-    let frac = &s[dot_pos + 1..];
-    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let ms = match frac.len() {
-        1 => (frac.as_bytes()[0] - b'0') as u32 * 100,
-        2 => ((frac.as_bytes()[0] - b'0') as u32 * 10 + (frac.as_bytes()[1] - b'0') as u32) * 10,
-        _ => {
-            (frac.as_bytes()[0] - b'0') as u32 * 100
-                + (frac.as_bytes()[1] - b'0') as u32 * 10
-                + (frac.as_bytes()[2] - b'0') as u32
-        }
-    };
-
-    let hms = &s[..dot_pos];
-    let mut parts = hms.split(':');
-    let p1 = parts.next()?;
-    let p2 = parts.next()?;
-    let p3 = parts.next();
-    if parts.next().is_some() {
-        return None;
-    }
-
-    let (hours, minutes, seconds): (u64, u64, u64) = match p3 {
-        Some(sec_str) => (
-            parse_ascii_u64(p1)?,
-            parse_ascii_u64(p2)?,
-            parse_ascii_u64(sec_str)?,
-        ),
-        None => (0, parse_ascii_u64(p1)?, parse_ascii_u64(p2)?),
-    };
-
-    let total = hours
-        .checked_mul(3_600_000)?
-        .checked_add(minutes.checked_mul(60_000)?)?
-        .checked_add(seconds.checked_mul(1_000)?)?
-        .checked_add(ms as u64)?;
-    u32::try_from(total).ok()
-}
-
-fn parse_ascii_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<u64>().ok()
-}
-
 #[derive(Debug, Clone)]
 enum VttTagFrame {
     Bold,
@@ -675,7 +602,9 @@ fn parse_vtt_payload(
 
                             if !inner.contains('<') {
                                 if inner.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
-                                    if let Some(ts_ms) = parse_vtt_timestamp(inner) {
+                                    if let Some(ts_ms) =
+                                        super::parse_hms_timestamp(inner, false, true)
+                                    {
                                         flush_vtt_text(
                                             &mut text_buf,
                                             &stack,
@@ -754,77 +683,45 @@ fn flush_vtt_text(
 }
 
 fn compute_vtt_overrides(stack: &[VttTagFrame]) -> Vec<OverrideOp> {
-    let mut bold: Option<u16> = None;
-    let mut italic: Option<bool> = None;
-    let mut underline: Option<bool> = None;
-    let mut strikeout: Option<bool> = None;
-    let mut color: Option<AssColor> = None;
-    let mut background: Option<AssColor> = None;
-    let mut font_family: Option<String> = None;
-    let mut font_size: Option<f32> = None;
+    let mut merged = CssStyleProps::default();
 
     for frame in stack {
         match frame {
-            VttTagFrame::Bold => bold = Some(700),
-            VttTagFrame::Italic => italic = Some(true),
-            VttTagFrame::Underline => underline = Some(true),
-            VttTagFrame::Classes { props, .. } => {
-                if let Some(c) = props.color {
-                    color = Some(c);
-                }
-                if let Some(bg) = props.background {
-                    background = Some(bg);
-                }
-                if let Some(w) = props.font_weight {
-                    bold = Some(w);
-                }
-                if let Some(it) = props.italic {
-                    italic = Some(it);
-                }
-                if let Some(u) = props.underline {
-                    underline = Some(u);
-                }
-                if let Some(s) = props.strikeout {
-                    strikeout = Some(s);
-                }
-                if let Some(ref f) = props.font_family {
-                    font_family = Some(f.clone());
-                }
-                if let Some(sz) = props.font_size {
-                    font_size = Some(sz);
-                }
-            }
+            VttTagFrame::Bold => merged.font_weight = Some(700),
+            VttTagFrame::Italic => merged.italic = Some(true),
+            VttTagFrame::Underline => merged.underline = Some(true),
+            VttTagFrame::Classes { props, .. } => merged.merge_from(props),
             VttTagFrame::Passthrough { .. } => {}
         }
     }
 
     let mut ops = Vec::new();
-    if let Some(w) = bold {
+    if let Some(w) = merged.font_weight {
         ops.push(OverrideOp::Bold(w));
     }
-    if let Some(it) = italic {
+    if let Some(it) = merged.italic {
         ops.push(OverrideOp::Italic(it));
     }
-    if let Some(u) = underline {
+    if let Some(u) = merged.underline {
         ops.push(OverrideOp::Underline(u));
     }
-    if let Some(s) = strikeout {
+    if let Some(s) = merged.strikeout {
         ops.push(OverrideOp::StrikeOut(s));
     }
-    if let Some(c) = color {
+    if let Some(c) = merged.color {
         ops.push(OverrideOp::PrimaryColor([c.r, c.g, c.b]));
         if c.a != 255 {
             ops.push(OverrideOp::PrimaryAlpha(c.a));
         }
     }
-    if let Some(bg) = background {
+    if let Some(bg) = merged.background {
         ops.push(OverrideOp::BackColor([bg.r, bg.g, bg.b]));
         ops.push(OverrideOp::BackAlpha(bg.a));
     }
-    if let Some(f) = font_family {
+    if let Some(f) = merged.font_family {
         ops.push(OverrideOp::FontName(f));
     }
-    if let Some(sz) = font_size {
+    if let Some(sz) = merged.font_size {
         ops.push(OverrideOp::FontSize(sz));
     }
     ops
@@ -957,38 +854,8 @@ fn decode_vtt_entity(s: &str) -> Option<(usize, char)> {
 fn parse_css_color(raw: &str) -> Option<AssColor> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        return match hex.len() {
-            3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                Some(AssColor::rgba(r, g, b, 255))
-            }
-            4 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
-                Some(AssColor::rgba(r, g, b, a))
-            }
-            6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                Some(AssColor::rgba(r, g, b, 255))
-            }
-            8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                Some(AssColor::rgba(r, g, b, a))
-            }
-            _ => None,
-        };
+        let [r, g, b, a] = super::parse_hex_color(hex, true)?;
+        return Some(AssColor::rgba(r, g, b, a));
     }
 
     let lower = s.to_ascii_lowercase();
@@ -1023,51 +890,7 @@ fn parse_css_color(raw: &str) -> Option<AssColor> {
         return Some(AssColor::TRANSPARENT);
     }
 
-    const NAMED: &[(&str, [u8; 3])] = &[
-        ("aqua", [0, 255, 255]),
-        ("black", [0, 0, 0]),
-        ("blue", [0, 0, 255]),
-        ("coral", [255, 127, 80]),
-        ("crimson", [220, 20, 60]),
-        ("cyan", [0, 255, 255]),
-        ("darkblue", [0, 0, 139]),
-        ("darkgray", [169, 169, 169]),
-        ("darkgreen", [0, 100, 0]),
-        ("darkred", [139, 0, 0]),
-        ("fuchsia", [255, 0, 255]),
-        ("gold", [255, 215, 0]),
-        ("gray", [128, 128, 128]),
-        ("green", [0, 128, 0]),
-        ("grey", [128, 128, 128]),
-        ("indigo", [75, 0, 130]),
-        ("lightblue", [173, 216, 230]),
-        ("lightgray", [211, 211, 211]),
-        ("lightgreen", [144, 238, 144]),
-        ("lime", [0, 255, 0]),
-        ("magenta", [255, 0, 255]),
-        ("maroon", [128, 0, 0]),
-        ("navy", [0, 0, 128]),
-        ("olive", [128, 128, 0]),
-        ("orange", [255, 165, 0]),
-        ("pink", [255, 192, 203]),
-        ("purple", [128, 0, 128]),
-        ("red", [255, 0, 0]),
-        ("silver", [192, 192, 192]),
-        ("skyblue", [135, 206, 235]),
-        ("teal", [0, 128, 128]),
-        ("tomato", [255, 99, 71]),
-        ("violet", [238, 130, 238]),
-        ("white", [255, 255, 255]),
-        ("yellow", [255, 255, 0]),
-    ];
-
-    NAMED
-        .binary_search_by_key(&lower.as_str(), |&(k, _)| k)
-        .ok()
-        .map(|idx| {
-            let [r, g, b] = NAMED[idx].1;
-            AssColor::rgba(r, g, b, 255)
-        })
+    super::lookup_named_color(&lower).map(|[r, g, b]| AssColor::rgba(r, g, b, 255))
 }
 
 #[cfg(test)]
