@@ -128,31 +128,49 @@ pub fn parse_subtitle_packet(
     }
 }
 
-pub(crate) fn scan_subtitle_packet_checked(
+enum ScannedSpuRange {
+    None,
+    Borrowed { start: usize, end: usize },
+    Scratch,
+}
+
+struct ScannedSpuPes {
+    spu: ScannedSpuRange,
+    pts: u32,
+    end_offset: usize,
+    truncated: bool,
+}
+
+fn scan_spu_pes<const EXTRACT_PTS: bool>(
     data: &[u8],
     start_offset: usize,
-) -> (Option<SubtitlePacket>, usize, bool) {
-    let mut offset = start_offset;
+    scratch: &mut Vec<u8>,
+) -> ScannedSpuPes {
     let data_len = data.len();
-
     if start_offset >= data_len {
-        return (None, start_offset, true);
+        return ScannedSpuPes {
+            spu: ScannedSpuRange::None,
+            pts: 0,
+            end_offset: start_offset,
+            truncated: true,
+        };
     }
 
+    let mut offset = start_offset;
     let max_scan = start_offset
         .saturating_add(MAX_CUE_SCAN_BYTES)
         .min(data_len);
 
     let mut pts: u32 = 0;
-    let mut data_chunks: Vec<(usize, usize)> = Vec::new();
+    let mut first_chunk: Option<(usize, usize)> = None;
     let mut expected_size: usize = 0;
     let mut collected_size: usize = 0;
+    let mut using_scratch = false;
     let mut hit_eof = false;
 
     while offset < max_scan.saturating_sub(4) {
         if let Some(pos) = memchr(0x00, &data[offset..max_scan.saturating_sub(3)]) {
             let candidate = offset + pos;
-
             if data[candidate + 1] != 0x00 || data[candidate + 2] != 0x01 {
                 offset = candidate + 1;
                 continue;
@@ -166,7 +184,6 @@ pub(crate) fn scan_subtitle_packet_checked(
 
         if stream_id == 0xBA {
             offset += 4;
-
             if offset < data_len && (data[offset] & 0xC0) == 0x40 {
                 offset += 9;
                 if offset < data_len {
@@ -192,7 +209,6 @@ pub(crate) fn scan_subtitle_packet_checked(
 
         if stream_id == 0xBD {
             offset += 4;
-
             if offset + 2 > data_len {
                 hit_eof = true;
                 break;
@@ -222,193 +238,10 @@ pub(crate) fn scan_subtitle_packet_checked(
                 break;
             }
 
-            if (pes_flags & 0x80) != 0 && pts == 0 && offset + 5 <= packet_end {
+            if EXTRACT_PTS && (pes_flags & 0x80) != 0 && pts == 0 && offset + 5 <= packet_end {
                 pts = extract_pts(data, offset);
             }
 
-            offset += header_data_length;
-
-            if offset + 1 > packet_end {
-                break;
-            }
-            offset += 1;
-
-            let payload_length = packet_end.saturating_sub(offset);
-
-            if payload_length > 0 {
-                if expected_size == 0 && payload_length >= 2 {
-                    expected_size = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
-                }
-
-                data_chunks.push((offset, offset + payload_length));
-                collected_size += payload_length;
-                offset += payload_length;
-
-                if expected_size > 0 && collected_size >= expected_size {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        if stream_id == 0xBE {
-            offset += 4;
-            if offset + 2 > data_len {
-                hit_eof = true;
-                break;
-            }
-            let length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
-            offset += 2 + length;
-            if offset > data_len {
-                hit_eof = true;
-                break;
-            }
-            continue;
-        }
-
-        if stream_id >= 0xBC {
-            if !data_chunks.is_empty() {
-                break;
-            }
-            offset += 4;
-            if offset + 2 > data_len {
-                hit_eof = true;
-                break;
-            }
-            let length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
-            offset += 2 + length;
-            continue;
-        }
-
-        offset += 1;
-    }
-
-    let truncated = hit_eof || (expected_size > 0 && collected_size < expected_size);
-
-    if data_chunks.is_empty() {
-        return (None, offset, truncated);
-    }
-
-    if data_chunks.len() == 1 {
-        let (start, end) = data_chunks.into_iter().next().unwrap();
-        let trimmed_end = if expected_size > 0 {
-            start + expected_size.min(end - start)
-        } else {
-            end
-        };
-        let packet_source = SubtitlePacketData::SharedRange {
-            start,
-            end: trimmed_end,
-        };
-
-        (
-            parse_subtitle_data(packet_source, data, pts),
-            offset,
-            truncated,
-        )
-    } else {
-        let final_size = if expected_size > 0 {
-            expected_size.min(collected_size)
-        } else {
-            collected_size
-        };
-        let mut merged = Vec::with_capacity(final_size);
-        for (start, end) in data_chunks {
-            if merged.len() >= final_size {
-                break;
-            }
-
-            let remaining = final_size - merged.len();
-            let chunk = &data[start..end];
-            let take = remaining.min(chunk.len());
-            merged.extend_from_slice(&chunk[..take]);
-        }
-
-        (
-            parse_subtitle_data(SubtitlePacketData::Owned(merged), data, pts),
-            offset,
-            truncated,
-        )
-    }
-}
-
-fn extract_pts(data: &[u8], offset: usize) -> u32 {
-    if offset + 5 > data.len() {
-        return 0;
-    }
-
-    let pts32_30 = ((data[offset] >> 1) & 0x07) as u64;
-    let pts29_15 = ((data[offset + 1] as u64) << 7) | ((data[offset + 2] >> 1) as u64);
-    let pts14_0 = ((data[offset + 3] as u64) << 7) | ((data[offset + 4] >> 1) as u64);
-
-    let pts = (pts32_30 << 30) | (pts29_15 << 15) | pts14_0;
-
-    (pts / 90) as u32
-}
-
-pub(crate) fn scan_subtitle_duration(
-    data: &[u8],
-    start_offset: usize,
-    scratch: &mut Vec<u8>,
-) -> Option<u32> {
-    let mut offset = start_offset;
-    let data_len = data.len();
-    let max_scan = start_offset
-        .saturating_add(MAX_CUE_SCAN_BYTES)
-        .min(data_len);
-
-    let mut first_chunk: Option<(usize, usize)> = None;
-    let mut expected_size: usize = 0;
-    let mut collected_size: usize = 0;
-    let mut using_scratch = false;
-
-    while offset < max_scan.saturating_sub(4) {
-        if let Some(pos) = memchr(0x00, &data[offset..max_scan.saturating_sub(3)]) {
-            let candidate = offset + pos;
-            if data[candidate + 1] != 0x00 || data[candidate + 2] != 0x01 {
-                offset = candidate + 1;
-                continue;
-            }
-            offset = candidate;
-        } else {
-            break;
-        }
-
-        let stream_id = data[offset + 3];
-
-        if stream_id == 0xBA {
-            offset += 4;
-            if offset < data_len && (data[offset] & 0xC0) == 0x40 {
-                offset += 9;
-                if offset < data_len {
-                    let stuffing = (data[offset] & 0x07) as usize;
-                    offset += 1 + stuffing;
-                }
-            } else {
-                offset += 8;
-            }
-            continue;
-        }
-
-        if stream_id == 0xBD {
-            offset += 4;
-            if offset + 2 > data_len {
-                break;
-            }
-            let pes_length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
-            offset += 2;
-            let packet_end = match offset.checked_add(pes_length) {
-                Some(packet_end) if packet_end <= data_len => packet_end,
-                _ => break,
-            };
-            if offset + 3 > packet_end {
-                break;
-            }
-            let header_data_length = data[offset + 2] as usize;
-            offset += 3;
-            if offset + header_data_length > packet_end {
-                break;
-            }
             offset += header_data_length;
             if offset + 1 > packet_end {
                 break;
@@ -428,7 +261,7 @@ pub(crate) fn scan_subtitle_duration(
                         using_scratch = true;
                         scratch.clear();
                         if expected_size > 0 {
-                            scratch.reserve(expected_size.min(65536));
+                            scratch.reserve(expected_size.min(65_536));
                         }
                         if let Some((s, e)) = first_chunk.take() {
                             let take = if expected_size > 0 {
@@ -464,10 +297,15 @@ pub(crate) fn scan_subtitle_duration(
         if stream_id == 0xBE {
             offset += 4;
             if offset + 2 > data_len {
+                hit_eof = true;
                 break;
             }
             let length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
             offset += 2 + length;
+            if offset > data_len {
+                hit_eof = true;
+                break;
+            }
             continue;
         }
 
@@ -477,6 +315,7 @@ pub(crate) fn scan_subtitle_duration(
             }
             offset += 4;
             if offset + 2 > data_len {
+                hit_eof = true;
                 break;
             }
             let length = ((data[offset] as usize) << 8) | (data[offset + 1] as usize);
@@ -487,134 +326,100 @@ pub(crate) fn scan_subtitle_duration(
         offset += 1;
     }
 
+    let truncated = hit_eof || (expected_size > 0 && collected_size < expected_size);
     let spu = if using_scratch {
-        scratch.as_slice()
+        ScannedSpuRange::Scratch
     } else if let Some((start, end)) = first_chunk {
         let trimmed_end = if expected_size > 0 {
             start + expected_size.min(end - start)
         } else {
             end
         };
-        &data[start..trimmed_end]
+        ScannedSpuRange::Borrowed {
+            start,
+            end: trimmed_end,
+        }
     } else {
-        return None;
+        ScannedSpuRange::None
+    };
+
+    ScannedSpuPes {
+        spu,
+        pts,
+        end_offset: offset,
+        truncated,
+    }
+}
+
+pub(crate) fn scan_subtitle_packet_checked(
+    data: &[u8],
+    start_offset: usize,
+) -> (Option<SubtitlePacket>, usize, bool) {
+    let mut merged = Vec::new();
+    let scanned = scan_spu_pes::<true>(data, start_offset, &mut merged);
+
+    let packet_source = match scanned.spu {
+        ScannedSpuRange::None => return (None, scanned.end_offset, scanned.truncated),
+        ScannedSpuRange::Borrowed { start, end } => SubtitlePacketData::SharedRange { start, end },
+        ScannedSpuRange::Scratch => SubtitlePacketData::Owned(merged),
+    };
+
+    (
+        parse_subtitle_data(packet_source, data, scanned.pts),
+        scanned.end_offset,
+        scanned.truncated,
+    )
+}
+
+fn extract_pts(data: &[u8], offset: usize) -> u32 {
+    if offset + 5 > data.len() {
+        return 0;
+    }
+
+    let pts32_30 = ((data[offset] >> 1) & 0x07) as u64;
+    let pts29_15 = ((data[offset + 1] as u64) << 7) | ((data[offset + 2] >> 1) as u64);
+    let pts14_0 = ((data[offset + 3] as u64) << 7) | ((data[offset + 4] >> 1) as u64);
+
+    let pts = (pts32_30 << 30) | (pts29_15 << 15) | pts14_0;
+
+    crate::dvb::pts_90k_to_ms(pts)
+}
+
+pub(crate) fn scan_subtitle_duration(
+    data: &[u8],
+    start_offset: usize,
+    scratch: &mut Vec<u8>,
+) -> Option<u32> {
+    let scanned = scan_spu_pes::<false>(data, start_offset, scratch);
+    let spu = match scanned.spu {
+        ScannedSpuRange::None => return None,
+        ScannedSpuRange::Borrowed { start, end } => &data[start..end],
+        ScannedSpuRange::Scratch => scratch.as_slice(),
     };
 
     parse_subtitle_duration_from_spu(spu)
 }
 
-pub(crate) fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
-    if data.len() < 4 {
-        return None;
-    }
-    let end_offset = data.len();
-    let dcsq_offset = ((data[2] as usize) << 8) | (data[3] as usize);
-    if dcsq_offset < 4 || dcsq_offset > end_offset {
-        return None;
-    }
-
-    let mut duration: u32 = 0;
-    let mut found_stop = false;
-    let mut ctrl_offset = dcsq_offset;
-    let mut iterations = 0usize;
-    const MAX_ITERATIONS: usize = 1000;
-
-    while ctrl_offset < end_offset && iterations < MAX_ITERATIONS && !found_stop {
-        iterations += 1;
-        let block_start = ctrl_offset;
-        if ctrl_offset + 4 > end_offset {
-            break;
-        }
-        let delay = ((data[ctrl_offset] as u32) << 8) | (data[ctrl_offset + 1] as u32);
-        ctrl_offset += 2;
-        let next_ctrl_offset =
-            ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
-        ctrl_offset += 2;
-
-        while ctrl_offset < end_offset {
-            let cmd = data[ctrl_offset];
-            ctrl_offset += 1;
-
-            match cmd {
-                0x00 | 0x01 => {}
-                0x02 => {
-                    duration = (delay * 1024) / 90;
-                    found_stop = true;
-                    break;
-                }
-                0x03 | 0x04 => {
-                    if ctrl_offset + 2 > end_offset {
-                        break;
-                    }
-                    ctrl_offset += 2;
-                }
-                0x05 => {
-                    if ctrl_offset + 6 > end_offset {
-                        break;
-                    }
-                    let x1 =
-                        ((data[ctrl_offset] as u16) << 4) | ((data[ctrl_offset + 1] >> 4) as u16);
-                    let x2 = (((data[ctrl_offset + 1] & 0x0F) as u16) << 8)
-                        | (data[ctrl_offset + 2] as u16);
-                    let y1 = ((data[ctrl_offset + 3] as u16) << 4)
-                        | ((data[ctrl_offset + 4] >> 4) as u16);
-                    let y2 = (((data[ctrl_offset + 4] & 0x0F) as u16) << 8)
-                        | (data[ctrl_offset + 5] as u16);
-                    if x2 < x1 || y2 < y1 {
-                        return None;
-                    }
-                    let width_usize = (x2 - x1) as usize + 1;
-                    let height_usize = (y2 - y1) as usize + 1;
-                    if width_usize.checked_mul(height_usize)? > MAX_VOBSUB_IMAGE_PIXELS {
-                        return None;
-                    }
-                    ctrl_offset += 6;
-                }
-                0x06 => {
-                    if ctrl_offset + 4 > end_offset {
-                        break;
-                    }
-                    ctrl_offset += 4;
-                }
-                0x07 => {
-                    if ctrl_offset + 2 > end_offset {
-                        break;
-                    }
-                    let param_size =
-                        ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
-                    ctrl_offset = if param_size >= 2 {
-                        ctrl_offset.saturating_add(param_size).min(end_offset)
-                    } else {
-                        ctrl_offset + 2
-                    };
-                }
-                0xFF => break,
-                _ => {}
-            }
-        }
-
-        if next_ctrl_offset < dcsq_offset || next_ctrl_offset <= block_start {
-            break;
-        }
-        ctrl_offset = next_ctrl_offset;
-    }
-
-    Some(if duration > 0 { duration } else { 5000 })
+struct ParsedDcsq {
+    dcsq_offset: usize,
+    duration_ms: u32,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    color_indices: [u8; 4],
+    alpha_values: [u8; 4],
+    colcon_bands: Vec<VobSubColconBand>,
+    top_field_offset: usize,
+    bottom_field_offset: usize,
 }
 
-pub(crate) fn parse_subtitle_data(
-    packet_data: SubtitlePacketData,
-    source_data: &[u8],
-    pts: u32,
-) -> Option<SubtitlePacket> {
-    let data = packet_data.as_slice(source_data);
-
+fn parse_dcsq<const PARSE_COLCON: bool>(data: &[u8]) -> Option<ParsedDcsq> {
     if data.len() < 4 {
         return None;
     }
 
     let end_offset = data.len();
-
     let dcsq_offset = ((data[2] as usize) << 8) | (data[3] as usize);
     if dcsq_offset < 4 || dcsq_offset > end_offset {
         return None;
@@ -625,7 +430,7 @@ pub(crate) fn parse_subtitle_data(
     let mut width: u16 = 0;
     let mut height: u16 = 0;
     let mut duration: u32 = 0;
-    let mut found_stop: bool = false;
+    let mut found_stop = false;
     let mut color_indices = [0u8, 1, 2, 3];
     let mut alpha_values = [0u8, 15, 15, 15];
     let mut colcon_bands: Vec<VobSubColconBand> = Vec::new();
@@ -633,24 +438,20 @@ pub(crate) fn parse_subtitle_data(
     let mut bottom_field_offset: usize = 0;
 
     let mut ctrl_offset = dcsq_offset;
-    let mut iterations = 0;
+    let mut iterations = 0usize;
     const MAX_ITERATIONS: usize = 1000;
 
     while ctrl_offset < end_offset && iterations < MAX_ITERATIONS && !found_stop {
         iterations += 1;
-
         let block_start = ctrl_offset;
-
         if ctrl_offset + 4 > end_offset {
             break;
         }
 
         let delay = ((data[ctrl_offset] as u32) << 8) | (data[ctrl_offset + 1] as u32);
-        ctrl_offset += 2;
-
         let next_ctrl_offset =
-            ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
-        ctrl_offset += 2;
+            ((data[ctrl_offset + 2] as usize) << 8) | (data[ctrl_offset + 3] as usize);
+        ctrl_offset += 4;
 
         while ctrl_offset < end_offset {
             let cmd = data[ctrl_offset];
@@ -659,7 +460,7 @@ pub(crate) fn parse_subtitle_data(
             match cmd {
                 0x00 | 0x01 => {}
                 0x02 => {
-                    // Stop display - delay is when to stop (duration in 1024/90000 sec units)
+                    // Stop display - delay is in 1024/90000 sec units.
                     duration = (delay * 1024) / 90;
                     found_stop = true;
                     break;
@@ -735,10 +536,12 @@ pub(crate) fn parse_subtitle_data(
                     } else {
                         ctrl_offset + 2
                     };
-                    if param_end > ctrl_offset + 2 {
-                        colcon_bands = parse_chg_colcon(&data[ctrl_offset + 2..param_end]);
-                    } else {
-                        colcon_bands.clear();
+                    if PARSE_COLCON {
+                        if param_end > ctrl_offset + 2 {
+                            colcon_bands = parse_chg_colcon(&data[ctrl_offset + 2..param_end]);
+                        } else {
+                            colcon_bands.clear();
+                        }
                     }
                     ctrl_offset = param_end;
                 }
@@ -747,29 +550,54 @@ pub(crate) fn parse_subtitle_data(
             }
         }
 
-        // The end of the chain is indicated by next_ctrl_offset pointing to the current block or earlier
+        // The end of the chain is indicated by next_ctrl_offset pointing to the current block or earlier.
         if next_ctrl_offset < dcsq_offset || next_ctrl_offset <= block_start {
             break;
         }
-
         ctrl_offset = next_ctrl_offset;
     }
 
-    let even_start = if top_field_offset > 0 {
-        top_field_offset
+    Some(ParsedDcsq {
+        dcsq_offset,
+        duration_ms: if duration > 0 { duration } else { 5000 },
+        x,
+        y,
+        width,
+        height,
+        color_indices,
+        alpha_values,
+        colcon_bands,
+        top_field_offset,
+        bottom_field_offset,
+    })
+}
+
+fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
+    parse_dcsq::<false>(data).map(|dcsq| dcsq.duration_ms)
+}
+
+pub(crate) fn parse_subtitle_data(
+    packet_data: SubtitlePacketData,
+    source_data: &[u8],
+    pts: u32,
+) -> Option<SubtitlePacket> {
+    let dcsq = parse_dcsq::<true>(packet_data.as_slice(source_data))?;
+
+    let even_start = if dcsq.top_field_offset > 0 {
+        dcsq.top_field_offset
     } else {
         4
     };
-    let odd_start = if bottom_field_offset > 0 {
-        bottom_field_offset
+    let odd_start = if dcsq.bottom_field_offset > 0 {
+        dcsq.bottom_field_offset
     } else {
         even_start
     };
 
     let even_field_end = if odd_start > even_start {
-        odd_start.min(dcsq_offset)
+        odd_start.min(dcsq.dcsq_offset)
     } else {
-        dcsq_offset
+        dcsq.dcsq_offset
     };
 
     let even_field_range = if even_start < even_field_end {
@@ -778,13 +606,13 @@ pub(crate) fn parse_subtitle_data(
         0..0
     };
 
-    let odd_field_range = if odd_start < dcsq_offset {
-        odd_start..dcsq_offset
+    let odd_field_range = if odd_start < dcsq.dcsq_offset {
+        odd_start..dcsq.dcsq_offset
     } else {
         0..0
     };
 
-    let packet_data = if colcon_bands.is_empty() {
+    let packet_data = if dcsq.colcon_bands.is_empty() {
         packet_data
     } else {
         match packet_data {
@@ -793,13 +621,13 @@ pub(crate) fn parse_subtitle_data(
                 SubtitlePacketData::SharedRangeWithColcon {
                     start,
                     end,
-                    colcon: Box::new(colcon_bands),
+                    colcon: Box::new(dcsq.colcon_bands),
                 }
             }
             SubtitlePacketData::Owned(data) | SubtitlePacketData::OwnedWithColcon { data, .. } => {
                 SubtitlePacketData::OwnedWithColcon {
                     data,
-                    colcon: Box::new(colcon_bands),
+                    colcon: Box::new(dcsq.colcon_bands),
                 }
             }
         }
@@ -807,13 +635,13 @@ pub(crate) fn parse_subtitle_data(
 
     Some(SubtitlePacket {
         timestamp_ms: pts,
-        duration_ms: if duration > 0 { duration } else { 5000 },
-        x,
-        y,
-        width,
-        height,
-        color_indices,
-        alpha_values,
+        duration_ms: dcsq.duration_ms,
+        x: dcsq.x,
+        y: dcsq.y,
+        width: dcsq.width,
+        height: dcsq.height,
+        color_indices: dcsq.color_indices,
+        alpha_values: dcsq.alpha_values,
         packet_data,
         even_field_range,
         odd_field_range,

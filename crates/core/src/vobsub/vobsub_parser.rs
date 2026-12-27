@@ -4,12 +4,15 @@ use std::collections::HashMap;
 
 use super::deband::palette_needs_deband;
 use super::mks_parser::{MksCue, TrackCompression, decode_mks_cue_packet, index_vobsub_mks};
-use super::rle::{RleRun, build_vobsub_lut4, fill_nonzero_rgba_span_in_zeroed_row, read_rle_code};
+use super::rle::{
+    alloc_vobsub_rgba_buffer, build_vobsub_lut4, decode_rgba_fields_with,
+    fill_nonzero_rgba_span_in_zeroed_row,
+};
 use super::sub_parser::{MAX_CUE_SCAN_BYTES, scan_subtitle_duration, scan_subtitle_packet_checked};
 use super::{
-    DebandConfig, IdxParseResult, MAX_VOBSUB_IMAGE_PIXELS, SubtitlePacket, SubtitlePacketData,
-    VobSubColconBand, VobSubPalette, VobSubTimestamp, apply_deband, apply_deband_cropped,
-    decode_vobsub_rle, decode_vobsub_rle_cropped, parse_idx, parse_subtitle_packet,
+    DebandConfig, IdxParseResult, SubtitlePacket, SubtitlePacketData, VobSubColconBand,
+    VobSubPalette, VobSubTimestamp, apply_deband, apply_deband_cropped, decode_vobsub_rle,
+    decode_vobsub_rle_cropped, parse_idx, parse_subtitle_packet,
 };
 use crate::utils::{binary_search_timestamp, crop_rgba_rect, scan_rgba_opaque_bounds};
 
@@ -1190,24 +1193,9 @@ fn decode_vobsub_rle_with_colcon(
     sub_data: &[u8],
     palette: &VobSubPalette,
 ) -> Vec<u8> {
-    let width = packet.width as usize;
-    let height = packet.height as usize;
-
-    if width == 0 || height == 0 {
-        return Vec::new();
-    }
-
-    let Some(pixel_count) = width.checked_mul(height) else {
+    let Some((width, _, mut rgba)) = alloc_vobsub_rgba_buffer(packet) else {
         return Vec::new();
     };
-    if pixel_count > MAX_VOBSUB_IMAGE_PIXELS {
-        return Vec::new();
-    }
-    let Some(rgba_len) = pixel_count.checked_mul(4) else {
-        return Vec::new();
-    };
-
-    let mut rgba = vec![0u8; rgba_len];
     let base_lut = build_vobsub_lut4(packet.color_indices, packet.alpha_values, palette);
 
     let prepared_bands: Vec<PreparedColconBand> = packet
@@ -1237,119 +1225,25 @@ fn decode_vobsub_rle_with_colcon(
         })
         .collect();
 
-    decode_field_with_colcon(
-        packet.even_field_data(sub_data),
-        &mut rgba,
+    let packet_y = packet.y;
+    decode_rgba_fields_with(
         packet,
-        0,
-        &base_lut,
-        &prepared_bands,
-    );
-    decode_field_with_colcon(
-        packet.odd_field_data(sub_data),
+        sub_data,
         &mut rgba,
-        packet,
-        1,
-        &base_lut,
-        &prepared_bands,
+        |y| {
+            let abs_y = packet_y.saturating_add(y as u16);
+            let active_band = prepared_bands
+                .iter()
+                .rev()
+                .find(|b| b.start_line <= abs_y && abs_y <= b.end_line);
+            (active_band, 0usize)
+        },
+        |(active_band, seg_cursor), row, x0, x1, color_idx| {
+            fill_colcon_span(row, x0, x1, color_idx, &base_lut, *active_band, seg_cursor);
+        },
     );
 
     rgba
-}
-
-fn decode_field_with_colcon(
-    field_data: &[u8],
-    rgba: &mut [u8],
-    packet: &SubtitlePacket,
-    start_line: usize,
-    base_lut: &[[u8; 4]; 4],
-    bands: &[PreparedColconBand],
-) {
-    let width = packet.width as usize;
-    let height = packet.height as usize;
-    let packet_y = packet.y;
-    let mut byte_pos = 0usize;
-    let mut nibble_pos = 0usize;
-    let row_bytes_len = width * 4;
-    let mut y = start_line;
-
-    while y < height {
-        let mut x = 0usize;
-        if nibble_pos != 0 {
-            byte_pos += 1;
-            nibble_pos = 0;
-        }
-
-        let row_start = y * row_bytes_len;
-        let Some(row) = rgba.get_mut(row_start..row_start + row_bytes_len) else {
-            break;
-        };
-
-        let abs_y = packet_y.saturating_add(y as u16);
-        let active_band = bands
-            .iter()
-            .rev()
-            .find(|b| b.start_line <= abs_y && abs_y <= b.end_line);
-        let mut seg_cursor = 0usize;
-
-        if byte_pos >= field_data.len() {
-            fill_colcon_span(row, 0, width, 0, base_lut, active_band, &mut seg_cursor);
-            y += 2;
-            continue;
-        }
-
-        while x < width && byte_pos < field_data.len() {
-            let prev_byte_pos = byte_pos;
-            let prev_nibble_pos = nibble_pos;
-
-            let token = read_rle_code(field_data, byte_pos, nibble_pos);
-            byte_pos = token.next_byte;
-            nibble_pos = token.next_nibble;
-
-            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
-                byte_pos += 1;
-                nibble_pos = 0;
-                fill_colcon_span(row, x, width, 0, base_lut, active_band, &mut seg_cursor);
-                x = width;
-                break;
-            }
-
-            match token.run {
-                RleRun::EndOfLine => {
-                    fill_colcon_span(
-                        row,
-                        x,
-                        width,
-                        token.color_idx,
-                        base_lut,
-                        active_band,
-                        &mut seg_cursor,
-                    );
-                    x = width;
-                    break;
-                }
-                RleRun::Pixels(run_length) => {
-                    let end_x = (x + run_length).min(width);
-                    fill_colcon_span(
-                        row,
-                        x,
-                        end_x,
-                        token.color_idx,
-                        base_lut,
-                        active_band,
-                        &mut seg_cursor,
-                    );
-                    x = end_x;
-                }
-            }
-        }
-
-        if x < width {
-            fill_colcon_span(row, x, width, 0, base_lut, active_band, &mut seg_cursor);
-        }
-
-        y += 2;
-    }
 }
 
 #[inline]

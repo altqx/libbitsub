@@ -1,88 +1,160 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
 
-import {
-  canUseWorkerOffscreenRender,
-  getRuntimeCapabilities,
-  isCanvas2DSupported,
-  isOffscreenCanvas2DSupported,
-  isOffscreenCanvasSupported,
-  isTransferControlToOffscreenSupported
-} from './capabilities'
-import { isWorkerAvailable } from './worker'
-
-test('getRuntimeCapabilities reports a coherent present-path snapshot', () => {
-  const caps = getRuntimeCapabilities()
-
-  expect(typeof caps.worker).toBe('boolean')
-  expect(typeof caps.offscreenCanvas).toBe('boolean')
-  expect(typeof caps.transferControlToOffscreen).toBe('boolean')
-  expect(typeof caps.offscreenCanvas2d).toBe('boolean')
-  expect(typeof caps.workerOffscreenRender).toBe('boolean')
-  expect(typeof caps.webgpu).toBe('boolean')
-  expect(typeof caps.webgl2).toBe('boolean')
-  expect(typeof caps.canvas2d).toBe('boolean')
-  expect(typeof caps.createImageBitmap).toBe('boolean')
-  expect(['main-webgpu', 'main-webgl2', 'worker-offscreen', 'main-canvas2d', 'main-thread']).toContain(
-    caps.preferredPresentPath
-  )
-  expect(Array.isArray(caps.reasons)).toBe(true)
-})
-
-test('workerOffscreenRender requires worker + OffscreenCanvas + transferControlToOffscreen + OffscreenCanvas 2D', () => {
-  const expected =
-    isWorkerAvailable() &&
-    isOffscreenCanvasSupported() &&
-    isTransferControlToOffscreenSupported() &&
-    isOffscreenCanvas2DSupported()
-
-  expect(canUseWorkerOffscreenRender()).toBe(expected)
-  expect(getRuntimeCapabilities().workerOffscreenRender).toBe(expected)
-})
-
-test('reasons only explain blocked better present paths', () => {
-  const caps = getRuntimeCapabilities()
-
-  if (caps.preferredPresentPath === 'main-webgpu') {
-    expect(caps.reasons).toEqual([])
-    return
-  }
-
-  expect(caps.reasons.length).toBeGreaterThan(0)
-  expect(caps.reasons[0]).toBe('WebGPU unavailable.')
-
-  if (caps.preferredPresentPath === 'main-canvas2d' || caps.preferredPresentPath === 'main-thread') {
-    expect(caps.reasons.some((reason) => /OffscreenCanvas|transferControlToOffscreen|Worker/i.test(reason))).toBe(true)
-  }
-})
+import { canUseWorkerOffscreenRender, getRuntimeCapabilities, isCanvas2DSupported } from './capabilities'
+import { saveGlobals } from './test-harness'
+import { resetWebGL2SupportCacheForTests } from './webgl2-renderer'
 
 function withGlobals(overrides: Record<string, unknown>, fn: () => void): void {
   const entries = Object.entries(overrides)
-  const saved = entries.map(([name]) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const)
+  const restore = saveGlobals(entries.map(([name]) => name))
 
   try {
+    resetWebGL2SupportCacheForTests()
     for (const [name, value] of entries) {
-      Object.defineProperty(globalThis, name, { configurable: true, value })
+      if (value === undefined) {
+        Reflect.deleteProperty(globalThis, name)
+      } else {
+        Object.defineProperty(globalThis, name, { configurable: true, writable: true, value })
+      }
     }
     fn()
   } finally {
-    for (const [name, descriptor] of saved) {
-      if (descriptor) {
-        Object.defineProperty(globalThis, name, descriptor)
-      } else {
-        Reflect.deleteProperty(globalThis, name)
-      }
+    restore()
+    resetWebGL2SupportCacheForTests()
+  }
+}
+
+function createHtmlCanvasElementClass(withTransfer: boolean): { prototype: Record<string, unknown> } {
+  class MockHtmlCanvasElement {}
+  if (withTransfer) {
+    Object.defineProperty(MockHtmlCanvasElement.prototype, 'transferControlToOffscreen', {
+      configurable: true,
+      value: () => ({})
+    })
+  }
+  return MockHtmlCanvasElement as unknown as { prototype: Record<string, unknown> }
+}
+
+function createOffscreenCanvasClass(context2d: object | null): new () => { getContext(): object | null } {
+  return class {
+    getContext(): object | null {
+      return context2d
     }
   }
 }
 
+const NO_WEBGPU_OR_WEBGL2 = {
+  navigator: {},
+  document: {
+    createElement: () => ({ getContext: () => null })
+  }
+}
+
+afterEach(() => {
+  resetWebGL2SupportCacheForTests()
+})
+
+test('workerOffscreenRender requires worker + OffscreenCanvas + transferControlToOffscreen + OffscreenCanvas 2D', () => {
+  const fullSupport = {
+    ...NO_WEBGPU_OR_WEBGL2,
+    Worker: class {},
+    window: globalThis,
+    OffscreenCanvas: createOffscreenCanvasClass({}),
+    HTMLCanvasElement: createHtmlCanvasElementClass(true)
+  }
+
+  withGlobals(fullSupport, () => {
+    expect(canUseWorkerOffscreenRender()).toBe(true)
+    const caps = getRuntimeCapabilities()
+    expect(caps.workerOffscreenRender).toBe(true)
+    expect(caps.preferredPresentPath).toBe('worker-offscreen')
+    expect(caps.reasons).toEqual(['WebGPU unavailable.', 'WebGL2 unavailable.'])
+  })
+
+  for (const missing of [
+    { Worker: undefined },
+    { OffscreenCanvas: undefined },
+    { HTMLCanvasElement: createHtmlCanvasElementClass(false) },
+    { OffscreenCanvas: createOffscreenCanvasClass(null) }
+  ]) {
+    withGlobals({ ...fullSupport, ...missing }, () => {
+      expect(canUseWorkerOffscreenRender()).toBe(false)
+      expect(getRuntimeCapabilities().workerOffscreenRender).toBe(false)
+    })
+  }
+})
+
+test('preferredPresentPath and reasons reflect each fallback tier deterministically', () => {
+  withGlobals({ navigator: { gpu: {} } }, () => {
+    const caps = getRuntimeCapabilities()
+    expect(caps.webgpu).toBe(true)
+    expect(caps.preferredPresentPath).toBe('main-webgpu')
+    expect(caps.reasons).toEqual([])
+  })
+
+  withGlobals(
+    {
+      navigator: {},
+      document: {
+        createElement: () => ({
+          getContext: (kind: string) => (kind === 'webgl2' ? {} : null)
+        })
+      }
+    },
+    () => {
+      const caps = getRuntimeCapabilities()
+      expect(caps.webgpu).toBe(false)
+      expect(caps.webgl2).toBe(true)
+      expect(caps.preferredPresentPath).toBe('main-webgl2')
+      expect(caps.reasons).toEqual(['WebGPU unavailable.'])
+    }
+  )
+
+  withGlobals(
+    {
+      navigator: {},
+      Worker: undefined,
+      OffscreenCanvas: undefined,
+      HTMLCanvasElement: undefined,
+      document: {
+        createElement: () => ({
+          getContext: (kind: string) => (kind === '2d' ? {} : null)
+        })
+      }
+    },
+    () => {
+      const caps = getRuntimeCapabilities()
+      expect(caps.preferredPresentPath).toBe('main-canvas2d')
+      expect(caps.reasons[0]).toBe('WebGPU unavailable.')
+      expect(caps.reasons).toContain('WebGL2 unavailable.')
+      expect(caps.reasons.some((reason) => /OffscreenCanvas|transferControlToOffscreen|Worker/i.test(reason))).toBe(
+        true
+      )
+    }
+  )
+
+  withGlobals(
+    {
+      ...NO_WEBGPU_OR_WEBGL2,
+      Worker: undefined,
+      OffscreenCanvas: undefined,
+      HTMLCanvasElement: undefined,
+      createImageBitmap: undefined
+    },
+    () => {
+      const caps = getRuntimeCapabilities()
+      expect(caps.preferredPresentPath).toBe('main-thread')
+      expect(caps.reasons[0]).toBe('WebGPU unavailable.')
+      expect(caps.reasons).toContain('Canvas2D unavailable.')
+      expect(caps.reasons).toContain('No canvas present backend detected.')
+    }
+  )
+})
+
 test('Canvas2D detection falls back to an HTML canvas when OffscreenCanvas lacks 2D', () => {
   withGlobals(
     {
-      OffscreenCanvas: class {
-        getContext(): null {
-          return null
-        }
-      },
+      OffscreenCanvas: createOffscreenCanvasClass(null),
       document: {
         createElement: () => ({ getContext: () => ({}) })
       }
@@ -98,6 +170,7 @@ test('getRuntimeCapabilities probes OffscreenCanvas 2D only once', () => {
 
   withGlobals(
     {
+      ...NO_WEBGPU_OR_WEBGL2,
       OffscreenCanvas: class {
         constructor() {
           constructorCalls++
@@ -116,32 +189,23 @@ test('getRuntimeCapabilities probes OffscreenCanvas 2D only once', () => {
 })
 
 test('reports a dedicated reason when Worker OffscreenCanvas lacks a 2D context', () => {
-  class MockHtmlCanvasElement {}
-  Object.defineProperty(MockHtmlCanvasElement.prototype, 'transferControlToOffscreen', {
-    configurable: true,
-    value: () => ({})
-  })
-
   withGlobals(
     {
+      ...NO_WEBGPU_OR_WEBGL2,
       Worker: class {},
       window: globalThis,
-      OffscreenCanvas: class {
-        getContext(): null {
-          return null
-        }
-      },
-      HTMLCanvasElement: MockHtmlCanvasElement
+      OffscreenCanvas: createOffscreenCanvasClass(null),
+      HTMLCanvasElement: createHtmlCanvasElementClass(true)
     },
     () => {
       const caps = getRuntimeCapabilities()
+      expect(caps.webgpu).toBe(false)
+      expect(caps.webgl2).toBe(false)
       expect(caps.offscreenCanvas2d).toBe(false)
       expect(caps.workerOffscreenRender).toBe(false)
-      if (!caps.webgpu && !caps.webgl2) {
-        expect(caps.reasons).toContain(
-          'OffscreenCanvas 2D context unavailable; Worker presentation requires Canvas2D in the Worker.'
-        )
-      }
+      expect(caps.reasons).toContain(
+        'OffscreenCanvas 2D context unavailable; Worker presentation requires Canvas2D in the Worker.'
+      )
     }
   )
 })

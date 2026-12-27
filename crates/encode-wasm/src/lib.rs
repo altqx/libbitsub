@@ -1771,13 +1771,7 @@ fn parse_text_for_wasm(
     input: &str,
     format: Option<core::TextFormat>,
 ) -> Result<core::ParsedTextDocument, JsValue> {
-    let res = match format {
-        Some(core::TextFormat::Srt) => core::parse_srt(input),
-        Some(core::TextFormat::Vtt) => core::parse_vtt(input),
-        Some(core::TextFormat::Ass) => core::parse_ass(input),
-        Some(core::TextFormat::Plain) | None => core::parse_text_auto(input),
-    };
-    res.map_err(err_js)
+    core::parse_text_with_format(input, format).map_err(err_js)
 }
 
 fn resolve_dim(override_val: u16, parsed_val: u16, fallback: u16) -> u16 {

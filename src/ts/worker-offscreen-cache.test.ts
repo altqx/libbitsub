@@ -506,25 +506,35 @@ describe('Worker OffscreenCanvas zero-copy view & bounded LRU cache', () => {
     expect(Array.from(uploaded.pixels.subarray(0, 4))).toEqual([34, 120, 200, 255])
   })
 
-  test('convertFrameData honors preTrimmed frames without altering pixels or coordinates', () => {
-    const rgba = new Uint8Array([255, 10, 20, 255, 30, 40, 50, 255])
+  test('convertFrameData honors preTrimmed frames without trimming pixels or shifting coordinates', () => {
+    const rgba = new Uint8Array(3 * 3 * 4)
+    const centerOffset = (1 * 3 + 1) * 4
+    rgba.set([255, 10, 20, 255], centerOffset)
+
     const preTrimmed = convertFrameData({
       width: 1920,
       height: 1080,
       preTrimmed: true,
-      compositions: [{ rgba, x: 120, y: 800, width: 2, height: 1 }]
+      compositions: [{ rgba, x: 120, y: 800, width: 3, height: 3 }]
     })
     const legacy = convertFrameData({
       width: 1920,
       height: 1080,
-      compositions: [{ rgba, x: 120, y: 800, width: 2, height: 1 }]
+      compositions: [{ rgba, x: 120, y: 800, width: 3, height: 3 }]
     })
 
     expect(preTrimmed.compositionData).toHaveLength(1)
-    expect(preTrimmed.compositionData[0]!.x).toBe(legacy.compositionData[0]!.x)
-    expect(preTrimmed.compositionData[0]!.y).toBe(legacy.compositionData[0]!.y)
-    expect(Array.from(preTrimmed.compositionData[0]!.pixelData.data)).toEqual(
-      Array.from(legacy.compositionData[0]!.pixelData.data)
-    )
+    expect(preTrimmed.compositionData[0]!.x).toBe(120)
+    expect(preTrimmed.compositionData[0]!.y).toBe(800)
+    expect(preTrimmed.compositionData[0]!.pixelData.width).toBe(3)
+    expect(preTrimmed.compositionData[0]!.pixelData.height).toBe(3)
+    expect(Array.from(preTrimmed.compositionData[0]!.pixelData.data)).toEqual(Array.from(rgba))
+
+    expect(legacy.compositionData).toHaveLength(1)
+    expect(legacy.compositionData[0]!.x).toBe(121)
+    expect(legacy.compositionData[0]!.y).toBe(801)
+    expect(legacy.compositionData[0]!.pixelData.width).toBe(1)
+    expect(legacy.compositionData[0]!.pixelData.height).toBe(1)
+    expect(Array.from(legacy.compositionData[0]!.pixelData.data)).toEqual([255, 10, 20, 255])
   })
 })

@@ -313,47 +313,11 @@ fn prepare_single_region_bitmap(
     screen_height: u16,
     even_height: bool,
 ) -> Result<Option<(u16, u16, u16, u16, Cow<'_, [u8]>)>, EncodeError> {
-    let w = region.width as usize;
-    let h = region.height as usize;
-
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-
-    match &region.pixels {
-        PixelBuffer::Rgba(buf) => {
-            for y in 0..h {
-                let row = &buf[y * w * 4..(y + 1) * w * 4];
-                for x in 0..w {
-                    if row[x * 4 + 3] != 0 {
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x);
-                        max_y = max_y.max(y);
-                    }
-                }
-            }
-        }
-        PixelBuffer::Indexed { indices, palette } => {
-            for y in 0..h {
-                let row = &indices[y * w..(y + 1) * w];
-                for (x, &idx) in row.iter().enumerate() {
-                    if palette.get(idx as usize).is_some_and(|c| c[3] != 0) {
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x);
-                        max_y = max_y.max(y);
-                    }
-                }
-            }
-        }
-    }
-
-    if min_x > max_x || min_y > max_y {
+    let Some((min_x, min_y, max_x, max_y)) = region.opaque_bounds() else {
         return Ok(None);
-    }
+    };
 
+    let w = region.width as usize;
     let new_w = (max_x - min_x + 1) as u16;
     let new_h = (max_y - min_y + 1) as u16;
     let x = region.x + min_x as u16;

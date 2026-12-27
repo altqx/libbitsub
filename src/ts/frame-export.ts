@@ -456,27 +456,17 @@ export function toCanvas(
     ? { width: rendered.imageData.width, height: rendered.imageData.height }
     : getEmptyFrameSize(frame, crop)
 
-  let canvas: HTMLCanvasElement | OffscreenCanvas
-  let context: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
-
-  if (target) {
-    if (isCanvasContext(target)) {
-      canvas = target.canvas
-      context = target
-    } else {
-      canvas = target
-      context = getCanvasContext(canvas)
-    }
-  } else {
-    canvas = createCanvas(fallbackSize.width, fallbackSize.height)
-    context = getCanvasContext(canvas)
-  }
-
   const resizeTarget = options.resizeCanvas ?? (target ? !isCanvasContext(target) : true)
-  if (resizeTarget) {
+  const canvas = target
+    ? isCanvasContext(target)
+      ? target.canvas
+      : target
+    : createCanvas(fallbackSize.width, fallbackSize.height)
+  const context = target && isCanvasContext(target) ? target : getCanvasContext(canvas)
+
+  if (target && resizeTarget) {
     canvas.width = fallbackSize.width
     canvas.height = fallbackSize.height
-    context = getCanvasContext(canvas)
   }
 
   const clearCanvas = options.clearCanvas ?? !resizeTarget

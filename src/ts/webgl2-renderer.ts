@@ -1,3 +1,12 @@
+import {
+  MAX_POOLED_SLOTS,
+  PremulScratch,
+  computeUvRegion,
+  createUvRegion,
+  nextPooledDim,
+  shouldShrinkPooledTexture,
+  unpremultiplyRgbaInPlace
+} from './gpu-shared'
 import type { SubtitleCompositionData } from './types'
 
 const VERTEX_SHADER_SRC = `#version 300 es
@@ -43,73 +52,6 @@ void main() {
 }
 `
 
-const MAX_POOLED_SLOTS = 8
-const SHRINK_MIN_PIXELS = 1024 * 1024
-const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
-
-function nextPooledDim(needed: number, maxDim = Number.POSITIVE_INFINITY): number {
-  let target: number
-  if (needed <= 64) target = 64
-  else if (needed <= 2048) {
-    let dim = 64
-    while (dim < needed) dim <<= 1
-    target = dim
-  } else {
-    target = (needed + 63) & ~63
-  }
-  return maxDim > 0 && Number.isFinite(maxDim) ? Math.max(needed, Math.min(maxDim, target)) : target
-}
-
-function premultiplyRgbaInto(src: Uint8ClampedArray, dst: Uint8Array): void {
-  const len = src.length
-  if (IS_LITTLE_ENDIAN && (src.byteOffset & 3) === 0 && (dst.byteOffset & 3) === 0) {
-    const pixelCount = len >>> 2
-    const src32 = new Uint32Array(src.buffer, src.byteOffset, pixelCount)
-    const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, pixelCount)
-    for (let i = 0; i < pixelCount; i++) {
-      const px = src32[i]
-      const a = px >>> 24
-      if (a === 255) {
-        dst32[i] = px
-      } else if (a === 0) {
-        dst32[i] = 0
-      } else {
-        const r = (px & 0xff) * a + 128
-        const g = ((px >>> 8) & 0xff) * a + 128
-        const b = ((px >>> 16) & 0xff) * a + 128
-        const pr = (r + (r >>> 8)) >>> 8
-        const pg = (g + (g >>> 8)) >>> 8
-        const pb = (b + (b >>> 8)) >>> 8
-        dst32[i] = (pr | (pg << 8) | (pb << 16) | (a << 24)) >>> 0
-      }
-    }
-    return
-  }
-
-  for (let j = 0; j < len; j += 4) {
-    const a = src[j + 3]
-    if (a === 255) {
-      dst[j] = src[j]
-      dst[j + 1] = src[j + 1]
-      dst[j + 2] = src[j + 2]
-      dst[j + 3] = 255
-    } else if (a === 0) {
-      dst[j] = 0
-      dst[j + 1] = 0
-      dst[j + 2] = 0
-      dst[j + 3] = 0
-    } else {
-      const r = src[j] * a + 128
-      const g = src[j + 1] * a + 128
-      const b = src[j + 2] * a + 128
-      dst[j] = (r + (r >>> 8)) >>> 8
-      dst[j + 1] = (g + (g >>> 8)) >>> 8
-      dst[j + 2] = (b + (b >>> 8)) >>> 8
-      dst[j + 3] = a
-    }
-  }
-}
-
 interface TextureInfo {
   texture: WebGLTexture
   capacityWidth: number
@@ -150,7 +92,8 @@ export class WebGL2Renderer {
   private uOpacity: WebGLUniformLocation | null = null
 
   private textures: (TextureInfo | undefined)[] = []
-  private premulScratch: Uint8Array | null = null
+  private readonly premulScratch = new PremulScratch()
+  private readonly uvScratch = createUvRegion()
   private _useUnpackPremultiply = false
   private _maxTextureSize = Number.POSITIVE_INFINITY
   private _contextLost = false
@@ -177,7 +120,7 @@ export class WebGL2Renderer {
 
   private _resetGLHandles(): void {
     this.textures = []
-    this.premulScratch = null
+    this.premulScratch.reset()
     this.program = null
     this.vao = null
     this.uResolution = null
@@ -376,9 +319,7 @@ export class WebGL2Renderer {
 
     if (existing) {
       const fits = existing.capacityWidth >= width && existing.capacityHeight >= height
-      const existingPixels = existing.capacityWidth * existing.capacityHeight
-      const neededPixels = width * height
-      shrink = existingPixels > SHRINK_MIN_PIXELS && existingPixels > neededPixels * 4
+      shrink = shouldShrinkPooledTexture(existing.capacityWidth, existing.capacityHeight, width, height)
       if (fits && !shrink) {
         return existing
       }
@@ -409,15 +350,6 @@ export class WebGL2Renderer {
     }
     this.textures[index] = info
     return info
-  }
-
-  private _getPremulScratch(byteLength: number): Uint8Array {
-    if (!this.premulScratch || this.premulScratch.byteLength < byteLength) {
-      this.premulScratch = new Uint8Array(byteLength)
-    }
-    return this.premulScratch.byteLength === byteLength
-      ? this.premulScratch
-      : this.premulScratch.subarray(0, byteLength)
   }
 
   render(
@@ -461,8 +393,7 @@ export class WebGL2Renderer {
             gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, view)
           }
         } else {
-          const uploadData = this._getPremulScratch(data.length)
-          premultiplyRgbaInto(data, uploadData)
+          const uploadData = this.premulScratch.premultiply(data)
           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, uploadData)
         }
         info.sourceData = data
@@ -470,14 +401,9 @@ export class WebGL2Renderer {
         info.height = height
       }
 
-      const invCapW = 1 / info.capacityWidth
-      const invCapH = 1 / info.capacityHeight
-      const minU = 0.5 * invCapW
-      const minV = 0.5 * invCapH
-      const maxU = Math.max(minU, (width - 0.5) * invCapW)
-      const maxV = Math.max(minV, (height - 0.5) * invCapH)
-      gl.uniform2f(this.uUvScale, width * invCapW, height * invCapH)
-      gl.uniform4f(this.uUvBounds, minU, minV, maxU, maxV)
+      const uv = computeUvRegion(width, height, info.capacityWidth, info.capacityHeight, this.uvScratch)
+      gl.uniform2f(this.uUvScale, uv.scaleU, uv.scaleV)
+      gl.uniform4f(this.uUvBounds, uv.minU, uv.minV, uv.maxU, uv.maxV)
 
       const scaledWidth = width * scaleX
       const scaledHeight = height * scaleY
@@ -529,15 +455,7 @@ export class WebGL2Renderer {
       data.set(raw.subarray(srcOffset, srcOffset + rowBytes), dstOffset)
     }
 
-    for (let i = 0; i < data.length; i += 4) {
-      const a = data[i + 3]
-      if (a > 0 && a < 255) {
-        const inv = 255 / a
-        data[i] = Math.min(255, Math.round(data[i] * inv))
-        data[i + 1] = Math.min(255, Math.round(data[i + 1] * inv))
-        data[i + 2] = Math.min(255, Math.round(data[i + 2] * inv))
-      }
-    }
+    unpremultiplyRgbaInPlace(data)
 
     return { data, width, height }
   }

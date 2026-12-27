@@ -1185,13 +1185,33 @@ impl FontStore {
     }
 }
 
-/// Pure-Rust, `wasm32`-compatible text shaping and subtitle rasterization engine.
-pub struct TextSubtitleEngine {
-    font_store: FontStore,
+struct RasterScratch {
     scale_ctx: ScaleContext,
     zeno_scratch: Scratch,
     glyph_cache: GlyphMaskCache,
     blur_scratch: BlurScratch,
+}
+
+impl RasterScratch {
+    fn new() -> Self {
+        Self {
+            scale_ctx: ScaleContext::new(),
+            zeno_scratch: Scratch::new(),
+            glyph_cache: GlyphMaskCache::default(),
+            blur_scratch: BlurScratch::default(),
+        }
+    }
+}
+
+struct RasterContext<'a, 'b> {
+    resolver: &'a mut FontResolver<'b>,
+    scratch: &'a mut RasterScratch,
+}
+
+/// Pure-Rust, `wasm32`-compatible text shaping and subtitle rasterization engine.
+pub struct TextSubtitleEngine {
+    font_store: FontStore,
+    scratch: RasterScratch,
 }
 
 impl Default for TextSubtitleEngine {
@@ -1205,10 +1225,7 @@ impl TextSubtitleEngine {
     pub fn new() -> Self {
         Self {
             font_store: FontStore::new(),
-            scale_ctx: ScaleContext::new(),
-            zeno_scratch: Scratch::new(),
-            glyph_cache: GlyphMaskCache::default(),
-            blur_scratch: BlurScratch::default(),
+            scratch: RasterScratch::new(),
         }
     }
 
@@ -1283,19 +1300,19 @@ impl TextSubtitleEngine {
         let mut resolver = self
             .font_store
             .make_resolver(&doc.embedded_fonts, &options.fallback_font_families);
+        let mut ctx = RasterContext {
+            resolver: &mut resolver,
+            scratch: &mut self.scratch,
+        };
         let res = render_frame_with_active(
             doc,
             &active,
             time_ms,
             options,
             SimpleFadeApplication::Apply,
-            &mut resolver,
-            &mut self.scale_ctx,
-            &mut self.zeno_scratch,
-            &mut self.glyph_cache,
-            &mut self.blur_scratch,
+            &mut ctx,
         );
-        self.blur_scratch.trim_if_excessive();
+        self.scratch.blur_scratch.trim_if_excessive();
         res
     }
 
@@ -1343,6 +1360,10 @@ impl TextSubtitleEngine {
         let mut resolver = self
             .font_store
             .make_resolver(&doc.embedded_fonts, &options.fallback_font_families);
+        let mut ctx = RasterContext {
+            resolver: &mut resolver,
+            scratch: &mut self.scratch,
+        };
         let fps = options.animation_fps.unwrap_or(23.976).min(1000.0);
 
         let mut boundaries = BTreeSet::new();
@@ -1497,11 +1518,7 @@ impl TextSubtitleEngine {
                                 sample_t,
                                 options,
                                 SimpleFadeApplication::Defer,
-                                &mut resolver,
-                                &mut self.scale_ctx,
-                                &mut self.zeno_scratch,
-                                &mut self.glyph_cache,
-                                &mut self.blur_scratch,
+                                &mut ctx,
                             )?;
                             if !regions.is_empty() {
                                 out_cues.push(EncodeCue {
@@ -1521,6 +1538,11 @@ impl TextSubtitleEngine {
                 }
             }
 
+            let segment = SegmentWindow {
+                id: seg_id,
+                start_ms: seg_start,
+                end_ms: seg_end,
+            };
             let needs_sampling = fps > 0.0
                 && active
                     .iter()
@@ -1531,18 +1553,11 @@ impl TextSubtitleEngine {
                 let regions = render_frame_cached(
                     doc,
                     &active,
-                    seg_id,
-                    seg_start,
-                    seg_end,
+                    segment,
                     sample_t,
                     options,
-                    SimpleFadeApplication::Apply,
                     &mut doc_cache,
-                    &mut resolver,
-                    &mut self.scale_ctx,
-                    &mut self.zeno_scratch,
-                    &mut self.glyph_cache,
-                    &mut self.blur_scratch,
+                    &mut ctx,
                 )?;
                 if !regions.is_empty() {
                     push_or_merge_cue(
@@ -1576,18 +1591,11 @@ impl TextSubtitleEngine {
                     let regions = render_frame_cached(
                         doc,
                         &active,
-                        seg_id,
-                        seg_start,
-                        seg_end,
+                        segment,
                         sample_t,
                         options,
-                        SimpleFadeApplication::Apply,
                         &mut doc_cache,
-                        &mut resolver,
-                        &mut self.scale_ctx,
-                        &mut self.zeno_scratch,
-                        &mut self.glyph_cache,
-                        &mut self.blur_scratch,
+                        &mut ctx,
                     )?;
                     if !regions.is_empty() {
                         push_or_merge_cue(
@@ -1605,7 +1613,7 @@ impl TextSubtitleEngine {
             }
         }
 
-        self.blur_scratch.trim_if_excessive();
+        self.scratch.blur_scratch.trim_if_excessive();
         Ok(out_cues)
     }
 }
@@ -4530,6 +4538,14 @@ struct EventPieces {
     fill: Vec<ColorPiece>,
 }
 
+struct CanvasViewport<'a> {
+    rgba: &'a mut [u8],
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+}
+
 impl EventPieces {
     fn iter(&self) -> impl Iterator<Item = &ColorPiece> {
         self.shadow
@@ -4559,22 +4575,91 @@ impl EventPieces {
 
     fn blit_rgba(&self, min_x: i32, min_y: i32, width: usize, height: usize) -> Vec<u8> {
         let mut rgba = vec![0u8; width * height * 4];
+        let mut canvas = CanvasViewport {
+            rgba: &mut rgba,
+            x: min_x,
+            y: min_y,
+            width,
+            height,
+        };
         for piece in self.iter() {
-            blit_piece(&mut rgba, min_x, min_y, width, height, piece);
+            blit_piece(&mut canvas, piece);
         }
         rgba
+    }
+}
+
+fn get_or_insert_span_mask(
+    span_masks: &mut Vec<SpanMasks>,
+    span_mask_map: &mut HashMap<usize, usize>,
+    span_idx: usize,
+) -> usize {
+    *span_mask_map.entry(span_idx).or_insert_with(|| {
+        let i = span_masks.len();
+        span_masks.push(SpanMasks {
+            span_idx,
+            fill_masks: Vec::new(),
+            stroke_masks: Vec::new(),
+            min_x: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+        });
+        i
+    })
+}
+
+fn rasterize_path_into_span(
+    raw_path: VectorPath,
+    style: &ResolvedSpanStyle,
+    plan: &SpanRasterPlan,
+    origin: (f32, f32),
+    perspective_dist: f32,
+    span_mask: &mut SpanMasks,
+    scratch: &mut Scratch,
+) {
+    if raw_path.is_empty() {
+        return;
+    }
+    let path = if plan.has_3d_transform {
+        let mut tr = VectorPath::default();
+        tr.append_transformed_3d(
+            &raw_path,
+            origin.0,
+            origin.1,
+            style.rotate_x,
+            style.rotate_y,
+            style.rotate_z,
+            style.shear_x,
+            style.shear_y,
+            perspective_dist,
+        );
+        tr
+    } else {
+        raw_path
+    };
+    if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_fill(&path, scratch)) {
+        span_mask.fill_masks.push(pm);
+    }
+    if plan.want_outline {
+        if let Some(pm) =
+            PlacedMask::from_alpha_mask(rasterize_stroke(&path, plan.bx, plan.by, scratch))
+        {
+            span_mask.stroke_masks.push(pm);
+        }
     }
 }
 
 fn build_event_pieces(
     ev: &LaidOutEvent<'_>,
     scales: RenderScales,
-    resolver: &mut FontResolver<'_>,
-    scale_ctx: &mut ScaleContext,
-    scratch: &mut Scratch,
-    glyph_cache: &mut GlyphMaskCache,
-    blur_scratch: &mut BlurScratch,
+    ctx: &mut RasterContext<'_, '_>,
 ) -> EventPieces {
+    let resolver = &mut *ctx.resolver;
+    let RasterScratch {
+        scale_ctx,
+        zeno_scratch: scratch,
+        glyph_cache,
+        blur_scratch,
+    } = &mut *ctx.scratch;
     let h_align = (ev.alignment - 1) % 3;
     let (org_x, org_y) = match ev.event.origin {
         Some((ox, oy)) => (ox * scales.scale_x, oy * scales.scale_y),
@@ -4679,44 +4764,16 @@ fn build_event_pieces(
                 raw.push_rect(deco.x1, sy, deco.x2 - deco.x1, deco.thickness);
             }
             if !raw.is_empty() {
-                let path = if plan.has_3d_transform {
-                    let mut tr = VectorPath::default();
-                    tr.append_transformed_3d(
-                        &raw,
-                        org_x,
-                        org_y,
-                        st.rotate_x,
-                        st.rotate_y,
-                        st.rotate_z,
-                        st.shear_x,
-                        st.shear_y,
-                        scales.perspective_dist,
-                    );
-                    tr
-                } else {
-                    raw
-                };
-                let g_idx = *span_mask_map.entry(deco.span_idx).or_insert_with(|| {
-                    let i = span_masks.len();
-                    span_masks.push(SpanMasks {
-                        span_idx: deco.span_idx,
-                        fill_masks: Vec::new(),
-                        stroke_masks: Vec::new(),
-                        min_x: f32::INFINITY,
-                        max_x: f32::NEG_INFINITY,
-                    });
-                    i
-                });
-                if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_fill(&path, scratch)) {
-                    span_masks[g_idx].fill_masks.push(pm);
-                }
-                if plan.want_outline {
-                    if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_stroke(
-                        &path, plan.bx, plan.by, scratch,
-                    )) {
-                        span_masks[g_idx].stroke_masks.push(pm);
-                    }
-                }
+                let g_idx = get_or_insert_span_mask(span_masks, span_mask_map, deco.span_idx);
+                rasterize_path_into_span(
+                    raw,
+                    st,
+                    plan,
+                    (org_x, org_y),
+                    scales.perspective_dist,
+                    &mut span_masks[g_idx],
+                    scratch,
+                );
             }
         };
 
@@ -4762,17 +4819,8 @@ fn build_event_pieces(
                 );
             }
 
-            let g_idx = *span_mask_map.entry(glyph.span_idx).or_insert_with(|| {
-                let i = span_masks.len();
-                span_masks.push(SpanMasks {
-                    span_idx: glyph.span_idx,
-                    fill_masks: Vec::new(),
-                    stroke_masks: Vec::new(),
-                    min_x: f32::INFINITY,
-                    max_x: f32::NEG_INFINITY,
-                });
-                i
-            });
+            let g_idx =
+                get_or_insert_span_mask(&mut span_masks, &mut span_mask_map, glyph.span_idx);
             let gx_start = line_x + glyph.x;
             let gx_end = gx_start + glyph.advance;
             span_masks[g_idx].min_x = span_masks[g_idx].min_x.min(gx_start.min(gx_end));
@@ -4786,37 +4834,15 @@ fn build_event_pieces(
                 if let Some(dr) = ev.paragraphs.get(p_idx).and_then(|p| p.drawings.get(d_idx)) {
                     let mut raw_path = dr.path.clone();
                     raw_path.translate(gx, gy);
-                    let path = if plan.has_3d_transform {
-                        let mut tr = VectorPath::default();
-                        tr.append_transformed_3d(
-                            &raw_path,
-                            org_x,
-                            org_y,
-                            st.rotate_x,
-                            st.rotate_y,
-                            st.rotate_z,
-                            st.shear_x,
-                            st.shear_y,
-                            scales.perspective_dist,
-                        );
-                        tr
-                    } else {
-                        raw_path
-                    };
-                    if !path.is_empty() {
-                        if let Some(pm) =
-                            PlacedMask::from_alpha_mask(rasterize_fill(&path, scratch))
-                        {
-                            span_masks[g_idx].fill_masks.push(pm);
-                        }
-                        if plan.want_outline {
-                            if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_stroke(
-                                &path, plan.bx, plan.by, scratch,
-                            )) {
-                                span_masks[g_idx].stroke_masks.push(pm);
-                            }
-                        }
-                    }
+                    rasterize_path_into_span(
+                        raw_path,
+                        st,
+                        plan,
+                        (org_x, org_y),
+                        scales.perspective_dist,
+                        &mut span_masks[g_idx],
+                        scratch,
+                    );
                 }
             } else if glyph.glyph_id <= u16::MAX as u32 {
                 let gid = glyph.glyph_id as u16;
@@ -4940,32 +4966,15 @@ fn build_event_pieces(
                         gy,
                         scale_ctx,
                     );
-                    if !raw_path.is_empty() {
-                        let mut tr_path = VectorPath::default();
-                        tr_path.append_transformed_3d(
-                            &raw_path,
-                            org_x,
-                            org_y,
-                            st.rotate_x,
-                            st.rotate_y,
-                            st.rotate_z,
-                            st.shear_x,
-                            st.shear_y,
-                            scales.perspective_dist,
-                        );
-                        if let Some(pm) =
-                            PlacedMask::from_alpha_mask(rasterize_fill(&tr_path, scratch))
-                        {
-                            span_masks[g_idx].fill_masks.push(pm);
-                        }
-                        if plan.want_outline {
-                            if let Some(pm) = PlacedMask::from_alpha_mask(rasterize_stroke(
-                                &tr_path, plan.bx, plan.by, scratch,
-                            )) {
-                                span_masks[g_idx].stroke_masks.push(pm);
-                            }
-                        }
-                    }
+                    rasterize_path_into_span(
+                        raw_path,
+                        st,
+                        plan,
+                        (org_x, org_y),
+                        scales.perspective_dist,
+                        &mut span_masks[g_idx],
+                        scratch,
+                    );
                 }
             }
         }
@@ -5209,26 +5218,13 @@ fn build_event_pieces(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rasterize_event_clamped(
     ev: &LaidOutEvent<'_>,
     scales: RenderScales,
     skip_clip: bool,
-    resolver: &mut FontResolver<'_>,
-    scale_ctx: &mut ScaleContext,
-    scratch: &mut Scratch,
-    glyph_cache: &mut GlyphMaskCache,
-    blur_scratch: &mut BlurScratch,
+    ctx: &mut RasterContext<'_, '_>,
 ) -> Option<EncodeRegion> {
-    let pieces = build_event_pieces(
-        ev,
-        scales,
-        resolver,
-        scale_ctx,
-        scratch,
-        glyph_cache,
-        blur_scratch,
-    );
+    let pieces = build_event_pieces(ev, scales, ctx);
     let (raw_min_x, raw_min_y, raw_max_x, raw_max_y) = pieces.bounds()?;
 
     let sw = scales.screen_w as i32;
@@ -5254,11 +5250,18 @@ fn rasterize_event_clamped(
         }
     }
 
-    apply_event_effect_mask(&mut rgba, min_x, min_y, cw, ch, ev.event.effect, scales);
+    let mut canvas = CanvasViewport {
+        rgba: &mut rgba,
+        x: min_x,
+        y: min_y,
+        width: cw,
+        height: ch,
+    };
+    apply_event_effect_mask(&mut canvas, ev.event.effect, scales);
 
     if !skip_clip {
         if let Some(clip) = &ev.effective_clip {
-            apply_clip_mask(&mut rgba, min_x, min_y, cw, ch, clip, scales, scratch);
+            apply_clip_mask(&mut canvas, clip, scales, &mut ctx.scratch.zeno_scratch);
         }
     }
 
@@ -5266,26 +5269,13 @@ fn rasterize_event_clamped(
     region.trim_transparent()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rasterize_event_unclamped(
     ev: &LaidOutEvent<'_>,
     scales: RenderScales,
     max_pixels: usize,
-    resolver: &mut FontResolver<'_>,
-    scale_ctx: &mut ScaleContext,
-    scratch: &mut Scratch,
-    glyph_cache: &mut GlyphMaskCache,
-    blur_scratch: &mut BlurScratch,
+    ctx: &mut RasterContext<'_, '_>,
 ) -> UnclampedRasterResult {
-    let pieces = build_event_pieces(
-        ev,
-        scales,
-        resolver,
-        scale_ctx,
-        scratch,
-        glyph_cache,
-        blur_scratch,
-    );
+    let pieces = build_event_pieces(ev, scales, ctx);
     let Some((min_x, min_y, max_x, max_y)) = pieces.bounds() else {
         return UnclampedRasterResult::Empty;
     };
@@ -5371,11 +5361,15 @@ fn subtract_mask_in_place(dst: &mut AlphaMask, sub: &AlphaMask) {
     }
 }
 
-fn blit_piece(canvas: &mut [u8], cx: i32, cy: i32, cw: usize, ch: usize, piece: &ColorPiece) {
+fn blit_piece(canvas: &mut CanvasViewport<'_>, piece: &ColorPiece) {
     let mask = &piece.mask;
     if mask.is_empty() {
         return;
     }
+    let cx = canvas.x;
+    let cy = canvas.y;
+    let cw = canvas.width;
+    let ch = canvas.height;
     let x0 = cx.max(mask.left);
     let y0 = cy.max(mask.top);
     let x1 = (cx + cw as i32).min(mask.left + mask.width as i32);
@@ -5399,7 +5393,7 @@ fn blit_piece(canvas: &mut [u8], cx: i32, cy: i32, cw: usize, ch: usize, piece: 
             let dy = (sy - cy) as usize;
             let my = (sy - mask.top) as usize;
             let mrow = &mask.data[my * mask.width + mx0..my * mask.width + mx0 + span];
-            let crow = &mut canvas[(dy * cw + dx0) * 4..(dy * cw + dx0 + span) * 4];
+            let crow = &mut canvas.rgba[(dy * cw + dx0) * 4..(dy * cw + dx0 + span) * 4];
             for (i, &cov) in mrow.iter().enumerate() {
                 if cov == 0 {
                     continue;
@@ -5458,26 +5452,26 @@ fn blit_piece(canvas: &mut [u8], cx: i32, cy: i32, cw: usize, ch: usize, piece: 
             }
             let off = (dy * cw + dx0 + i) * 4;
             let mut dst = [
-                canvas[off],
-                canvas[off + 1],
-                canvas[off + 2],
-                canvas[off + 3],
+                canvas.rgba[off],
+                canvas.rgba[off + 1],
+                canvas.rgba[off + 2],
+                canvas.rgba[off + 3],
             ];
             blend_rgba_pixel(&mut dst, [color[0], color[1], color[2], eff_a]);
-            canvas[off..off + 4].copy_from_slice(&dst);
+            canvas.rgba[off..off + 4].copy_from_slice(&dst);
         }
     }
 }
 
 fn apply_event_effect_mask(
-    rgba: &mut [u8],
-    cx: i32,
-    cy: i32,
-    cw: usize,
-    ch: usize,
+    canvas: &mut CanvasViewport<'_>,
     effect: EventEffect,
     scales: RenderScales,
 ) {
+    let cx = canvas.x;
+    let cy = canvas.y;
+    let cw = canvas.width;
+    let ch = canvas.height;
     match effect {
         EventEffect::None => {}
         EventEffect::Banner { fadeaway_width, .. } => {
@@ -5493,7 +5487,8 @@ fn apply_event_effect_mask(
                     let f = left_f.min(right_f);
                     if f < 0.999 {
                         let off = (y * cw + x) * 4 + 3;
-                        rgba[off] = ((rgba[off] as f32) * f).round().clamp(0.0, 255.0) as u8;
+                        canvas.rgba[off] =
+                            ((canvas.rgba[off] as f32) * f).round().clamp(0.0, 255.0) as u8;
                     }
                 }
             }
@@ -5528,7 +5523,8 @@ fn apply_event_effect_mask(
                     let row = y * cw * 4;
                     for x in 0..cw {
                         let off = row + x * 4 + 3;
-                        rgba[off] = ((rgba[off] as f32) * f).round().clamp(0.0, 255.0) as u8;
+                        canvas.rgba[off] =
+                            ((canvas.rgba[off] as f32) * f).round().clamp(0.0, 255.0) as u8;
                     }
                 }
             }
@@ -5536,17 +5532,16 @@ fn apply_event_effect_mask(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_clip_mask(
-    rgba: &mut [u8],
-    cx: i32,
-    cy: i32,
-    cw: usize,
-    ch: usize,
+    canvas: &mut CanvasViewport<'_>,
     clip: &ClipSpec,
     scales: RenderScales,
     scratch: &mut Scratch,
 ) {
+    let cx = canvas.x;
+    let cy = canvas.y;
+    let cw = canvas.width;
+    let ch = canvas.height;
     match &clip.shape {
         ClipShape::Rect { x1, y1, x2, y2 } => {
             let rx1 = (x1.min(*x2) * scales.scale_x).round() as i32;
@@ -5563,7 +5558,7 @@ fn apply_clip_mask(
                     let inside = in_y && sx >= rx1 && sx < rx2;
                     let keep = if clip.inverse { !inside } else { inside };
                     if !keep {
-                        rgba[row + x * 4 + 3] = 0;
+                        canvas.rgba[row + x * 4 + 3] = 0;
                     }
                 }
             }
@@ -5572,7 +5567,7 @@ fn apply_clip_mask(
             let path = build_drawing_path(commands, *scale, scales.scale_x, scales.scale_y);
             if path.is_empty() {
                 if !clip.inverse {
-                    for px in rgba.chunks_exact_mut(4) {
+                    for px in canvas.rgba.chunks_exact_mut(4) {
                         px[3] = 0;
                     }
                 }
@@ -5597,7 +5592,8 @@ fn apply_clip_mask(
                     };
                     let factor = if clip.inverse { 255 - cov } else { cov };
                     let a_off = row + x * 4 + 3;
-                    rgba[a_off] = ((rgba[a_off] as u32 * factor as u32 + 127) / 255) as u8;
+                    canvas.rgba[a_off] =
+                        ((canvas.rgba[a_off] as u32 * factor as u32 + 127) / 255) as u8;
                 }
             }
         }
@@ -5612,28 +5608,42 @@ fn build_fade_lut(fade_alpha: f32) -> [u8; 256] {
     lut
 }
 
-fn scale_region_alpha_and_trim(base: &EncodeRegion, fade_alpha: f32) -> Option<EncodeRegion> {
-    if fade_alpha <= 0.001 {
-        return None;
-    }
-    if fade_alpha >= 0.999 {
-        return Some(base.clone());
-    }
+#[inline]
+fn crop_and_fade_region(
+    base: &EncodeRegion,
+    scan: (usize, usize, usize, usize),
+    exclude: Option<(usize, usize, usize, usize)>,
+    fade_lut: Option<&[u8; 256]>,
+) -> Option<EncodeRegion> {
     let PixelBuffer::Rgba(src) = &base.pixels else {
         return None;
     };
-    let lut = build_fade_lut(fade_alpha);
-    let w = base.width as usize;
-    let h = base.height as usize;
-    let mut min_x = w;
-    let mut min_y = h;
+    let bw = base.width as usize;
+    let (lx0, ly0, lx1, ly1) = scan;
+    if lx0 >= lx1 || ly0 >= ly1 {
+        return None;
+    }
+
+    let mut min_x = lx1;
+    let mut min_y = ly1;
     let mut max_x = 0usize;
     let mut max_y = 0usize;
-    for y in 0..h {
-        let row = y * w * 4;
-        for x in 0..w {
+    let mut found = false;
+
+    for y in ly0..ly1 {
+        let ex_row = exclude.filter(|&(_, ey0, _, ey1)| y >= ey0 && y < ey1);
+        let row = y * bw * 4;
+        for x in lx0..lx1 {
+            if ex_row.is_some_and(|(ex0, _, ex1, _)| x >= ex0 && x < ex1) {
+                continue;
+            }
             let a = src[row + x * 4 + 3];
-            if a != 0 && lut[a as usize] != 0 {
+            let eff_a = match fade_lut {
+                Some(lut) => lut[a as usize],
+                None => a,
+            };
+            if eff_a != 0 {
+                found = true;
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
@@ -5641,21 +5651,36 @@ fn scale_region_alpha_and_trim(base: &EncodeRegion, fade_alpha: f32) -> Option<E
             }
         }
     }
-    if min_x > max_x || min_y > max_y {
+    if !found {
         return None;
     }
+
     let nw = max_x - min_x + 1;
     let nh = max_y - min_y + 1;
     let mut dst = vec![0u8; nw * nh * 4];
     for y in 0..nh {
-        let src_row = ((min_y + y) * w + min_x) * 4;
+        let src_y = min_y + y;
+        let src_row = (src_y * bw + min_x) * 4;
         let dst_row = y * nw * 4;
         let d_slice = &mut dst[dst_row..dst_row + nw * 4];
         d_slice.copy_from_slice(&src[src_row..src_row + nw * 4]);
-        for px in d_slice.chunks_exact_mut(4) {
-            px[3] = lut[px[3] as usize];
+        let ex_row = exclude.filter(|&(_, ey0, _, ey1)| src_y >= ey0 && src_y < ey1);
+        if let Some((ex0, _, ex1, _)) = ex_row {
+            for (dx, px) in d_slice.chunks_exact_mut(4).enumerate() {
+                let x = min_x + dx;
+                if x >= ex0 && x < ex1 {
+                    px[3] = 0;
+                } else if let Some(lut) = fade_lut {
+                    px[3] = lut[px[3] as usize];
+                }
+            }
+        } else if let Some(lut) = fade_lut {
+            for px in d_slice.chunks_exact_mut(4) {
+                px[3] = lut[px[3] as usize];
+            }
         }
     }
+
     Some(EncodeRegion::from_rgba(
         base.x + min_x as u16,
         base.y + min_y as u16,
@@ -5663,6 +5688,22 @@ fn scale_region_alpha_and_trim(base: &EncodeRegion, fade_alpha: f32) -> Option<E
         nh as u16,
         dst,
     ))
+}
+
+fn scale_region_alpha_and_trim(base: &EncodeRegion, fade_alpha: f32) -> Option<EncodeRegion> {
+    if fade_alpha <= 0.001 {
+        return None;
+    }
+    if fade_alpha >= 0.999 {
+        return Some(base.clone());
+    }
+    let lut = build_fade_lut(fade_alpha);
+    crop_and_fade_region(
+        base,
+        (0, 0, base.width as usize, base.height as usize),
+        None,
+        Some(&lut),
+    )
 }
 
 fn eval_event_rect_clip_at(
@@ -5719,9 +5760,6 @@ fn apply_rect_clip_and_fade_to_region(
     let ClipShape::Rect { x1, y1, x2, y2 } = clip.shape else {
         return None;
     };
-    let PixelBuffer::Rgba(src) = &base.pixels else {
-        return None;
-    };
     let bx = base.x as i32;
     let by = base.y as i32;
     let bw = base.width as usize;
@@ -5732,12 +5770,7 @@ fn apply_rect_clip_and_fade_to_region(
     let ry1 = (y1.min(y2) * scales.scale_y).round() as i32;
     let ry2 = (y1.max(y2) * scales.scale_y).round() as i32;
 
-    let has_fade = fade_alpha < 0.999;
-    let lut = if has_fade {
-        build_fade_lut(fade_alpha)
-    } else {
-        [0u8; 256]
-    };
+    let lut = (fade_alpha < 0.999).then(|| build_fade_lut(fade_alpha));
 
     if !clip.inverse {
         let sx0 = bx.max(rx1);
@@ -5747,110 +5780,24 @@ fn apply_rect_clip_and_fade_to_region(
         if sx0 >= sx1 || sy0 >= sy1 {
             return None;
         }
-        let lx0 = (sx0 - bx) as usize;
-        let ly0 = (sy0 - by) as usize;
-        let lx1 = (sx1 - bx) as usize;
-        let ly1 = (sy1 - by) as usize;
-
-        let mut min_x = lx1;
-        let mut min_y = ly1;
-        let mut max_x = 0usize;
-        let mut max_y = 0usize;
-        let mut found = false;
-        for y in ly0..ly1 {
-            let row = y * bw * 4;
-            for x in lx0..lx1 {
-                let a = src[row + x * 4 + 3];
-                let eff_a = if has_fade { lut[a as usize] } else { a };
-                if eff_a != 0 {
-                    found = true;
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        if !found {
-            return None;
-        }
-        let nw = max_x - min_x + 1;
-        let nh = max_y - min_y + 1;
-        let mut dst = vec![0u8; nw * nh * 4];
-        for y in 0..nh {
-            let src_row = ((min_y + y) * bw + min_x) * 4;
-            let dst_row = y * nw * 4;
-            let d_slice = &mut dst[dst_row..dst_row + nw * 4];
-            d_slice.copy_from_slice(&src[src_row..src_row + nw * 4]);
-            if has_fade {
-                for px in d_slice.chunks_exact_mut(4) {
-                    px[3] = lut[px[3] as usize];
-                }
-            }
-        }
-        Some(EncodeRegion::from_rgba(
-            (bx + min_x as i32) as u16,
-            (by + min_y as i32) as u16,
-            nw as u16,
-            nh as u16,
-            dst,
-        ))
+        crop_and_fade_region(
+            base,
+            (
+                (sx0 - bx) as usize,
+                (sy0 - by) as usize,
+                (sx1 - bx) as usize,
+                (sy1 - by) as usize,
+            ),
+            None,
+            lut.as_ref(),
+        )
     } else {
-        let mut min_x = bw;
-        let mut min_y = bh;
-        let mut max_x = 0usize;
-        let mut max_y = 0usize;
-        let mut found = false;
-        for y in 0..bh {
-            let sy = by + y as i32;
-            let in_y = sy >= ry1 && sy < ry2;
-            let row = y * bw * 4;
-            for x in 0..bw {
-                let sx = bx + x as i32;
-                if in_y && sx >= rx1 && sx < rx2 {
-                    continue;
-                }
-                let a = src[row + x * 4 + 3];
-                let eff_a = if has_fade { lut[a as usize] } else { a };
-                if eff_a != 0 {
-                    found = true;
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        if !found {
-            return None;
-        }
-        let nw = max_x - min_x + 1;
-        let nh = max_y - min_y + 1;
-        let mut dst = vec![0u8; nw * nh * 4];
-        for y in 0..nh {
-            let src_y = min_y + y;
-            let sy = by + src_y as i32;
-            let in_y = sy >= ry1 && sy < ry2;
-            let src_row = (src_y * bw + min_x) * 4;
-            let dst_row = y * nw * 4;
-            let d_slice = &mut dst[dst_row..dst_row + nw * 4];
-            d_slice.copy_from_slice(&src[src_row..src_row + nw * 4]);
-            for (dx, px) in d_slice.chunks_exact_mut(4).enumerate() {
-                let sx = bx + (min_x + dx) as i32;
-                if in_y && sx >= rx1 && sx < rx2 {
-                    px[3] = 0;
-                } else if has_fade {
-                    px[3] = lut[px[3] as usize];
-                }
-            }
-        }
-        Some(EncodeRegion::from_rgba(
-            (bx + min_x as i32) as u16,
-            (by + min_y as i32) as u16,
-            nw as u16,
-            nh as u16,
-            dst,
-        ))
+        let ex0 = (rx1 - bx).clamp(0, bw as i32) as usize;
+        let ex1 = (rx2 - bx).clamp(0, bw as i32) as usize;
+        let ey0 = (ry1 - by).clamp(0, bh as i32) as usize;
+        let ey1 = (ry2 - by).clamp(0, bh as i32) as usize;
+        let exclude = (ex0 < ex1 && ey0 < ey1).then_some((ex0, ey0, ex1, ey1));
+        crop_and_fade_region(base, (0, 0, bw, bh), exclude, lut.as_ref())
     }
 }
 
@@ -5901,7 +5848,13 @@ impl DocRenderCache {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct SegmentWindow {
+    id: usize,
+    start_ms: u32,
+    end_ms: u32,
+}
+
 fn eval_cached_move(
     entry: &CachedMoveBase,
     ev: &TimedTextEvent,
@@ -5976,31 +5929,30 @@ fn eval_cached_move(
         }
     }
 
-    apply_event_effect_mask(&mut rgba, x0, y0, cw, ch, ev.effect, scales);
+    let mut canvas = CanvasViewport {
+        rgba: &mut rgba,
+        x: x0,
+        y: y0,
+        width: cw,
+        height: ch,
+    };
+    apply_event_effect_mask(&mut canvas, ev.effect, scales);
 
     if let Some(clip) = &entry.effective_clip {
-        apply_clip_mask(&mut rgba, x0, y0, cw, ch, clip, scales, scratch);
+        apply_clip_mask(&mut canvas, clip, scales, scratch);
     }
 
     EncodeRegion::from_rgba(x0 as u16, y0 as u16, cw as u16, ch as u16, rgba).trim_transparent()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_frame_cached(
     doc: &ParsedTextDocument,
     active: &[(usize, &TimedTextEvent)],
-    seg_id: usize,
-    seg_start: u32,
-    seg_end: u32,
+    segment: SegmentWindow,
     time_ms: u32,
     options: &TextRenderOptions,
-    simple_fade: SimpleFadeApplication,
     cache: &mut DocRenderCache,
-    resolver: &mut FontResolver<'_>,
-    scale_ctx: &mut ScaleContext,
-    scratch: &mut Scratch,
-    glyph_cache: &mut GlyphMaskCache,
-    blur_scratch: &mut BlurScratch,
+    ctx: &mut RasterContext<'_, '_>,
 ) -> Result<Vec<EncodeRegion>, EncodeError> {
     let scales = RenderScales::from_doc(doc, options);
     let max_unclamped_pixels = (scales.screen_w as usize)
@@ -6024,13 +5976,13 @@ fn render_frame_cached(
     for &(idx, ev) in active {
         let rel_ms = time_ms.saturating_sub(ev.start_ms) as f32;
         let dur_ms = ev.end_ms.saturating_sub(ev.start_ms).max(1) as f32;
-        let fade_alpha = compute_fade_alpha(ev.fade, rel_ms, dur_ms, simple_fade);
+        let fade_alpha = compute_fade_alpha(ev.fade, rel_ms, dur_ms, SimpleFadeApplication::Apply);
         if fade_alpha <= 0.001 {
             continue;
         }
         let kind = cache.event_kinds[idx];
-        let use_seg_static =
-            kind == EventAnimKind::Dynamic && !event_is_varying_in_segment(ev, seg_start, seg_end);
+        let use_seg_static = kind == EventAnimKind::Dynamic
+            && !event_is_varying_in_segment(ev, segment.start_ms, segment.end_ms);
         let phase = event_discrete_phase(ev, time_ms);
         if event_is_auto_positioned(ev) {
             auto_pos_count += 1;
@@ -6051,8 +6003,14 @@ fn render_frame_cached(
         return Ok(Vec::new());
     }
 
-    let mut dynamic_layouts: Vec<Option<LaidOutEvent<'_>>> =
-        (0..visible.len()).map(|_| None).collect();
+    enum Pass1Layout<'a> {
+        NotRun,
+        Empty,
+        LaidOut(LaidOutEvent<'a>),
+    }
+
+    let mut pass1_layouts: Vec<Pass1Layout<'_>> =
+        (0..visible.len()).map(|_| Pass1Layout::NotRun).collect();
     let mut resolved_dys: Vec<f32> = vec![0.0; visible.len()];
 
     if auto_pos_count >= 2 {
@@ -6063,140 +6021,56 @@ fn render_frame_cached(
             if !event_is_auto_positioned(item.ev) {
                 continue;
             }
-            match item.kind {
+            let cached_cbox = match item.kind {
                 EventAnimKind::Static | EventAnimKind::PureFade | EventAnimKind::PureRectClip => {
-                    let needs_init = cache
+                    cache
                         .region_bases
                         .get(&item.idx)
-                        .is_none_or(|b| b.discrete_phase != item.phase);
-                    if needs_init {
-                        let skip_clip = item.kind == EventAnimKind::PureRectClip;
-                        if let Some(lo) = layout_event(
-                            item.idx,
-                            doc,
-                            item.ev,
-                            time_ms,
-                            options,
-                            scales,
-                            SimpleFadeApplication::Defer,
-                            true,
-                            resolver,
-                        )? {
-                            let cbox = lo.collision_box();
-                            let region = rasterize_event_clamped(
-                                &lo,
-                                scales,
-                                skip_clip,
-                                resolver,
-                                scale_ctx,
-                                scratch,
-                                glyph_cache,
-                                blur_scratch,
-                            );
-                            cache.region_bases.insert(
-                                item.idx,
-                                CachedRegionBase {
-                                    discrete_phase: item.phase,
-                                    cached_dy: 0.0,
-                                    collision_box: Some(cbox),
-                                    region,
-                                },
-                            );
-                        } else {
-                            cache.region_bases.insert(
-                                item.idx,
-                                CachedRegionBase {
-                                    discrete_phase: item.phase,
-                                    cached_dy: 0.0,
-                                    collision_box: None,
-                                    region: None,
-                                },
-                            );
-                        }
-                    }
-                    if let Some(cbox) = cache
-                        .region_bases
-                        .get(&item.idx)
-                        .and_then(|b| b.collision_box)
-                    {
-                        boxes.push(cbox);
-                        box_to_vis.push(vi);
-                    }
+                        .filter(|b| b.discrete_phase == item.phase)
+                        .map(|b| b.collision_box)
                 }
-                EventAnimKind::Dynamic if item.use_seg_static => {
-                    let needs_init = cache
-                        .segment_statics
-                        .get(&item.idx)
-                        .is_none_or(|b| b.seg_id != seg_id);
-                    if needs_init {
-                        if let Some(lo) = layout_event(
-                            item.idx,
-                            doc,
-                            item.ev,
-                            time_ms,
-                            options,
-                            scales,
-                            simple_fade,
-                            false,
-                            resolver,
-                        )? {
-                            let cbox = lo.collision_box();
-                            let region = rasterize_event_clamped(
-                                &lo,
-                                scales,
-                                false,
-                                resolver,
-                                scale_ctx,
-                                scratch,
-                                glyph_cache,
-                                blur_scratch,
-                            );
-                            cache.segment_statics.insert(
-                                item.idx,
-                                CachedSegmentStatic {
-                                    seg_id,
-                                    cached_dy: 0.0,
-                                    collision_box: Some(cbox),
-                                    region,
-                                },
-                            );
-                        } else {
-                            cache.segment_statics.insert(
-                                item.idx,
-                                CachedSegmentStatic {
-                                    seg_id,
-                                    cached_dy: 0.0,
-                                    collision_box: None,
-                                    region: None,
-                                },
-                            );
-                        }
-                    }
-                    if let Some(cbox) = cache
-                        .segment_statics
-                        .get(&item.idx)
-                        .and_then(|b| b.collision_box)
-                    {
-                        boxes.push(cbox);
-                        box_to_vis.push(vi);
-                    }
+                EventAnimKind::Dynamic if item.use_seg_static => cache
+                    .segment_statics
+                    .get(&item.idx)
+                    .filter(|b| b.seg_id == segment.id)
+                    .map(|b| b.collision_box),
+                EventAnimKind::Dynamic | EventAnimKind::PureMove => None,
+            };
+
+            if let Some(cbox_opt) = cached_cbox {
+                if let Some(cbox) = cbox_opt {
+                    boxes.push(cbox);
+                    box_to_vis.push(vi);
+                }
+                continue;
+            }
+
+            let (fade_mode, for_cache_base) = match item.kind {
+                EventAnimKind::Static | EventAnimKind::PureFade | EventAnimKind::PureRectClip => {
+                    (SimpleFadeApplication::Defer, true)
                 }
                 EventAnimKind::Dynamic | EventAnimKind::PureMove => {
-                    if let Some(lo) = layout_event(
-                        item.idx,
-                        doc,
-                        item.ev,
-                        time_ms,
-                        options,
-                        scales,
-                        simple_fade,
-                        false,
-                        resolver,
-                    )? {
-                        boxes.push(lo.collision_box());
-                        box_to_vis.push(vi);
-                        dynamic_layouts[vi] = Some(lo);
-                    }
+                    (SimpleFadeApplication::Apply, false)
+                }
+            };
+            match layout_event(
+                item.idx,
+                doc,
+                item.ev,
+                time_ms,
+                options,
+                scales,
+                fade_mode,
+                for_cache_base,
+                ctx.resolver,
+            )? {
+                Some(lo) => {
+                    boxes.push(lo.collision_box());
+                    box_to_vis.push(vi);
+                    pass1_layouts[vi] = Pass1Layout::LaidOut(lo);
+                }
+                None => {
+                    pass1_layouts[vi] = Pass1Layout::Empty;
                 }
             }
         }
@@ -6220,32 +6094,29 @@ fn render_frame_cached(
                     b.discrete_phase != item.phase || (b.cached_dy - dy).abs() > 1e-3
                 });
                 if needs_render {
-                    if let Some(mut lo) = layout_event(
-                        item.idx,
-                        doc,
-                        item.ev,
-                        time_ms,
-                        options,
-                        scales,
-                        SimpleFadeApplication::Defer,
-                        true,
-                        resolver,
-                    )? {
+                    let lo_opt =
+                        match std::mem::replace(&mut pass1_layouts[vi], Pass1Layout::NotRun) {
+                            Pass1Layout::LaidOut(lo) => Some(lo),
+                            Pass1Layout::Empty => None,
+                            Pass1Layout::NotRun => layout_event(
+                                item.idx,
+                                doc,
+                                item.ev,
+                                time_ms,
+                                options,
+                                scales,
+                                SimpleFadeApplication::Defer,
+                                true,
+                                ctx.resolver,
+                            )?,
+                        };
+                    if let Some(mut lo) = lo_opt {
                         let cbox = lo.collision_box();
                         if dy.abs() > 1e-3 {
                             lo.block_y += dy;
                             lo.anchor_y += dy;
                         }
-                        let region = rasterize_event_clamped(
-                            &lo,
-                            scales,
-                            skip_clip,
-                            resolver,
-                            scale_ctx,
-                            scratch,
-                            glyph_cache,
-                            blur_scratch,
-                        );
+                        let region = rasterize_event_clamped(&lo, scales, skip_clip, ctx);
                         cache.region_bases.insert(
                             item.idx,
                             CachedRegionBase {
@@ -6308,18 +6179,9 @@ fn render_frame_cached(
                         scales,
                         SimpleFadeApplication::Defer,
                         true,
-                        resolver,
+                        ctx.resolver,
                     )? {
-                        match rasterize_event_unclamped(
-                            &lo,
-                            scales,
-                            max_unclamped_pixels,
-                            resolver,
-                            scale_ctx,
-                            scratch,
-                            glyph_cache,
-                            blur_scratch,
-                        ) {
+                        match rasterize_event_unclamped(&lo, scales, max_unclamped_pixels, ctx) {
                             UnclampedRasterResult::Bitmap(bmp) => {
                                 cache.move_bases.insert(
                                     item.idx,
@@ -6403,20 +6265,11 @@ fn render_frame_cached(
                         time_ms,
                         options,
                         scales,
-                        simple_fade,
+                        SimpleFadeApplication::Apply,
                         false,
-                        resolver,
+                        ctx.resolver,
                     )? {
-                        if let Some(reg) = rasterize_event_clamped(
-                            &lo,
-                            scales,
-                            false,
-                            resolver,
-                            scale_ctx,
-                            scratch,
-                            glyph_cache,
-                            blur_scratch,
-                        ) {
+                        if let Some(reg) = rasterize_event_clamped(&lo, scales, false, ctx) {
                             regions.push(reg);
                         }
                     }
@@ -6427,7 +6280,7 @@ fn render_frame_cached(
                     item.dur_ms,
                     item.fade_alpha,
                     scales,
-                    scratch,
+                    &mut ctx.scratch.zeno_scratch,
                 ) {
                     regions.push(reg);
                 }
@@ -6436,38 +6289,35 @@ fn render_frame_cached(
                 let needs_render = cache
                     .segment_statics
                     .get(&item.idx)
-                    .is_none_or(|b| b.seg_id != seg_id || (b.cached_dy - dy).abs() > 1e-3);
+                    .is_none_or(|b| b.seg_id != segment.id || (b.cached_dy - dy).abs() > 1e-3);
                 if needs_render {
-                    if let Some(mut lo) = layout_event(
-                        item.idx,
-                        doc,
-                        item.ev,
-                        time_ms,
-                        options,
-                        scales,
-                        simple_fade,
-                        false,
-                        resolver,
-                    )? {
+                    let lo_opt =
+                        match std::mem::replace(&mut pass1_layouts[vi], Pass1Layout::NotRun) {
+                            Pass1Layout::LaidOut(lo) => Some(lo),
+                            Pass1Layout::Empty => None,
+                            Pass1Layout::NotRun => layout_event(
+                                item.idx,
+                                doc,
+                                item.ev,
+                                time_ms,
+                                options,
+                                scales,
+                                SimpleFadeApplication::Apply,
+                                false,
+                                ctx.resolver,
+                            )?,
+                        };
+                    if let Some(mut lo) = lo_opt {
                         let cbox = lo.collision_box();
                         if dy.abs() > 1e-3 {
                             lo.block_y += dy;
                             lo.anchor_y += dy;
                         }
-                        let region = rasterize_event_clamped(
-                            &lo,
-                            scales,
-                            false,
-                            resolver,
-                            scale_ctx,
-                            scratch,
-                            glyph_cache,
-                            blur_scratch,
-                        );
+                        let region = rasterize_event_clamped(&lo, scales, false, ctx);
                         cache.segment_statics.insert(
                             item.idx,
                             CachedSegmentStatic {
-                                seg_id,
+                                seg_id: segment.id,
                                 cached_dy: dy,
                                 collision_box: Some(cbox),
                                 region,
@@ -6477,7 +6327,7 @@ fn render_frame_cached(
                         cache.segment_statics.insert(
                             item.idx,
                             CachedSegmentStatic {
-                                seg_id,
+                                seg_id: segment.id,
                                 cached_dy: dy,
                                 collision_box: None,
                                 region: None,
@@ -6494,36 +6344,27 @@ fn render_frame_cached(
                 }
             }
             EventAnimKind::Dynamic => {
-                let lo_opt = if let Some(existing) = dynamic_layouts[vi].take() {
-                    Some(existing)
-                } else {
-                    layout_event(
+                let lo_opt = match std::mem::replace(&mut pass1_layouts[vi], Pass1Layout::NotRun) {
+                    Pass1Layout::LaidOut(lo) => Some(lo),
+                    Pass1Layout::Empty => None,
+                    Pass1Layout::NotRun => layout_event(
                         item.idx,
                         doc,
                         item.ev,
                         time_ms,
                         options,
                         scales,
-                        simple_fade,
+                        SimpleFadeApplication::Apply,
                         false,
-                        resolver,
-                    )?
+                        ctx.resolver,
+                    )?,
                 };
                 if let Some(mut lo) = lo_opt {
                     if dy.abs() > 1e-3 {
                         lo.block_y += dy;
                         lo.anchor_y += dy;
                     }
-                    if let Some(reg) = rasterize_event_clamped(
-                        &lo,
-                        scales,
-                        false,
-                        resolver,
-                        scale_ctx,
-                        scratch,
-                        glyph_cache,
-                        blur_scratch,
-                    ) {
+                    if let Some(reg) = rasterize_event_clamped(&lo, scales, false, ctx) {
                         regions.push(reg);
                     }
                 }
@@ -6534,18 +6375,13 @@ fn render_frame_cached(
     Ok(regions)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_frame_with_active(
     doc: &ParsedTextDocument,
     active_events: &[(usize, &TimedTextEvent)],
     time_ms: u32,
     options: &TextRenderOptions,
     simple_fade: SimpleFadeApplication,
-    resolver: &mut FontResolver<'_>,
-    scale_ctx: &mut ScaleContext,
-    scratch: &mut Scratch,
-    glyph_cache: &mut GlyphMaskCache,
-    blur_scratch: &mut BlurScratch,
+    ctx: &mut RasterContext<'_, '_>,
 ) -> Result<Vec<EncodeRegion>, EncodeError> {
     if active_events.is_empty() {
         return Ok(Vec::new());
@@ -6569,7 +6405,7 @@ fn render_frame_with_active(
             scales,
             simple_fade,
             false,
-            resolver,
+            ctx.resolver,
         )? {
             laid_out.push(lo);
         }
@@ -6587,16 +6423,7 @@ fn render_frame_with_active(
 
     let mut regions = Vec::with_capacity(laid_out.len());
     for lo in &laid_out {
-        if let Some(region) = rasterize_event_clamped(
-            lo,
-            scales,
-            false,
-            resolver,
-            scale_ctx,
-            scratch,
-            glyph_cache,
-            blur_scratch,
-        ) {
+        if let Some(region) = rasterize_event_clamped(lo, scales, false, ctx) {
             regions.push(region);
         }
     }
@@ -7246,16 +7073,108 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bidi_rtl_shaping_and_reordering() {
-        let Some(ttf) = find_arabic_or_hebrew_ttf() else {
-            return;
+    fn engine_covers_chars(engine: &mut TextSubtitleEngine, text: &str) -> bool {
+        let mut resolver = engine.font_store.make_resolver(&[], &[]);
+        let Some(pref) = resolver.resolve_primary("", 400, false, &[]) else {
+            return false;
         };
-        let mut engine = TextSubtitleEngine::new();
-        engine.add_font_data(ttf);
+        text.chars().all(|ch| {
+            let matched = resolver.resolve_for_char(ch, pref, 400, false, &[]);
+            resolver.face_has_char(matched.key, ch)
+        })
+    }
+
+    fn load_rtl_test_fonts(engine: &mut TextSubtitleEngine) {
+        let candidates = [
+            "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+            "/usr/share/fonts/noto/NotoNaskhArabic-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Hebrew.ttf",
+            "/System/Library/Fonts/GeezaPro.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        ];
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                engine.add_font_data(bytes);
+            }
+        }
         if let Some(latin) = find_system_ttf() {
             engine.add_font_data(latin);
         }
+        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+        if !engine_covers_chars(engine, "אבשלוםעולם")
+            || !engine_covers_chars(engine, "مرحبا")
+            || !engine_covers_chars(engine, "Hello123")
+        {
+            engine.load_system_fonts();
+        }
+    }
+
+    fn color_pixel_stats(region: &EncodeRegion, pred: impl Fn(&[u8]) -> bool) -> (usize, f32) {
+        let PixelBuffer::Rgba(buf) = &region.pixels else {
+            return (0, 0.0);
+        };
+        let w = region.width as usize;
+        let mut count = 0usize;
+        let mut sum_x = 0.0f64;
+        for (idx, px) in buf.chunks_exact(4).enumerate() {
+            if pred(px) {
+                count += 1;
+                sum_x += (idx % w) as f64;
+            }
+        }
+        let mean = if count == 0 {
+            0.0
+        } else {
+            (sum_x / count as f64) as f32
+        };
+        (count, mean)
+    }
+
+    #[test]
+    fn bidi_rtl_shaping_and_reordering() {
+        assert_eq!(SwashBidiDataSource.bidi_class('ש'), BidiClass::R);
+        assert_eq!(SwashBidiDataSource.bidi_class('م'), BidiClass::AL);
+        assert_eq!(SwashBidiDataSource.bidi_class('H'), BidiClass::L);
+        assert_eq!(SwashBidiDataSource.bidi_class('1'), BidiClass::EN);
+
+        let rtl_latin = "שלום Hello";
+        let rtl_latin_info = BidiInfo::new_with_data_source(&SwashBidiDataSource, rtl_latin, None);
+        assert!(rtl_latin_info.paragraphs[0].level.is_rtl());
+        let (rtl_latin_levels, rtl_latin_runs) =
+            rtl_latin_info.visual_runs(&rtl_latin_info.paragraphs[0], 0..rtl_latin.len());
+        let rtl_latin_visual: Vec<&str> = rtl_latin_runs
+            .iter()
+            .map(|r| &rtl_latin[r.clone()])
+            .collect();
+        assert_eq!(rtl_latin_visual, vec!["Hello", "שלום "]);
+        assert!(!rtl_latin_levels[rtl_latin_runs[0].start].is_rtl());
+        assert!(rtl_latin_levels[rtl_latin_runs[1].start].is_rtl());
+
+        let rtl_num = "مرحبا 123";
+        let rtl_num_info = BidiInfo::new_with_data_source(&SwashBidiDataSource, rtl_num, None);
+        assert!(rtl_num_info.paragraphs[0].level.is_rtl());
+        let (rtl_num_levels, rtl_num_runs) =
+            rtl_num_info.visual_runs(&rtl_num_info.paragraphs[0], 0..rtl_num.len());
+        let rtl_num_visual: Vec<&str> = rtl_num_runs.iter().map(|r| &rtl_num[r.clone()]).collect();
+        assert_eq!(rtl_num_visual, vec!["123", "مرحبا "]);
+        assert!(!rtl_num_levels[rtl_num_runs[0].start].is_rtl());
+        assert!(rtl_num_levels[rtl_num_runs[1].start].is_rtl());
+
+        let mut engine = TextSubtitleEngine::new();
+        load_rtl_test_fonts(&mut engine);
+        assert!(
+            engine_covers_chars(&mut engine, "אבשלוםעולם"),
+            "Hebrew font glyphs required for RTL shaping test"
+        );
+        assert!(
+            engine_covers_chars(&mut engine, "مرحبا"),
+            "Arabic font glyphs required for contextual shaping test"
+        );
 
         let opts = TextRenderOptions {
             screen_width: 640,
@@ -7263,21 +7182,192 @@ mod tests {
             ..Default::default()
         };
 
-        let cues = engine
-            .render_plain_cues(
-                &[PlainTextCue {
+        let make_plain_doc = |spans: Vec<StyledSpan>| -> ParsedTextDocument {
+            let mut st = TextStyle::default();
+            st.font_size = 48.0;
+            st.outline_x = 0.0;
+            st.outline_y = 0.0;
+            st.shadow_x = 0.0;
+            st.shadow_y = 0.0;
+            make_ass_doc(
+                640.0,
+                360.0,
+                vec![st],
+                vec![TimedTextEvent {
+                    layer: 0,
                     start_ms: 0,
                     end_ms: 1000,
-                    text: "Hello שלום مرحبا 123".to_string(),
-                    style: None,
+                    style_name: "Default".to_string(),
+                    margin_l: 0.0,
+                    margin_r: 0.0,
+                    margin_v: 0.0,
+                    effect: EventEffect::None,
+                    alignment_override: None,
+                    pos: None,
+                    move_effect: None,
+                    origin: None,
+                    fade: None,
+                    clip: None,
+                    wrap_style_override: None,
+                    spans,
                     forced: false,
+                    vtt_box: None,
                 }],
-                &opts,
             )
+        };
+
+        let shape_single_line =
+            |engine: &mut TextSubtitleEngine, doc: &ParsedTextDocument| -> ShapedLine {
+                let scales = RenderScales::from_doc(doc, &opts);
+                let mut resolver = engine
+                    .font_store
+                    .make_resolver(&doc.embedded_fonts, &opts.fallback_font_families);
+                let lo = layout_event(
+                    0,
+                    doc,
+                    &doc.events[0],
+                    200,
+                    &opts,
+                    scales,
+                    SimpleFadeApplication::Apply,
+                    false,
+                    &mut resolver,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(lo.lines.len(), 1);
+                lo.lines.into_iter().next().unwrap()
+            };
+
+        let span = |text: &str, color: Option<[u8; 3]>| {
+            let mut s = StyledSpan::text(text);
+            if let Some(rgb) = color {
+                s.overrides.push(OverrideOp::PrimaryColor(rgb));
+            }
+            s
+        };
+
+        let alef_line = shape_single_line(&mut engine, &make_plain_doc(vec![span("א", None)]));
+        let bet_line = shape_single_line(&mut engine, &make_plain_doc(vec![span("ב", None)]));
+        let pair_line = shape_single_line(&mut engine, &make_plain_doc(vec![span("אב", None)]));
+        assert_eq!(alef_line.glyphs.len(), 1);
+        assert_eq!(bet_line.glyphs.len(), 1);
+        assert_eq!(pair_line.glyphs.len(), 2);
+        let alef_gid = alef_line.glyphs[0].glyph_id;
+        let bet_gid = bet_line.glyphs[0].glyph_id;
+        assert_ne!(alef_gid, 0);
+        assert_ne!(bet_gid, 0);
+        assert_ne!(alef_gid, bet_gid);
+        assert_eq!(
+            pair_line.glyphs[0].glyph_id, bet_gid,
+            "second logical Hebrew char must appear visually leftmost"
+        );
+        assert_eq!(
+            pair_line.glyphs[1].glyph_id, alef_gid,
+            "first logical Hebrew char must appear visually rightmost"
+        );
+        assert!(pair_line.glyphs[0].x < pair_line.glyphs[1].x);
+
+        let rtl_spans_doc = make_plain_doc(vec![
+            span("שלום", Some([255, 0, 0])),
+            span(" ", None),
+            span("עולם", Some([0, 0, 255])),
+        ]);
+        let rtl_line = shape_single_line(&mut engine, &rtl_spans_doc);
+        let red_min_x = rtl_line
+            .glyphs
+            .iter()
+            .filter(|g| g.span_idx == 0)
+            .map(|g| g.x)
+            .fold(f32::INFINITY, f32::min);
+        let blue_max_x = rtl_line
+            .glyphs
+            .iter()
+            .filter(|g| g.span_idx == 2)
+            .map(|g| g.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            blue_max_x < red_min_x,
+            "RTL span 2 must be laid out left of span 0: blue_max_x={blue_max_x}, red_min_x={red_min_x}"
+        );
+
+        let rtl_regs = engine
+            .render_event_at_time(&rtl_spans_doc, 200, &opts)
             .unwrap();
-        assert_eq!(cues.len(), 1);
-        assert_eq!(cues[0].regions.len(), 1);
-        assert!(count_opaque_pixels(&cues[0].regions[0]) > 200);
+        assert_eq!(rtl_regs.len(), 1);
+        let (red_cnt, red_mean_x) =
+            color_pixel_stats(&rtl_regs[0], |p| p[3] > 128 && p[0] > 200 && p[2] < 50);
+        let (blue_cnt, blue_mean_x) =
+            color_pixel_stats(&rtl_regs[0], |p| p[3] > 128 && p[2] > 200 && p[0] < 50);
+        assert!(red_cnt > 50, "expected red Hebrew pixels, got {red_cnt}");
+        assert!(blue_cnt > 50, "expected blue Hebrew pixels, got {blue_cnt}");
+        assert!(
+            blue_mean_x + 5.0 < red_mean_x,
+            "blue Hebrew word must render left of red word: blue={blue_mean_x}, red={red_mean_x}"
+        );
+
+        let mixed_doc = make_plain_doc(vec![
+            span("שלום ", Some([255, 0, 0])),
+            span("Hello", Some([0, 0, 255])),
+        ]);
+        let mixed_regs = engine.render_event_at_time(&mixed_doc, 200, &opts).unwrap();
+        assert_eq!(mixed_regs.len(), 1);
+        let (mixed_red_cnt, mixed_red_x) =
+            color_pixel_stats(&mixed_regs[0], |p| p[3] > 128 && p[0] > 200 && p[2] < 50);
+        let (mixed_blue_cnt, mixed_blue_x) =
+            color_pixel_stats(&mixed_regs[0], |p| p[3] > 128 && p[2] > 200 && p[0] < 50);
+        assert!(mixed_red_cnt > 50 && mixed_blue_cnt > 50);
+        assert!(
+            mixed_blue_x + 5.0 < mixed_red_x,
+            "embedded LTR 'Hello' in RTL paragraph must render left of 'שלום': blue={mixed_blue_x}, red={mixed_red_x}"
+        );
+
+        let arabic_joined_doc = make_plain_doc(vec![span("مرحبا", None)]);
+        let arabic_isolated_doc =
+            make_plain_doc(vec![span("م\u{200C}ر\u{200C}ح\u{200C}ب\u{200C}ا", None)]);
+        let joined_line = shape_single_line(&mut engine, &arabic_joined_doc);
+        let joined_gids: Vec<u32> = joined_line.glyphs.iter().map(|g| g.glyph_id).collect();
+        assert!(!joined_gids.is_empty());
+        assert!(
+            joined_gids.iter().all(|&gid| gid != 0),
+            "Arabic glyphs must not resolve to .notdef: {joined_gids:?}"
+        );
+
+        let isolated_fwd: Vec<u32> = ['م', 'ر', 'ح', 'ب', 'ا']
+            .iter()
+            .flat_map(|&ch| {
+                let s = ch.to_string();
+                let line = shape_single_line(&mut engine, &make_plain_doc(vec![span(&s, None)]));
+                assert!(!line.glyphs.is_empty());
+                line.glyphs
+                    .into_iter()
+                    .map(|g| g.glyph_id)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut isolated_rev = isolated_fwd.clone();
+        isolated_rev.reverse();
+        assert!(
+            joined_gids != isolated_fwd && joined_gids != isolated_rev,
+            "Arabic contextual shaping must substitute joined forms: joined={joined_gids:?}, isolated_rev={isolated_rev:?}"
+        );
+
+        let joined_regs = engine
+            .render_event_at_time(&arabic_joined_doc, 200, &opts)
+            .unwrap();
+        let isolated_regs = engine
+            .render_event_at_time(&arabic_isolated_doc, 200, &opts)
+            .unwrap();
+        assert_eq!(joined_regs.len(), 1);
+        assert_eq!(isolated_regs.len(), 1);
+        assert!(
+            count_opaque_pixels(&joined_regs[0]) > 100,
+            "pure Arabic text must render visible pixels"
+        );
+        assert_ne!(
+            joined_regs[0].pixels, isolated_regs[0].pixels,
+            "contextually joined Arabic bitmap must differ from ZWNJ-isolated characters"
+        );
     }
 
     #[test]
@@ -8178,11 +8268,11 @@ mod tests {
             let rendered = engine.render_plain_cues(&cues, &opts).unwrap();
             assert_eq!(rendered.len(), 2);
             assert!(
-                engine.glyph_cache.hits > 0,
+                engine.scratch.glyph_cache.hits > 0,
                 "second cue should hit glyph cache"
             );
-            assert!(engine.glyph_cache.current_bytes() <= GLYPH_CACHE_DEFAULT_MAX_BYTES);
-            assert!(engine.glyph_cache.len() <= GLYPH_CACHE_DEFAULT_MAX_ENTRIES);
+            assert!(engine.scratch.glyph_cache.current_bytes() <= GLYPH_CACHE_DEFAULT_MAX_BYTES);
+            assert!(engine.scratch.glyph_cache.len() <= GLYPH_CACHE_DEFAULT_MAX_ENTRIES);
         }
     }
 
@@ -8521,7 +8611,7 @@ mod tests {
 
         let before = engine.render_plain_cues(&cue, &opts).unwrap();
         assert_eq!(before.len(), 1);
-        assert!(engine.glyph_cache.len() > 0);
+        assert!(engine.scratch.glyph_cache.len() > 0);
         let r_before = &before[0].regions[0];
 
         assert!(engine.add_font_data(second_bytes) >= 1);

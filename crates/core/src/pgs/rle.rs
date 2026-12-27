@@ -199,6 +199,34 @@ pub(crate) enum TargetBufferState {
 }
 
 #[inline]
+fn pad_palette(palette: &[u32]) -> [u32; 256] {
+    let mut buf = [0u32; 256];
+    buf[..palette.len()].copy_from_slice(palette);
+    buf
+}
+
+#[inline]
+fn apply_palette_lut_rgba_bytes(indexed: &[u8], pal: &[u32; 256], target: &mut [u8]) {
+    let mut dst_chunks = target.chunks_exact_mut(16);
+    let mut src_chunks = indexed.chunks_exact(4);
+
+    for (dst, src) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+        dst[0..4].copy_from_slice(&pal[src[0] as usize].to_le_bytes());
+        dst[4..8].copy_from_slice(&pal[src[1] as usize].to_le_bytes());
+        dst[8..12].copy_from_slice(&pal[src[2] as usize].to_le_bytes());
+        dst[12..16].copy_from_slice(&pal[src[3] as usize].to_le_bytes());
+    }
+
+    for (dst, &code) in dst_chunks
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(src_chunks.remainder())
+    {
+        dst.copy_from_slice(&pal[code as usize].to_le_bytes());
+    }
+}
+
+#[inline]
 pub(crate) fn decode_rle_to_rgba_bytes_inner(
     data: &[u8],
     palette: &[u32],
@@ -210,15 +238,13 @@ pub(crate) fn decode_rle_to_rgba_bytes_inner(
     let len = data.len();
 
     let padded_pal;
-    let pal: &[u32; 256] =
-        if let Ok(pal) = <&[u32; 256]>::try_from(&palette[..palette.len().min(256)]) {
-            pal
-        } else {
-            let mut buf = [0u32; 256];
-            buf[..palette.len()].copy_from_slice(palette);
-            padded_pal = buf;
+    let pal = match <&[u32; 256]>::try_from(&palette[..palette.len().min(256)]) {
+        Ok(pal) => pal,
+        Err(_) => {
+            padded_pal = pad_palette(palette);
             &padded_pal
-        };
+        }
+    };
     let transparent = pal[0];
 
     let mut idx = 0usize;
@@ -284,29 +310,15 @@ pub fn apply_palette_rgba_bytes(indexed: &[u8], palette: &[u32], target: &mut [u
     let indexed = &indexed[..len];
     let target = &mut target[..len * 4];
 
-    if let Ok(pal) = <&[u32; 256]>::try_from(&palette[..palette.len().min(256)]) {
-        for (dst, &palette_index) in target.chunks_exact_mut(4).zip(indexed.iter()) {
-            let bytes = pal[palette_index as usize].to_le_bytes();
-            dst[0] = bytes[0];
-            dst[1] = bytes[1];
-            dst[2] = bytes[2];
-            dst[3] = bytes[3];
+    let padded_pal;
+    let pal = match <&[u32; 256]>::try_from(&palette[..palette.len().min(256)]) {
+        Ok(pal) => pal,
+        Err(_) => {
+            padded_pal = pad_palette(palette);
+            &padded_pal
         }
-    } else {
-        let palette_len = palette.len();
-        for (dst, &palette_index) in target.chunks_exact_mut(4).zip(indexed.iter()) {
-            let rgba = if (palette_index as usize) < palette_len {
-                palette[palette_index as usize]
-            } else {
-                0
-            };
-            let bytes = rgba.to_le_bytes();
-            dst[0] = bytes[0];
-            dst[1] = bytes[1];
-            dst[2] = bytes[2];
-            dst[3] = bytes[3];
-        }
-    }
+    };
+    apply_palette_lut_rgba_bytes(indexed, pal, target);
 }
 
 /// Apply a palette to a cropped sub-rectangle of an indexed bitmap, producing RGBA bytes.
@@ -344,6 +356,15 @@ pub fn apply_palette_cropped_rgba_bytes(
         return Vec::new();
     };
 
+    let padded_pal;
+    let pal = match <&[u32; 256]>::try_from(&palette[..palette.len().min(256)]) {
+        Ok(pal) => pal,
+        Err(_) => {
+            padded_pal = pad_palette(palette);
+            &padded_pal
+        }
+    };
+
     let mut rgba = vec![0u8; rgba_len];
     let dst_row_bytes = crop_w * 4;
 
@@ -351,7 +372,7 @@ pub fn apply_palette_cropped_rgba_bytes(
         let src_start = (crop_y + row) * stride + crop_x;
         let src_row = &indexed[src_start..src_start + crop_w];
         let dst_row = &mut rgba[row * dst_row_bytes..(row + 1) * dst_row_bytes];
-        apply_palette_rgba_bytes(src_row, palette, dst_row);
+        apply_palette_lut_rgba_bytes(src_row, pal, dst_row);
     }
 
     rgba
@@ -754,5 +775,36 @@ mod tests {
             apply_palette_cropped_rgba_bytes(&indexed, 4, &palette, 1, 1, 2, 2).len(),
             16
         );
+    }
+
+    #[test]
+    fn apply_palette_rgba_bytes_handles_short_and_full_palettes_across_lengths() {
+        let short_pal = [0x0102_0304u32, 0x1112_1314, 0x2122_2324, 0x3132_3334];
+        let full_pal: Vec<u32> = (0u32..256).map(|i| 0xFF00_0000 | (i * 0x0101)).collect();
+        let indexed: [u8; 9] = [0, 1, 2, 3, 4, 255, 1, 0, 2];
+
+        for len in 0..=indexed.len() {
+            let mut out_short = vec![0xAAu8; len * 4];
+            apply_palette_rgba_bytes(&indexed[..len], &short_pal, &mut out_short);
+            let expected_short: Vec<u8> = indexed[..len]
+                .iter()
+                .flat_map(|&idx| {
+                    short_pal
+                        .get(idx as usize)
+                        .copied()
+                        .unwrap_or(0)
+                        .to_le_bytes()
+                })
+                .collect();
+            assert_eq!(out_short, expected_short);
+
+            let mut out_full = vec![0xAAu8; len * 4];
+            apply_palette_rgba_bytes(&indexed[..len], &full_pal, &mut out_full);
+            let expected_full: Vec<u8> = indexed[..len]
+                .iter()
+                .flat_map(|&idx| full_pal[idx as usize].to_le_bytes())
+                .collect();
+            assert_eq!(out_full, expected_full);
+        }
     }
 }

@@ -60,34 +60,25 @@ pub struct ColconSegment {
 
 const GOLDEN_RATIO_32: u32 = 0x9E37_79B1;
 
-struct RgbaColorMap {
+const EMPTY_RGBA_KEY: u32 = 0;
+const EMPTY_RGB_KEY: u32 = u32::MAX;
+
+struct U32Map<V, const EMPTY: u32> {
     keys: Vec<u32>,
-    vals: Vec<u32>,
+    vals: Vec<V>,
     len: usize,
     mask: usize,
     shift: u32,
 }
 
-struct RgbaPaletteLut(RgbaColorMap);
-
-impl RgbaColorMap {
-    const EMPTY_SLOT_KEY: u32 = 0;
-
-    #[inline]
-    fn pack_visible_key(rgba: [u8; 4]) -> u32 {
-        debug_assert!(rgba[3] != 0);
-        let key = u32::from_be_bytes(rgba);
-        debug_assert!(key != Self::EMPTY_SLOT_KEY);
-        key
-    }
-
+impl<V: Copy + Default, const EMPTY: u32> U32Map<V, EMPTY> {
     fn with_capacity_hint(expected_unique: usize) -> Self {
         let cap = (expected_unique.saturating_mul(2))
             .next_power_of_two()
             .clamp(16, 1 << 22);
         Self {
-            keys: vec![Self::EMPTY_SLOT_KEY; cap],
-            vals: vec![0u32; cap],
+            keys: vec![EMPTY; cap],
+            vals: vec![V::default(); cap],
             len: 0,
             mask: cap - 1,
             shift: 32 - cap.trailing_zeros(),
@@ -114,15 +105,15 @@ impl RgbaColorMap {
         let new_cap = (self.keys.len() * 2).max(16);
         let new_mask = new_cap - 1;
         let new_shift = 32 - new_cap.trailing_zeros();
-        let mut new_keys = vec![Self::EMPTY_SLOT_KEY; new_cap];
-        let mut new_vals = vec![0u32; new_cap];
+        let mut new_keys = vec![EMPTY; new_cap];
+        let mut new_vals = vec![V::default(); new_cap];
 
         for (&k, &v) in self.keys.iter().zip(self.vals.iter()) {
-            if k == Self::EMPTY_SLOT_KEY {
+            if k == EMPTY {
                 continue;
             }
             let mut slot = (k.wrapping_mul(GOLDEN_RATIO_32) >> new_shift) as usize;
-            while new_keys[slot] != Self::EMPTY_SLOT_KEY {
+            while new_keys[slot] != EMPTY {
                 slot = (slot + 1) & new_mask;
             }
             new_keys[slot] = k;
@@ -136,8 +127,8 @@ impl RgbaColorMap {
     }
 
     #[inline]
-    fn increment_visible_color(&mut self, key: u32, delta: u32) {
-        debug_assert!(key != Self::EMPTY_SLOT_KEY);
+    fn upsert(&mut self, key: u32, init: impl FnOnce() -> V, update: impl FnOnce(&mut V)) -> V {
+        debug_assert!(key != EMPTY);
         if (self.len + 1) * 2 > self.keys.len() {
             self.grow();
         }
@@ -145,30 +136,72 @@ impl RgbaColorMap {
         loop {
             let k = self.keys[slot];
             if k == key {
-                self.vals[slot] = self.vals[slot].saturating_add(delta);
-                return;
+                update(&mut self.vals[slot]);
+                return self.vals[slot];
             }
-            if k == Self::EMPTY_SLOT_KEY {
+            if k == EMPTY {
+                let v = init();
                 self.keys[slot] = key;
-                self.vals[slot] = delta;
+                self.vals[slot] = v;
                 self.len += 1;
-                return;
+                return v;
             }
             slot = (slot + 1) & self.mask;
         }
     }
 
-    fn iter_counts(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+    #[inline]
+    fn get(&self, key: u32) -> Option<V> {
+        debug_assert!(key != EMPTY);
+        let mut slot = self.hash_slot(key);
+        loop {
+            let k = self.keys[slot];
+            if k == key {
+                return Some(self.vals[slot]);
+            }
+            if k == EMPTY {
+                return None;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: u32) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, V)> + '_ {
         self.keys
             .iter()
             .copied()
             .zip(self.vals.iter().copied())
-            .filter(|&(k, _)| k != Self::EMPTY_SLOT_KEY)
+            .filter(|&(k, _)| k != EMPTY)
+    }
+}
+
+type RgbaColorMap = U32Map<u32, EMPTY_RGBA_KEY>;
+type RgbWeightMap = U32Map<u64, EMPTY_RGB_KEY>;
+
+struct RgbaPaletteLut(RgbaColorMap);
+
+#[inline]
+fn pack_visible_rgba_key(rgba: [u8; 4]) -> u32 {
+    debug_assert!(rgba[3] != 0);
+    let key = u32::from_be_bytes(rgba);
+    debug_assert!(key != EMPTY_RGBA_KEY);
+    key
+}
+
+impl RgbaColorMap {
+    #[inline]
+    fn increment_visible_color(&mut self, key: u32, delta: u32) {
+        self.upsert(key, || delta, |v| *v = v.saturating_add(delta));
     }
 
     #[inline]
     fn assign_palette_index(&mut self, key: u32, palette_index: u8) {
-        debug_assert!(key != Self::EMPTY_SLOT_KEY);
+        debug_assert!(key != EMPTY_RGBA_KEY);
         let mut slot = self.hash_slot(key);
         loop {
             let k = self.keys[slot];
@@ -176,7 +209,7 @@ impl RgbaColorMap {
                 self.vals[slot] = palette_index as u32;
                 return;
             }
-            debug_assert!(k != Self::EMPTY_SLOT_KEY, "key must exist in RgbaColorMap");
+            debug_assert!(k != EMPTY_RGBA_KEY, "key must exist in RgbaColorMap");
             slot = (slot + 1) & self.mask;
         }
     }
@@ -184,7 +217,7 @@ impl RgbaColorMap {
     fn into_sorted_palette_lut(mut self, palette: &mut Vec<[u8; 4]>) -> RgbaPaletteLut {
         let mut keys = Vec::with_capacity(self.len);
         for &k in &self.keys {
-            if k != Self::EMPTY_SLOT_KEY {
+            if k != EMPTY_RGBA_KEY {
                 keys.push(k);
             }
         }
@@ -199,7 +232,7 @@ impl RgbaColorMap {
 
     fn into_mapped_palette_lut(mut self, mut map_key: impl FnMut(u32) -> u8) -> RgbaPaletteLut {
         for (&k, v) in self.keys.iter().zip(self.vals.iter_mut()) {
-            if k != Self::EMPTY_SLOT_KEY {
+            if k != EMPTY_RGBA_KEY {
                 *v = map_key(k) as u32;
             }
         }
@@ -214,130 +247,19 @@ impl RgbaPaletteLut {
 
     #[inline]
     fn palette_index_of(&self, key: u32) -> u8 {
-        debug_assert!(key != RgbaColorMap::EMPTY_SLOT_KEY);
-        let mut slot = self.0.hash_slot(key);
-        loop {
-            let k = self.0.keys[slot];
-            if k == key {
-                return self.0.vals[slot] as u8;
-            }
-            if k == RgbaColorMap::EMPTY_SLOT_KEY {
-                return 0;
-            }
-            slot = (slot + 1) & self.0.mask;
-        }
+        self.0.get(key).unwrap_or(0) as u8
     }
 
     #[inline]
     fn get_or_insert_palette_index(&mut self, key: u32, f: impl FnOnce() -> u8) -> u8 {
-        debug_assert!(key != RgbaColorMap::EMPTY_SLOT_KEY);
-        if (self.0.len + 1) * 2 > self.0.keys.len() {
-            self.0.grow();
-        }
-        let mut slot = self.0.hash_slot(key);
-        loop {
-            let k = self.0.keys[slot];
-            if k == key {
-                return self.0.vals[slot] as u8;
-            }
-            if k == RgbaColorMap::EMPTY_SLOT_KEY {
-                let v = f();
-                self.0.keys[slot] = key;
-                self.0.vals[slot] = v as u32;
-                self.0.len += 1;
-                return v;
-            }
-            slot = (slot + 1) & self.0.mask;
-        }
+        self.0.upsert(key, || f() as u32, |_| {}) as u8
     }
-}
-
-struct RgbWeightMap {
-    keys: Vec<u32>,
-    vals: Vec<u64>,
-    len: usize,
-    mask: usize,
-    shift: u32,
 }
 
 impl RgbWeightMap {
-    const EMPTY: u32 = u32::MAX;
-
-    fn with_capacity_hint(expected_unique: usize) -> Self {
-        let cap = (expected_unique.saturating_mul(2))
-            .next_power_of_two()
-            .clamp(32, 1 << 20);
-        Self {
-            keys: vec![Self::EMPTY; cap],
-            vals: vec![0u64; cap],
-            len: 0,
-            mask: cap - 1,
-            shift: 32 - cap.trailing_zeros(),
-        }
-    }
-
-    #[cold]
-    fn grow(&mut self) {
-        let new_cap = (self.keys.len() * 2).max(32);
-        let new_mask = new_cap - 1;
-        let new_shift = 32 - new_cap.trailing_zeros();
-        let mut new_keys = vec![Self::EMPTY; new_cap];
-        let mut new_vals = vec![0u64; new_cap];
-
-        for (&k, &v) in self.keys.iter().zip(self.vals.iter()) {
-            if k == Self::EMPTY {
-                continue;
-            }
-            let mut slot = (k.wrapping_mul(GOLDEN_RATIO_32) >> new_shift) as usize;
-            while new_keys[slot] != Self::EMPTY {
-                slot = (slot + 1) & new_mask;
-            }
-            new_keys[slot] = k;
-            new_vals[slot] = v;
-        }
-
-        self.keys = new_keys;
-        self.vals = new_vals;
-        self.mask = new_mask;
-        self.shift = new_shift;
-    }
-
     #[inline]
     fn add_weight(&mut self, key: u32, weight: u64) {
-        debug_assert!(key != Self::EMPTY);
-        if (self.len + 1) * 2 > self.keys.len() {
-            self.grow();
-        }
-        let mut slot = (key.wrapping_mul(GOLDEN_RATIO_32) >> self.shift) as usize;
-        loop {
-            let k = self.keys[slot];
-            if k == key {
-                self.vals[slot] = self.vals[slot].saturating_add(weight);
-                return;
-            }
-            if k == Self::EMPTY {
-                self.keys[slot] = key;
-                self.vals[slot] = weight;
-                self.len += 1;
-                return;
-            }
-            slot = (slot + 1) & self.mask;
-        }
-    }
-
-    #[inline]
-    fn contains_key(&self, key: u32) -> bool {
-        let mut slot = (key.wrapping_mul(GOLDEN_RATIO_32) >> self.shift) as usize;
-        loop {
-            let k = self.keys[slot];
-            if k == key {
-                return true;
-            }
-            if k == Self::EMPTY {
-                return false;
-            }
-            slot = (slot + 1) & self.mask;
-        }
+        self.upsert(key, || weight, |v| *v = v.saturating_add(weight));
     }
 }
 
@@ -655,21 +577,13 @@ impl PaletteMatcher {
 }
 
 #[derive(Clone, Copy)]
-struct WeightedRgba {
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
+struct WeightedColor<const N: usize> {
+    channels: [u8; N],
     weight: u64,
 }
 
-#[derive(Clone, Copy)]
-struct WeightedRgb {
-    r: u8,
-    g: u8,
-    b: u8,
-    weight: u64,
-}
+type WeightedRgba = WeightedColor<4>;
+type WeightedRgb = WeightedColor<3>;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct CutBox {
@@ -698,53 +612,38 @@ impl PartialOrd for CutBox {
 }
 
 #[inline]
-fn make_rgba_box(items: &[WeightedRgba], start: usize, end: usize, id: u32) -> (CutBox, bool) {
+fn make_color_box<const N: usize, const WEIGHT_LAST_3_2: bool>(
+    items: &[WeightedColor<N>],
+    start: usize,
+    end: usize,
+    id: u32,
+) -> (CutBox, bool) {
     let slice = &items[start..end];
-    let (mut min_r, mut max_r) = (255u8, 0u8);
-    let (mut min_g, mut max_g) = (255u8, 0u8);
-    let (mut min_b, mut max_b) = (255u8, 0u8);
-    let (mut min_a, mut max_a) = (255u8, 0u8);
+    let mut min_v = [255u8; N];
+    let mut max_v = [0u8; N];
     let mut total_w = 0u64;
 
     for c in slice {
-        if c.r < min_r {
-            min_r = c.r;
-        }
-        if c.r > max_r {
-            max_r = c.r;
-        }
-        if c.g < min_g {
-            min_g = c.g;
-        }
-        if c.g > max_g {
-            max_g = c.g;
-        }
-        if c.b < min_b {
-            min_b = c.b;
-        }
-        if c.b > max_b {
-            max_b = c.b;
-        }
-        if c.a < min_a {
-            min_a = c.a;
-        }
-        if c.a > max_a {
-            max_a = c.a;
+        for ch in 0..N {
+            if c.channels[ch] < min_v[ch] {
+                min_v[ch] = c.channels[ch];
+            }
+            if c.channels[ch] > max_v[ch] {
+                max_v[ch] = c.channels[ch];
+            }
         }
         total_w = total_w.saturating_add(c.weight);
     }
 
-    let ranges = [
-        (max_r - min_r) as u64,
-        (max_g - min_g) as u64,
-        (max_b - min_b) as u64,
-        ((max_a - min_a) as u64 * 3) / 2,
-    ];
     let mut axis = 0u8;
-    let mut max_range = ranges[0];
-    for ch in 1..4 {
-        if ranges[ch] >= max_range {
-            max_range = ranges[ch];
+    let mut max_range = 0u64;
+    for ch in 0..N {
+        let mut range = (max_v[ch] - min_v[ch]) as u64;
+        if WEIGHT_LAST_3_2 && ch == N - 1 {
+            range = (range * 3) / 2;
+        }
+        if ch == 0 || range >= max_range {
+            max_range = range;
             axis = ch as u8;
         }
     }
@@ -764,20 +663,15 @@ fn make_rgba_box(items: &[WeightedRgba], start: usize, end: usize, id: u32) -> (
     )
 }
 
-#[inline]
-fn rgba_channel(c: WeightedRgba, axis: u8) -> usize {
-    match axis {
-        0 => c.r as usize,
-        1 => c.g as usize,
-        2 => c.b as usize,
-        _ => c.a as usize,
-    }
-}
-
-fn counting_sort_rgba(slice: &mut [WeightedRgba], axis: u8, scratch: &mut [WeightedRgba]) {
+fn counting_sort_colors<const N: usize>(
+    slice: &mut [WeightedColor<N>],
+    axis: u8,
+    scratch: &mut [WeightedColor<N>],
+) {
+    let axis = axis as usize;
     let mut counts = [0usize; 256];
     for &c in slice.iter() {
-        counts[rgba_channel(c, axis)] += 1;
+        counts[c.channels[axis] as usize] += 1;
     }
     let mut offsets = [0usize; 256];
     let mut sum = 0usize;
@@ -786,7 +680,7 @@ fn counting_sort_rgba(slice: &mut [WeightedRgba], axis: u8, scratch: &mut [Weigh
         sum += counts[i];
     }
     for &c in slice.iter() {
-        let ch = rgba_channel(c, axis);
+        let ch = c.channels[axis] as usize;
         let dst = offsets[ch];
         offsets[ch] = dst + 1;
         scratch[dst] = c;
@@ -794,19 +688,23 @@ fn counting_sort_rgba(slice: &mut [WeightedRgba], axis: u8, scratch: &mut [Weigh
     slice.copy_from_slice(&scratch[..slice.len()]);
 }
 
-fn median_cut_rgba(mut items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> {
+fn median_cut<const N: usize, const WEIGHT_LAST_3_2: bool>(
+    mut items: Vec<WeightedColor<N>>,
+    target: usize,
+    centroid: impl Fn(&[WeightedColor<N>]) -> [u8; N],
+) -> Vec<[u8; N]> {
     if items.is_empty() || target == 0 {
         return Vec::new();
     }
     if items.len() <= target {
-        return items.into_iter().map(|c| [c.r, c.g, c.b, c.a]).collect();
+        return items.into_iter().map(|c| c.channels).collect();
     }
 
     let mut heap: BinaryHeap<CutBox> = BinaryHeap::with_capacity(target);
     let mut done: Vec<(usize, usize)> = Vec::with_capacity(target);
     let mut next_id = 0u32;
 
-    let (root, splittable) = make_rgba_box(&items, 0, items.len(), next_id);
+    let (root, splittable) = make_color_box::<N, WEIGHT_LAST_3_2>(&items, 0, items.len(), next_id);
     next_id += 1;
     if splittable {
         heap.push(root);
@@ -815,11 +713,8 @@ fn median_cut_rgba(mut items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> 
     }
 
     let mut scratch = vec![
-        WeightedRgba {
-            r: 0,
-            g: 0,
-            b: 0,
-            a: 0,
+        WeightedColor {
+            channels: [0; N],
             weight: 0,
         };
         items.len()
@@ -831,7 +726,7 @@ fn median_cut_rgba(mut items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> 
         };
 
         let slice = &mut items[bx.start..bx.end];
-        counting_sort_rgba(slice, bx.axis, &mut scratch);
+        counting_sort_colors(slice, bx.axis, &mut scratch);
 
         let half = bx.total_w / 2;
         let mut acc = 0u64;
@@ -845,7 +740,8 @@ fn median_cut_rgba(mut items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> 
         }
         let split_pos = bx.start + mid.min(slice.len() - 1);
 
-        let (left, left_split) = make_rgba_box(&items, bx.start, split_pos, next_id);
+        let (left, left_split) =
+            make_color_box::<N, WEIGHT_LAST_3_2>(&items, bx.start, split_pos, next_id);
         next_id += 1;
         if left_split {
             heap.push(left);
@@ -853,7 +749,8 @@ fn median_cut_rgba(mut items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> 
             done.push((left.start, left.end));
         }
 
-        let (right, right_split) = make_rgba_box(&items, split_pos, bx.end, next_id);
+        let (right, right_split) =
+            make_color_box::<N, WEIGHT_LAST_3_2>(&items, split_pos, bx.end, next_id);
         next_id += 1;
         if right_split {
             heap.push(right);
@@ -866,44 +763,10 @@ fn median_cut_rgba(mut items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> 
         done.push((bx.start, bx.end));
     }
 
-    let mut centroids: Vec<[u8; 4]> = done
+    let mut centroids: Vec<[u8; N]> = done
         .into_iter()
         .filter(|&(s, e)| s < e)
-        .map(|(s, e)| {
-            let (mut sr, mut sg, mut sb, mut sa, mut sw, mut swa) =
-                (0u128, 0u128, 0u128, 0u128, 0u128, 0u128);
-            for c in &items[s..e] {
-                let w = c.weight as u128;
-                let wa = w * (c.a as u128).max(1);
-                sr += c.r as u128 * wa;
-                sg += c.g as u128 * wa;
-                sb += c.b as u128 * wa;
-                sa += c.a as u128 * w;
-                swa += wa;
-                sw += w;
-            }
-            let r = if swa > 0 {
-                ((sr + swa / 2) / swa).min(255) as u8
-            } else {
-                0
-            };
-            let g = if swa > 0 {
-                ((sg + swa / 2) / swa).min(255) as u8
-            } else {
-                0
-            };
-            let b = if swa > 0 {
-                ((sb + swa / 2) / swa).min(255) as u8
-            } else {
-                0
-            };
-            let a = if sw > 0 {
-                ((sa + sw / 2) / sw).clamp(1, 255) as u8
-            } else {
-                255
-            };
-            [r, g, b, a]
-        })
+        .map(|(s, e)| centroid(&items[s..e]))
         .collect();
 
     centroids.sort_unstable();
@@ -911,192 +774,66 @@ fn median_cut_rgba(mut items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> 
     centroids
 }
 
-#[inline]
-fn make_rgb_box(items: &[WeightedRgb], start: usize, end: usize, id: u32) -> (CutBox, bool) {
-    let slice = &items[start..end];
-    let (mut min_r, mut max_r) = (255u8, 0u8);
-    let (mut min_g, mut max_g) = (255u8, 0u8);
-    let (mut min_b, mut max_b) = (255u8, 0u8);
-    let mut total_w = 0u64;
-
-    for c in slice {
-        if c.r < min_r {
-            min_r = c.r;
+fn median_cut_rgba(items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> {
+    median_cut::<4, true>(items, target, |slice| {
+        let (mut sr, mut sg, mut sb, mut sa, mut sw, mut swa) =
+            (0u128, 0u128, 0u128, 0u128, 0u128, 0u128);
+        for c in slice {
+            let w = c.weight as u128;
+            let [r, g, b, a] = c.channels;
+            let wa = w * (a as u128).max(1);
+            sr += r as u128 * wa;
+            sg += g as u128 * wa;
+            sb += b as u128 * wa;
+            sa += a as u128 * w;
+            swa += wa;
+            sw += w;
         }
-        if c.r > max_r {
-            max_r = c.r;
-        }
-        if c.g < min_g {
-            min_g = c.g;
-        }
-        if c.g > max_g {
-            max_g = c.g;
-        }
-        if c.b < min_b {
-            min_b = c.b;
-        }
-        if c.b > max_b {
-            max_b = c.b;
-        }
-        total_w = total_w.saturating_add(c.weight);
-    }
-
-    let ranges = [
-        (max_r - min_r) as u64,
-        (max_g - min_g) as u64,
-        (max_b - min_b) as u64,
-    ];
-    let mut axis = 0u8;
-    let mut max_range = ranges[0];
-    for ch in 1..3 {
-        if ranges[ch] >= max_range {
-            max_range = ranges[ch];
-            axis = ch as u8;
-        }
-    }
-
-    let splittable = slice.len() > 1 && max_range > 0;
-    let score = max_range.saturating_mul(total_w.max(1));
-    (
-        CutBox {
-            score,
-            id,
-            start,
-            end,
-            total_w,
-            axis,
-        },
-        splittable,
-    )
-}
-
-#[inline]
-fn rgb_channel(c: WeightedRgb, axis: u8) -> usize {
-    match axis {
-        0 => c.r as usize,
-        1 => c.g as usize,
-        _ => c.b as usize,
-    }
-}
-
-fn counting_sort_rgb(slice: &mut [WeightedRgb], axis: u8, scratch: &mut [WeightedRgb]) {
-    let mut counts = [0usize; 256];
-    for &c in slice.iter() {
-        counts[rgb_channel(c, axis)] += 1;
-    }
-    let mut offsets = [0usize; 256];
-    let mut sum = 0usize;
-    for i in 0..256 {
-        offsets[i] = sum;
-        sum += counts[i];
-    }
-    for &c in slice.iter() {
-        let ch = rgb_channel(c, axis);
-        let dst = offsets[ch];
-        offsets[ch] = dst + 1;
-        scratch[dst] = c;
-    }
-    slice.copy_from_slice(&scratch[..slice.len()]);
-}
-
-fn median_cut_rgb(mut items: Vec<WeightedRgb>, target: usize) -> Vec<[u8; 3]> {
-    if items.is_empty() || target == 0 {
-        return Vec::new();
-    }
-    if items.len() <= target {
-        return items.into_iter().map(|c| [c.r, c.g, c.b]).collect();
-    }
-
-    let mut heap: BinaryHeap<CutBox> = BinaryHeap::with_capacity(target);
-    let mut done: Vec<(usize, usize)> = Vec::with_capacity(target);
-    let mut next_id = 0u32;
-
-    let (root, splittable) = make_rgb_box(&items, 0, items.len(), next_id);
-    next_id += 1;
-    if splittable {
-        heap.push(root);
-    } else {
-        done.push((root.start, root.end));
-    }
-
-    let mut scratch = vec![
-        WeightedRgb {
-            r: 0,
-            g: 0,
-            b: 0,
-            weight: 0,
-        };
-        items.len()
-    ];
-
-    while heap.len() + done.len() < target {
-        let Some(bx) = heap.pop() else {
-            break;
-        };
-
-        let slice = &mut items[bx.start..bx.end];
-        counting_sort_rgb(slice, bx.axis, &mut scratch);
-
-        let half = bx.total_w / 2;
-        let mut acc = 0u64;
-        let mut mid = 1usize;
-        for (i, c) in slice.iter().enumerate() {
-            acc += c.weight;
-            if acc >= half && i > 0 {
-                mid = i;
-                break;
-            }
-        }
-        let split_pos = bx.start + mid.min(slice.len() - 1);
-
-        let (left, left_split) = make_rgb_box(&items, bx.start, split_pos, next_id);
-        next_id += 1;
-        if left_split {
-            heap.push(left);
+        let r = if swa > 0 {
+            ((sr + swa / 2) / swa).min(255) as u8
         } else {
-            done.push((left.start, left.end));
-        }
-
-        let (right, right_split) = make_rgb_box(&items, split_pos, bx.end, next_id);
-        next_id += 1;
-        if right_split {
-            heap.push(right);
+            0
+        };
+        let g = if swa > 0 {
+            ((sg + swa / 2) / swa).min(255) as u8
         } else {
-            done.push((right.start, right.end));
+            0
+        };
+        let b = if swa > 0 {
+            ((sb + swa / 2) / swa).min(255) as u8
+        } else {
+            0
+        };
+        let a = if sw > 0 {
+            ((sa + sw / 2) / sw).clamp(1, 255) as u8
+        } else {
+            255
+        };
+        [r, g, b, a]
+    })
+}
+
+fn median_cut_rgb(items: Vec<WeightedRgb>, target: usize) -> Vec<[u8; 3]> {
+    median_cut::<3, false>(items, target, |slice| {
+        let (mut sr, mut sg, mut sb, mut sw) = (0u128, 0u128, 0u128, 0u128);
+        for c in slice {
+            let w = c.weight as u128;
+            let [r, g, b] = c.channels;
+            sr += r as u128 * w;
+            sg += g as u128 * w;
+            sb += b as u128 * w;
+            sw += w;
         }
-    }
-
-    for bx in heap.into_vec() {
-        done.push((bx.start, bx.end));
-    }
-
-    let mut centroids: Vec<[u8; 3]> = done
-        .into_iter()
-        .filter(|&(s, e)| s < e)
-        .map(|(s, e)| {
-            let (mut sr, mut sg, mut sb, mut sw) = (0u128, 0u128, 0u128, 0u128);
-            for c in &items[s..e] {
-                let w = c.weight as u128;
-                sr += c.r as u128 * w;
-                sg += c.g as u128 * w;
-                sb += c.b as u128 * w;
-                sw += w;
-            }
-            if sw == 0 {
-                [0, 0, 0]
-            } else {
-                [
-                    ((sr + sw / 2) / sw).min(255) as u8,
-                    ((sg + sw / 2) / sw).min(255) as u8,
-                    ((sb + sw / 2) / sw).min(255) as u8,
-                ]
-            }
-        })
-        .collect();
-
-    centroids.sort_unstable();
-    centroids.dedup();
-    centroids
+        if sw == 0 {
+            [0, 0, 0]
+        } else {
+            [
+                ((sr + sw / 2) / sw).min(255) as u8,
+                ((sg + sw / 2) / sw).min(255) as u8,
+                ((sb + sw / 2) / sw).min(255) as u8,
+            ]
+        }
+    })
 }
 
 /// Quantize an unpremultiplied RGBA image (`width * height * 4` bytes) to at most `max_colors`
@@ -1122,14 +859,14 @@ pub fn quantize_rgba(
     }
 
     let mut hist = RgbaColorMap::with_capacity_hint(pixel_count.min(4096));
-    let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
+    let mut last_key = EMPTY_RGBA_KEY;
     let mut last_run = 0u32;
 
     for chunk in rgba.chunks_exact(4).take(pixel_count) {
         if chunk[3] == 0 {
             continue;
         }
-        let key = RgbaColorMap::pack_visible_key([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let key = pack_visible_rgba_key([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if key == last_key {
             last_run += 1;
         } else {
@@ -1161,13 +898,9 @@ pub fn quantize_rgba(
     }
 
     let mut items = Vec::with_capacity(hist.len());
-    for (k, w) in hist.iter_counts() {
-        let [r, g, b, a] = k.to_be_bytes();
+    for (k, w) in hist.iter() {
         items.push(WeightedRgba {
-            r,
-            g,
-            b,
-            a,
+            channels: k.to_be_bytes(),
             weight: w as u64,
         });
     }
@@ -1198,67 +931,66 @@ pub fn quantize_rgba(
     QuantizedImage { indices, palette }
 }
 
-fn map_rgba_direct_cached(rgba: &[u8], pixel_count: usize, matcher: &PaletteMatcher) -> Vec<u8> {
-    let mut indices = vec![0u8; pixel_count];
-    let mut dm_cache = vec![(RgbaColorMap::EMPTY_SLOT_KEY, 0u8); 16384];
-    let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
+struct DirectColorCache {
+    slots: Vec<(u32, u8)>,
+}
+
+impl DirectColorCache {
+    fn new() -> Self {
+        Self {
+            slots: vec![(EMPTY_RGBA_KEY, 0u8); 16384],
+        }
+    }
+
+    #[inline]
+    fn get_or_nearest(&mut self, key: u32, px: [u8; 4], hint: u8, matcher: &PaletteMatcher) -> u8 {
+        let slot = (key.wrapping_mul(GOLDEN_RATIO_32) >> 18) as usize;
+        let entry = self.slots[slot];
+        if entry.0 == key {
+            entry.1
+        } else {
+            let found = matcher.nearest_with_hint(px, hint);
+            self.slots[slot] = (key, found);
+            found
+        }
+    }
+}
+
+#[inline]
+fn map_rgba_span(dst: &mut [u8], rgba: &[u8], mut resolve: impl FnMut([u8; 4], u32, u8) -> u8) {
+    let mut last_key = EMPTY_RGBA_KEY;
     let mut last_idx = 0u8;
 
-    for (dst, chunk) in indices
-        .iter_mut()
-        .zip(rgba.chunks_exact(4).take(pixel_count))
-    {
+    for (out, chunk) in dst.iter_mut().zip(rgba.chunks_exact(4)) {
         if chunk[3] == 0 {
-            *dst = 0;
+            *out = 0;
             continue;
         }
         let px = [chunk[0], chunk[1], chunk[2], chunk[3]];
-        let key = RgbaColorMap::pack_visible_key(px);
+        let key = pack_visible_rgba_key(px);
         if key == last_key {
-            *dst = last_idx;
-            continue;
-        }
-        let slot = (key.wrapping_mul(GOLDEN_RATIO_32) >> 18) as usize;
-        let entry = dm_cache[slot];
-        let idx = if entry.0 == key {
-            entry.1
+            *out = last_idx;
         } else {
-            let found = matcher.nearest_with_hint(px, last_idx);
-            dm_cache[slot] = (key, found);
-            found
-        };
-        last_key = key;
-        last_idx = idx;
-        *dst = idx;
+            let idx = resolve(px, key, last_idx);
+            last_key = key;
+            last_idx = idx;
+            *out = idx;
+        }
     }
+}
 
+fn map_rgba_direct_cached(rgba: &[u8], pixel_count: usize, matcher: &PaletteMatcher) -> Vec<u8> {
+    let mut indices = vec![0u8; pixel_count];
+    let mut dm_cache = DirectColorCache::new();
+    map_rgba_span(&mut indices, rgba, |px, key, hint| {
+        dm_cache.get_or_nearest(key, px, hint, matcher)
+    });
     indices
 }
 
 fn map_rgba_with_lookup_table(rgba: &[u8], pixel_count: usize, lut: &RgbaPaletteLut) -> Vec<u8> {
     let mut indices = vec![0u8; pixel_count];
-    let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
-    let mut last_idx = 0u8;
-
-    for (dst, chunk) in indices
-        .iter_mut()
-        .zip(rgba.chunks_exact(4).take(pixel_count))
-    {
-        if chunk[3] == 0 {
-            *dst = 0;
-            continue;
-        }
-        let key = RgbaColorMap::pack_visible_key([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if key == last_key {
-            *dst = last_idx;
-        } else {
-            let idx = lut.palette_index_of(key);
-            last_key = key;
-            last_idx = idx;
-            *dst = idx;
-        }
-    }
-
+    map_rgba_span(&mut indices, rgba, |_, key, _| lut.palette_index_of(key));
     indices
 }
 
@@ -1281,52 +1013,12 @@ pub fn map_rgba_to_palette(
             let mut indices = vec![0u8; pixel_count];
 
             if palette.len() <= 4 {
-                let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
-                let mut last_idx = 0u8;
-                for (dst, chunk) in indices
-                    .iter_mut()
-                    .zip(rgba.chunks_exact(4).take(pixel_count))
-                {
-                    if chunk[3] == 0 {
-                        *dst = 0;
-                        continue;
-                    }
-                    let px = [chunk[0], chunk[1], chunk[2], chunk[3]];
-                    let key = RgbaColorMap::pack_visible_key(px);
-                    if key == last_key {
-                        *dst = last_idx;
-                    } else {
-                        let idx = matcher.nearest(px);
-                        last_key = key;
-                        last_idx = idx;
-                        *dst = idx;
-                    }
-                }
+                map_rgba_span(&mut indices, rgba, |px, _, _| matcher.nearest(px));
             } else {
                 let mut cache = RgbaPaletteLut::with_capacity_hint(pixel_count.min(2048));
-                let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
-                let mut last_idx = 0u8;
-                for (dst, chunk) in indices
-                    .iter_mut()
-                    .zip(rgba.chunks_exact(4).take(pixel_count))
-                {
-                    if chunk[3] == 0 {
-                        *dst = 0;
-                        continue;
-                    }
-                    let px = [chunk[0], chunk[1], chunk[2], chunk[3]];
-                    let key = RgbaColorMap::pack_visible_key(px);
-                    if key == last_key {
-                        *dst = last_idx;
-                    } else {
-                        let idx = cache.get_or_insert_palette_index(key, || {
-                            matcher.nearest_with_hint(px, last_idx)
-                        });
-                        last_key = key;
-                        last_idx = idx;
-                        *dst = idx;
-                    }
-                }
+                map_rgba_span(&mut indices, rgba, |px, key, hint| {
+                    cache.get_or_insert_palette_index(key, || matcher.nearest_with_hint(px, hint))
+                });
             }
             indices
         }
@@ -1349,8 +1041,7 @@ fn map_rgba_floyd_steinberg(
     }
 
     let matcher = PaletteMatcher::new(palette);
-
-    let mut dm_cache = vec![(RgbaColorMap::EMPTY_SLOT_KEY, 0u8); 16384];
+    let mut dm_cache = DirectColorCache::new();
     let mut last_idx = 0u8;
 
     let mut cur_row: Vec<[i32; 4]> = vec![[0; 4]; width];
@@ -1402,18 +1093,10 @@ fn map_rgba_floyd_steinberg(
             let idx = if px[3] == 0 {
                 0u8
             } else {
-                let key = RgbaColorMap::pack_visible_key(px);
-                let slot = (key.wrapping_mul(GOLDEN_RATIO_32) >> 18) as usize;
-                let entry = dm_cache[slot];
-                if entry.0 == key {
-                    last_idx = entry.1;
-                    entry.1
-                } else {
-                    let found = matcher.nearest_with_hint(px, last_idx);
-                    dm_cache[slot] = (key, found);
-                    last_idx = found;
-                    found
-                }
+                let key = pack_visible_rgba_key(px);
+                let found = dm_cache.get_or_nearest(key, px, last_idx, &matcher);
+                last_idx = found;
+                found
             };
 
             indices[i] = idx;
@@ -1482,7 +1165,7 @@ pub(crate) fn build_global_vobsub_palette_iter<'a>(
         for region in &cue.regions {
             match &region.pixels {
                 PixelBuffer::Rgba(rgba) => {
-                    let mut last_key = RgbWeightMap::EMPTY;
+                    let mut last_key = EMPTY_RGB_KEY;
                     let mut last_w = 0u64;
                     for px in rgba.chunks_exact(4) {
                         let a = px[3];
@@ -1526,7 +1209,7 @@ pub(crate) fn build_global_vobsub_palette_iter<'a>(
     }
 
     let mut out = [[0u8; 3]; 16];
-    if hist.len == 0 {
+    if hist.is_empty() {
         out[1] = [255, 255, 255];
         out[2] = [128, 128, 128];
         out[3] = [64, 64, 64];
@@ -1535,16 +1218,16 @@ pub(crate) fn build_global_vobsub_palette_iter<'a>(
 
     let has_black = hist.contains_key(0);
     let target = if has_black { 16 } else { 15 };
-    let mut items = Vec::with_capacity(hist.len);
-    for (&k, &w) in hist.keys.iter().zip(hist.vals.iter()) {
-        if k != RgbWeightMap::EMPTY {
-            items.push(WeightedRgb {
-                r: (k & 0xFF) as u8,
-                g: ((k >> 8) & 0xFF) as u8,
-                b: ((k >> 16) & 0xFF) as u8,
-                weight: w,
-            });
-        }
+    let mut items = Vec::with_capacity(hist.len());
+    for (k, w) in hist.iter() {
+        items.push(WeightedRgb {
+            channels: [
+                (k & 0xFF) as u8,
+                ((k >> 8) & 0xFF) as u8,
+                ((k >> 16) & 0xFF) as u8,
+            ],
+            weight: w,
+        });
     }
     let colors = median_cut_rgb(items, target);
 
@@ -1643,10 +1326,48 @@ fn build_vobsub_pal4(
     p
 }
 
+#[inline]
+fn for_each_vobsub_bin(
+    rgba: &[u8],
+    rgb_cache: &mut RgbToGlobalCache<'_>,
+    mut visit: impl FnMut(usize),
+) {
+    for px in rgba.chunks_exact(4) {
+        let a = px[3];
+        if a == 0 {
+            continue;
+        }
+        let a4 = alpha_to_4bit(a);
+        if a4 == 0 {
+            continue;
+        }
+        let gi = rgb_cache.lookup(px[0], px[1], px[2]);
+        visit(((gi << 4) | a4) as usize);
+    }
+}
+
+fn quantize_plain_vobsub_cue(
+    rgba: &[u8],
+    (w, h): (usize, usize),
+    global_palette: &[[u8; 3]; 16],
+    color_indices: [u8; 4],
+    alpha_values: [u8; 4],
+    dither: DitherMode,
+) -> VobSubQuantizedCue {
+    let pal4 = build_vobsub_pal4(global_palette, color_indices, alpha_values);
+    let indices = map_rgba_to_palette(rgba, w, h, &pal4, dither);
+    VobSubQuantizedCue {
+        indices,
+        color_indices,
+        alpha_values,
+        colcon_bands: Vec::new(),
+    }
+}
+
 fn solve_3_visible_from_hist(
     hist: &[u64; 256],
     global_palette: &[[u8; 3]; 16],
-) -> ([(u8, u8); 4], usize) {
+) -> ([u8; 4], [u8; 4], usize) {
     let mut pairs: Vec<((u8, u8), u64)> = Vec::new();
     for (bin, &w) in hist.iter().enumerate() {
         if w > 0 {
@@ -1661,7 +1382,7 @@ fn solve_3_visible_from_hist(
     let mut alpha_values = [0u8; 4];
 
     if distinct_pairs == 0 {
-        return ([(0, 0); 4], 0);
+        return (color_indices, alpha_values, 0);
     }
 
     if distinct_pairs <= 3 {
@@ -1670,15 +1391,7 @@ fn solve_3_visible_from_hist(
             color_indices[slot + 1] = gi;
             alpha_values[slot + 1] = a4;
         }
-        return (
-            [
-                (color_indices[0], alpha_values[0]),
-                (color_indices[1], alpha_values[1]),
-                (color_indices[2], alpha_values[2]),
-                (color_indices[3], alpha_values[3]),
-            ],
-            distinct_pairs,
-        );
+        return (color_indices, alpha_values, distinct_pairs);
     }
 
     let mut items: Vec<WeightedRgba> = pairs
@@ -1686,15 +1399,12 @@ fn solve_3_visible_from_hist(
         .map(|&((gi, a4), w)| {
             let rgb = global_palette[gi as usize];
             WeightedRgba {
-                r: rgb[0],
-                g: rgb[1],
-                b: rgb[2],
-                a: a4 * 17,
+                channels: [rgb[0], rgb[1], rgb[2], a4 * 17],
                 weight: w,
             }
         })
         .collect();
-    items.sort_unstable_by_key(|c| (c.r, c.g, c.b, c.a));
+    items.sort_unstable_by_key(|c| c.channels);
 
     let centroids = median_cut_rgba(items, 3);
     let mut chosen: Vec<(u8, u8)> = Vec::with_capacity(3);
@@ -1723,15 +1433,7 @@ fn solve_3_visible_from_hist(
         alpha_values[slot + 1] = a4;
     }
 
-    (
-        [
-            (color_indices[0], alpha_values[0]),
-            (color_indices[1], alpha_values[1]),
-            (color_indices[2], alpha_values[2]),
-            (color_indices[3], alpha_values[3]),
-        ],
-        distinct_pairs,
-    )
+    (color_indices, alpha_values, distinct_pairs)
 }
 
 fn hist_error_for_pal4(
@@ -1785,39 +1487,19 @@ pub fn quantize_vobsub_cue(
 
     if !allow_chg_colcon || h < 2 {
         let mut total_hist = [0u64; 256];
-        for px in rgba.chunks_exact(4).take(w * h) {
-            let a = px[3];
-            if a == 0 {
-                continue;
-            }
-            let a4 = alpha_to_4bit(a);
-            if a4 == 0 {
-                continue;
-            }
-            let gi = rgb_cache.lookup(px[0], px[1], px[2]);
-            total_hist[((gi << 4) | a4) as usize] += 1;
-        }
-        let (base_entries, _) = solve_3_visible_from_hist(&total_hist, global_palette);
-        let base_colors = [
-            base_entries[0].0,
-            base_entries[1].0,
-            base_entries[2].0,
-            base_entries[3].0,
-        ];
-        let base_alphas = [
-            base_entries[0].1,
-            base_entries[1].1,
-            base_entries[2].1,
-            base_entries[3].1,
-        ];
-        let pal4 = build_vobsub_pal4(global_palette, base_colors, base_alphas);
-        let indices = map_rgba_to_palette(rgba, w, h, &pal4, dither);
-        return VobSubQuantizedCue {
-            indices,
-            color_indices: base_colors,
-            alpha_values: base_alphas,
-            colcon_bands: Vec::new(),
-        };
+        let limit = (w * h * 4).min(rgba.len());
+        for_each_vobsub_bin(&rgba[..limit], &mut rgb_cache, |bin| {
+            total_hist[bin] += 1;
+        });
+        let (base_colors, base_alphas, _) = solve_3_visible_from_hist(&total_hist, global_palette);
+        return quantize_plain_vobsub_cue(
+            rgba,
+            (w, h),
+            global_palette,
+            base_colors,
+            base_alphas,
+            dither,
+        );
     }
 
     let mut row_hists: Vec<[u32; 256]> = vec![[0u32; 256]; h];
@@ -1828,19 +1510,10 @@ pub fn quantize_vobsub_cue(
         let row_rgba = &rgba[y * w * 4..(y + 1) * w * 4];
         let rh = &mut row_hists[y];
         let mut any_ink = false;
-        for px in row_rgba.chunks_exact(4) {
-            let a = px[3];
-            if a == 0 {
-                continue;
-            }
-            let a4 = alpha_to_4bit(a);
-            if a4 == 0 {
-                continue;
-            }
-            let gi = rgb_cache.lookup(px[0], px[1], px[2]);
-            rh[((gi << 4) | a4) as usize] += 1;
+        for_each_vobsub_bin(row_rgba, &mut rgb_cache, |bin| {
+            rh[bin] += 1;
             any_ink = true;
-        }
+        });
         if any_ink {
             row_has_ink[y] = true;
             for b in 0..256 {
@@ -1849,29 +1522,18 @@ pub fn quantize_vobsub_cue(
         }
     }
 
-    let (base_entries, distinct_pairs) = solve_3_visible_from_hist(&total_hist, global_palette);
-    let base_colors = [
-        base_entries[0].0,
-        base_entries[1].0,
-        base_entries[2].0,
-        base_entries[3].0,
-    ];
-    let base_alphas = [
-        base_entries[0].1,
-        base_entries[1].1,
-        base_entries[2].1,
-        base_entries[3].1,
-    ];
+    let (base_colors, base_alphas, distinct_pairs) =
+        solve_3_visible_from_hist(&total_hist, global_palette);
 
     if distinct_pairs <= 3 {
-        let pal4 = build_vobsub_pal4(global_palette, base_colors, base_alphas);
-        let indices = map_rgba_to_palette(rgba, w, h, &pal4, dither);
-        return VobSubQuantizedCue {
-            indices,
-            color_indices: base_colors,
-            alpha_values: base_alphas,
-            colcon_bands: Vec::new(),
-        };
+        return quantize_plain_vobsub_cue(
+            rgba,
+            (w, h),
+            global_palette,
+            base_colors,
+            base_alphas,
+            dither,
+        );
     }
 
     let mut row_palettes: Vec<([u8; 4], [u8; 4])> = vec![([0u8; 4], [0u8; 4]); h];
@@ -1884,11 +1546,8 @@ pub fn quantize_vobsub_cue(
         for b in 0..256 {
             tmp_hist[b] = rh[b] as u64;
         }
-        let (entries, _) = solve_3_visible_from_hist(&tmp_hist, global_palette);
-        row_palettes[y] = (
-            [entries[0].0, entries[1].0, entries[2].0, entries[3].0],
-            [entries[0].1, entries[1].1, entries[2].1, entries[3].1],
-        );
+        let (colors, alphas, _) = solve_3_visible_from_hist(&tmp_hist, global_palette);
+        row_palettes[y] = (colors, alphas);
     }
 
     struct RawBand {
@@ -1939,19 +1598,7 @@ pub fn quantize_vobsub_cue(
                     band_hist[b] += next_rh[b] as u64;
                 }
                 band_distinct = merged_distinct;
-                let (merged_entries, _) = solve_3_visible_from_hist(&band_hist, global_palette);
-                cur_colors = [
-                    merged_entries[0].0,
-                    merged_entries[1].0,
-                    merged_entries[2].0,
-                    merged_entries[3].0,
-                ];
-                cur_alphas = [
-                    merged_entries[0].1,
-                    merged_entries[1].1,
-                    merged_entries[2].1,
-                    merged_entries[3].1,
-                ];
+                (cur_colors, cur_alphas, _) = solve_3_visible_from_hist(&band_hist, global_palette);
             } else {
                 break;
             }
@@ -1988,14 +1635,14 @@ pub fn quantize_vobsub_cue(
                 return hsplit;
             }
         }
-        let pal4 = build_vobsub_pal4(global_palette, base_colors, base_alphas);
-        let indices = map_rgba_to_palette(rgba, w, h, &pal4, dither);
-        return VobSubQuantizedCue {
-            indices,
-            color_indices: base_colors,
-            alpha_values: base_alphas,
-            colcon_bands: Vec::new(),
-        };
+        return quantize_plain_vobsub_cue(
+            rgba,
+            (w, h),
+            global_palette,
+            base_colors,
+            base_alphas,
+            dither,
+        );
     }
 
     let base_pal4 = build_vobsub_pal4(global_palette, base_colors, base_alphas);
@@ -2020,13 +1667,14 @@ pub fn quantize_vobsub_cue(
     }
 
     if band_err >= base_err {
-        let indices = map_rgba_to_palette(rgba, w, h, &base_pal4, dither);
-        return VobSubQuantizedCue {
-            indices,
-            color_indices: base_colors,
-            alpha_values: base_alphas,
-            colcon_bands: Vec::new(),
-        };
+        return quantize_plain_vobsub_cue(
+            rgba,
+            (w, h),
+            global_palette,
+            base_colors,
+            base_alphas,
+            dither,
+        );
     }
 
     let mut band_indices = vec![0u8; w * h];
@@ -2066,41 +1714,23 @@ fn try_horizontal_colcon_split(
 
     for row in start_row..=end_row {
         let row_off = row * w * 4;
-        for px in rgba[row_off..row_off + mid * 4].chunks_exact(4) {
-            let a = px[3];
-            if a == 0 {
-                continue;
-            }
-            let a4 = alpha_to_4bit(a);
-            if a4 == 0 {
-                continue;
-            }
-            let gi = rgb_cache.lookup(px[0], px[1], px[2]);
-            left_hist[((gi << 4) | a4) as usize] += 1;
-        }
-        for px in rgba[row_off + mid * 4..row_off + w * 4].chunks_exact(4) {
-            let a = px[3];
-            if a == 0 {
-                continue;
-            }
-            let a4 = alpha_to_4bit(a);
-            if a4 == 0 {
-                continue;
-            }
-            let gi = rgb_cache.lookup(px[0], px[1], px[2]);
-            right_hist[((gi << 4) | a4) as usize] += 1;
-        }
+        for_each_vobsub_bin(&rgba[row_off..row_off + mid * 4], rgb_cache, |bin| {
+            left_hist[bin] += 1;
+        });
+        for_each_vobsub_bin(
+            &rgba[row_off + mid * 4..row_off + w * 4],
+            rgb_cache,
+            |bin| {
+                right_hist[bin] += 1;
+            },
+        );
     }
 
-    let (le, lc) = solve_3_visible_from_hist(&left_hist, global_palette);
-    let (re, rc) = solve_3_visible_from_hist(&right_hist, global_palette);
+    let (l_colors, l_alphas, lc) = solve_3_visible_from_hist(&left_hist, global_palette);
+    let (r_colors, r_alphas, rc) = solve_3_visible_from_hist(&right_hist, global_palette);
     if lc == 0 || rc == 0 {
         return None;
     }
-    let l_colors = [le[0].0, le[1].0, le[2].0, le[3].0];
-    let l_alphas = [le[0].1, le[1].1, le[2].1, le[3].1];
-    let r_colors = [re[0].0, re[1].0, re[2].0, re[3].0];
-    let r_alphas = [re[0].1, re[1].1, re[2].1, re[3].1];
     if l_colors == r_colors && l_alphas == r_alphas {
         return None;
     }
@@ -2124,50 +1754,14 @@ fn try_horizontal_colcon_split(
             let l_matcher = PaletteMatcher::new(&l_pal);
             let r_matcher = PaletteMatcher::new(&r_pal);
             for row in start_row..=end_row {
-                let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
-                let mut last_idx = 0u8;
                 let row_dst = &mut split_indices[row * w..(row + 1) * w];
                 let row_src = &rgba[row * w * 4..(row + 1) * w * 4];
-
-                for (dst, px) in row_dst[..mid]
-                    .iter_mut()
-                    .zip(row_src[..mid * 4].chunks_exact(4))
-                {
-                    if px[3] == 0 {
-                        *dst = 0;
-                        continue;
-                    }
-                    let rgba_px = [px[0], px[1], px[2], px[3]];
-                    let key = RgbaColorMap::pack_visible_key(rgba_px);
-                    if key == last_key {
-                        *dst = last_idx;
-                    } else {
-                        let idx = l_matcher.nearest(rgba_px);
-                        last_key = key;
-                        last_idx = idx;
-                        *dst = idx;
-                    }
-                }
-                last_key = RgbaColorMap::EMPTY_SLOT_KEY;
-                for (dst, px) in row_dst[mid..]
-                    .iter_mut()
-                    .zip(row_src[mid * 4..].chunks_exact(4))
-                {
-                    if px[3] == 0 {
-                        *dst = 0;
-                        continue;
-                    }
-                    let rgba_px = [px[0], px[1], px[2], px[3]];
-                    let key = RgbaColorMap::pack_visible_key(rgba_px);
-                    if key == last_key {
-                        *dst = last_idx;
-                    } else {
-                        let idx = r_matcher.nearest(rgba_px);
-                        last_key = key;
-                        last_idx = idx;
-                        *dst = idx;
-                    }
-                }
+                map_rgba_span(&mut row_dst[..mid], &row_src[..mid * 4], |px, _, _| {
+                    l_matcher.nearest(px)
+                });
+                map_rgba_span(&mut row_dst[mid..], &row_src[mid * 4..], |px, _, _| {
+                    r_matcher.nearest(px)
+                });
             }
         }
         DitherMode::FloydSteinberg => {

@@ -1,17 +1,17 @@
 use super::{MAX_VOBSUB_IMAGE_PIXELS, SubtitlePacket, VobSubPalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RleRun {
+enum RleRun {
     Pixels(usize),
     EndOfLine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RleToken {
-    pub(crate) run: RleRun,
-    pub(crate) color_idx: usize,
-    pub(crate) next_byte: usize,
-    pub(crate) next_nibble: usize,
+struct RleToken {
+    run: RleRun,
+    color_idx: usize,
+    next_byte: usize,
+    next_nibble: usize,
 }
 
 #[inline]
@@ -58,50 +58,147 @@ pub(crate) fn build_vobsub_lut4(
     colors
 }
 
+#[inline]
+fn checked_vobsub_dimensions(packet: &SubtitlePacket) -> Option<(usize, usize, usize)> {
+    let width = packet.width as usize;
+    let height = packet.height as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixel_count = width.checked_mul(height)?;
+    if pixel_count > MAX_VOBSUB_IMAGE_PIXELS {
+        return None;
+    }
+    Some((width, height, pixel_count))
+}
+
+#[inline]
+pub(crate) fn alloc_vobsub_rgba_buffer(packet: &SubtitlePacket) -> Option<(usize, usize, Vec<u8>)> {
+    let (width, height, pixel_count) = checked_vobsub_dimensions(packet)?;
+    let rgba_len = pixel_count.checked_mul(4)?;
+    Some((width, height, vec![0u8; rgba_len]))
+}
+
+#[inline]
+fn walk_rle_field<R>(
+    field_data: &[u8],
+    width: usize,
+    y_end: usize,
+    start_line: usize,
+    mut begin_row: impl FnMut(usize) -> R,
+    mut on_span: impl FnMut(&mut R, usize, usize, usize, usize),
+) {
+    let mut byte_pos = 0usize;
+    let mut nibble_pos = 0usize;
+    let mut y = start_line;
+
+    while y < y_end {
+        // DVD SPU lines must start on a byte boundary.
+        if nibble_pos != 0 {
+            byte_pos += 1;
+            nibble_pos = 0;
+        }
+
+        let mut row_state = begin_row(y);
+
+        if byte_pos >= field_data.len() {
+            on_span(&mut row_state, y, 0, width, 0);
+            y += 2;
+            continue;
+        }
+
+        let mut x = 0usize;
+        while x < width && byte_pos < field_data.len() {
+            let prev_byte_pos = byte_pos;
+            let prev_nibble_pos = nibble_pos;
+
+            let token = read_rle_code(field_data, byte_pos, nibble_pos);
+            byte_pos = token.next_byte;
+            nibble_pos = token.next_nibble;
+
+            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
+                byte_pos += 1;
+                nibble_pos = 0;
+                on_span(&mut row_state, y, x, width, 0);
+                x = width;
+                break;
+            }
+
+            match token.run {
+                RleRun::EndOfLine => {
+                    on_span(&mut row_state, y, x, width, token.color_idx);
+                    x = width;
+                    break;
+                }
+                RleRun::Pixels(run_length) => {
+                    let end_x = (x + run_length).min(width);
+                    on_span(&mut row_state, y, x, end_x, token.color_idx);
+                    x = end_x;
+                }
+            }
+        }
+
+        if x < width {
+            on_span(&mut row_state, y, x, width, 0);
+        }
+
+        y += 2;
+    }
+}
+
+#[inline]
+pub(crate) fn decode_rgba_fields_with<S>(
+    packet: &SubtitlePacket,
+    sub_data: &[u8],
+    rgba: &mut [u8],
+    mut init_row: impl FnMut(usize) -> S,
+    mut fill_span: impl FnMut(&mut S, &mut [u8], usize, usize, usize),
+) {
+    let width = packet.width as usize;
+    let height = packet.height as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let row_bytes = width * 4;
+    let y_end = height.min(rgba.len() / row_bytes);
+
+    for (field_data, start_line) in [
+        (packet.even_field_data(sub_data), 0),
+        (packet.odd_field_data(sub_data), 1),
+    ] {
+        walk_rle_field(
+            field_data,
+            width,
+            y_end,
+            start_line,
+            |y| (y * row_bytes, init_row(y)),
+            |(row_start, state), _y, x0, x1, color_idx| {
+                let row = &mut rgba[*row_start..*row_start + row_bytes];
+                fill_span(state, row, x0, x1, color_idx);
+            },
+        );
+    }
+}
+
 /// Decode VobSub RLE-encoded bitmap and render to RGBA.
 pub fn decode_vobsub_rle(
     packet: &SubtitlePacket,
     sub_data: &[u8],
     palette: &VobSubPalette,
 ) -> Vec<u8> {
-    let width = packet.width as usize;
-    let height = packet.height as usize;
-
-    if width == 0 || height == 0 {
-        return Vec::new();
-    }
-
-    let Some(pixel_count) = width.checked_mul(height) else {
+    let Some((_, _, mut rgba)) = alloc_vobsub_rgba_buffer(packet) else {
         return Vec::new();
     };
-    if pixel_count > MAX_VOBSUB_IMAGE_PIXELS {
-        return Vec::new();
-    }
-
-    let Some(rgba_len) = pixel_count.checked_mul(4) else {
-        return Vec::new();
-    };
-
-    let mut rgba = vec![0u8; rgba_len];
-
     let colors = build_vobsub_lut4(packet.color_indices, packet.alpha_values, palette);
 
-    decode_field(
-        packet.even_field_data(sub_data),
+    decode_rgba_fields_with(
+        packet,
+        sub_data,
         &mut rgba,
-        width,
-        height,
-        0,
-        &colors,
-    );
-
-    decode_field(
-        packet.odd_field_data(sub_data),
-        &mut rgba,
-        width,
-        height,
-        1,
-        &colors,
+        |_| (),
+        |_, row, x0, x1, color_idx| {
+            fill_nonzero_rgba_span_in_zeroed_row(row, x0, x1, colors[color_idx]);
+        },
     );
 
     rgba
@@ -124,6 +221,57 @@ pub struct CroppedVobSubBitmap {
     pub uniform_transparent_color: Option<[u8; 4]>,
 }
 
+struct FieldBounds {
+    min_x: usize,
+    min_y: usize,
+    max_x: usize,
+    max_y: usize,
+    transparent_used_mask: u8,
+}
+
+impl FieldBounds {
+    fn new() -> Self {
+        Self {
+            min_x: usize::MAX,
+            min_y: usize::MAX,
+            max_x: 0,
+            max_y: 0,
+            transparent_used_mask: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn record_span(
+        &mut self,
+        y: usize,
+        x0: usize,
+        x1_excl: usize,
+        color_idx: usize,
+        opaque: &[bool; 4],
+    ) {
+        if x0 >= x1_excl {
+            return;
+        }
+        if opaque[color_idx] {
+            let x1 = x1_excl - 1;
+            if x0 < self.min_x {
+                self.min_x = x0;
+            }
+            if x1 > self.max_x {
+                self.max_x = x1;
+            }
+            if y < self.min_y {
+                self.min_y = y;
+            }
+            if y > self.max_y {
+                self.max_y = y;
+            }
+        } else {
+            self.transparent_used_mask |= 1u8 << color_idx;
+        }
+    }
+}
+
 /// 2-pass direct RLE tight-cropping decoder for VobSub packets without CHG_COLCON.
 ///
 /// Pass 1 scans the interlaced even/odd fields without allocating any pixel buffer
@@ -136,18 +284,7 @@ pub fn decode_vobsub_rle_cropped(
     sub_data: &[u8],
     palette: &VobSubPalette,
 ) -> Option<CroppedVobSubBitmap> {
-    let width = packet.width as usize;
-    let height = packet.height as usize;
-
-    if width == 0 || height == 0 {
-        return None;
-    }
-
-    let pixel_count = width.checked_mul(height)?;
-    if pixel_count > MAX_VOBSUB_IMAGE_PIXELS {
-        return None;
-    }
-
+    let (width, height, _) = checked_vobsub_dimensions(packet)?;
     let colors = build_vobsub_lut4(packet.color_indices, packet.alpha_values, palette);
     let opaque = colors.map(|c| c[3] != 0);
 
@@ -155,49 +292,31 @@ pub fn decode_vobsub_rle_cropped(
         return None;
     }
 
-    let even_field = packet.even_field_data(sub_data);
-    let odd_field = packet.odd_field_data(sub_data);
+    let fields = [
+        (packet.even_field_data(sub_data), 0),
+        (packet.odd_field_data(sub_data), 1),
+    ];
 
-    let mut min_x = usize::MAX;
-    let mut min_y = usize::MAX;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    let mut transparent_used_mask = 0u8;
+    let mut bounds = FieldBounds::new();
+    for (field_data, start_line) in fields {
+        walk_rle_field(
+            field_data,
+            width,
+            height,
+            start_line,
+            |_| (),
+            |_, y, x0, x1, color_idx| bounds.record_span(y, x0, x1, color_idx, &opaque),
+        );
+    }
 
-    scan_field_bounds(
-        even_field,
-        width,
-        height,
-        0,
-        &opaque,
-        &mut min_x,
-        &mut min_y,
-        &mut max_x,
-        &mut max_y,
-        &mut transparent_used_mask,
-    );
-    scan_field_bounds(
-        odd_field,
-        width,
-        height,
-        1,
-        &opaque,
-        &mut min_x,
-        &mut min_y,
-        &mut max_x,
-        &mut max_y,
-        &mut transparent_used_mask,
-    );
-
-    if min_x == usize::MAX || max_x < min_x || max_y < min_y {
+    if bounds.min_x == usize::MAX || bounds.max_x < bounds.min_x || bounds.max_y < bounds.min_y {
         return None;
     }
 
     let mut uniform_transparent: Option<[u8; 4]> = None;
     let mut multiple_transparent_colors = false;
-    for i in 0..4 {
-        if (transparent_used_mask & (1u8 << i)) != 0 {
-            let color = colors[i];
+    for (i, &color) in colors.iter().enumerate() {
+        if (bounds.transparent_used_mask & (1u8 << i)) != 0 {
             match uniform_transparent {
                 None => uniform_transparent = Some(color),
                 Some(prev) if prev != color => multiple_transparent_colors = true,
@@ -206,17 +325,41 @@ pub fn decode_vobsub_rle_cropped(
         }
     }
 
-    let crop_w = max_x - min_x + 1;
-    let crop_h = max_y - min_y + 1;
+    let crop_x = bounds.min_x;
+    let crop_y = bounds.min_y;
+    let crop_w = bounds.max_x - crop_x + 1;
+    let crop_h = bounds.max_y - crop_y + 1;
+    let crop_x_end = crop_x + crop_w;
+    let crop_y_end = (crop_y + crop_h).min(height);
+    let crop_row_bytes = crop_w * 4;
     let rgba_len = crop_w.checked_mul(crop_h)?.checked_mul(4)?;
     let mut rgba = vec![0u8; rgba_len];
 
-    decode_field_cropped(
-        even_field, &mut rgba, width, height, 0, min_x, min_y, crop_w, crop_h, &colors,
-    );
-    decode_field_cropped(
-        odd_field, &mut rgba, width, height, 1, min_x, min_y, crop_w, crop_h, &colors,
-    );
+    for (field_data, start_line) in fields {
+        walk_rle_field(
+            field_data,
+            width,
+            crop_y_end,
+            start_line,
+            |y| y.checked_sub(crop_y).map(|dy| dy * crop_row_bytes),
+            |row_start, _y, x0, x1, color_idx| {
+                let Some(row_start) = *row_start else {
+                    return;
+                };
+                let ix0 = x0.max(crop_x);
+                let ix1 = x1.min(crop_x_end);
+                if ix0 < ix1 {
+                    let row = &mut rgba[row_start..row_start + crop_row_bytes];
+                    fill_nonzero_rgba_span_in_zeroed_row(
+                        row,
+                        ix0 - crop_x,
+                        ix1 - crop_x,
+                        colors[color_idx],
+                    );
+                }
+            },
+        );
+    }
 
     let uniform_transparent_color = if multiple_transparent_colors {
         None
@@ -225,8 +368,8 @@ pub fn decode_vobsub_rle_cropped(
     };
 
     Some(CroppedVobSubBitmap {
-        x_offset: min_x as u16,
-        y_offset: min_y as u16,
+        x_offset: crop_x as u16,
+        y_offset: crop_y as u16,
         width: crop_w as u16,
         height: crop_h as u16,
         rgba,
@@ -234,410 +377,29 @@ pub fn decode_vobsub_rle_cropped(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_field_bounds(
-    field_data: &[u8],
-    width: usize,
-    height: usize,
-    start_line: usize,
-    opaque: &[bool; 4],
-    min_x: &mut usize,
-    min_y: &mut usize,
-    max_x: &mut usize,
-    max_y: &mut usize,
-    transparent_used_mask: &mut u8,
-) {
-    let mut byte_pos = 0usize;
-    let mut nibble_pos = 0usize;
-    let mut y = start_line;
-
-    #[inline(always)]
-    fn record_row_span(
-        y: usize,
-        x0: usize,
-        x1_excl: usize,
-        min_x: &mut usize,
-        min_y: &mut usize,
-        max_x: &mut usize,
-        max_y: &mut usize,
-    ) {
-        if x0 < x1_excl {
-            let x1 = x1_excl - 1;
-            if x0 < *min_x {
-                *min_x = x0;
-            }
-            if x1 > *max_x {
-                *max_x = x1;
-            }
-            if y < *min_y {
-                *min_y = y;
-            }
-            if y > *max_y {
-                *max_y = y;
-            }
-        }
-    }
-
-    while y < height {
-        if nibble_pos != 0 {
-            byte_pos += 1;
-            nibble_pos = 0;
-        }
-
-        if byte_pos >= field_data.len() {
-            if opaque[0] {
-                let last_y = y + ((height - 1 - y) / 2) * 2;
-                record_row_span(y, 0, width, min_x, min_y, max_x, max_y);
-                record_row_span(last_y, 0, width, min_x, min_y, max_x, max_y);
-            } else {
-                *transparent_used_mask |= 1u8;
-            }
-            break;
-        }
-
-        let mut x = 0usize;
-        while x < width && byte_pos < field_data.len() {
-            let prev_byte_pos = byte_pos;
-            let prev_nibble_pos = nibble_pos;
-
-            let token = read_rle_code(field_data, byte_pos, nibble_pos);
-
-            byte_pos = token.next_byte;
-            nibble_pos = token.next_nibble;
-
-            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
-                byte_pos += 1;
-                nibble_pos = 0;
-                if opaque[0] {
-                    record_row_span(y, x, width, min_x, min_y, max_x, max_y);
-                } else {
-                    *transparent_used_mask |= 1u8;
-                }
-                x = width;
-                break;
-            }
-
-            match token.run {
-                RleRun::EndOfLine => {
-                    if opaque[token.color_idx] {
-                        record_row_span(y, x, width, min_x, min_y, max_x, max_y);
-                    } else if x < width {
-                        *transparent_used_mask |= 1u8 << token.color_idx;
-                    }
-                    x = width;
-                    break;
-                }
-                RleRun::Pixels(run_length) => {
-                    let end_x = (x + run_length).min(width);
-                    if opaque[token.color_idx] {
-                        record_row_span(y, x, end_x, min_x, min_y, max_x, max_y);
-                    } else if x < end_x {
-                        *transparent_used_mask |= 1u8 << token.color_idx;
-                    }
-                    x = end_x;
-                }
-            }
-        }
-
-        if x < width {
-            if opaque[0] {
-                record_row_span(y, x, width, min_x, min_y, max_x, max_y);
-            } else {
-                *transparent_used_mask |= 1u8;
-            }
-        }
-
-        y += 2;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_field_cropped(
-    field_data: &[u8],
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    start_line: usize,
-    crop_x: usize,
-    crop_y: usize,
-    crop_w: usize,
-    crop_h: usize,
-    colors: &[[u8; 4]; 4],
-) {
-    let crop_x_end = crop_x + crop_w;
-    let crop_y_end = crop_y + crop_h;
-    let crop_row_bytes = crop_w * 4;
-
-    let mut byte_pos = 0usize;
-    let mut nibble_pos = 0usize;
-    let mut y = start_line;
-
-    #[inline(always)]
-    fn write_cropped_span(
-        row: &mut [u8],
-        x0: usize,
-        x1_excl: usize,
-        crop_x: usize,
-        crop_x_end: usize,
-        color: [u8; 4],
-    ) {
-        let ix0 = x0.max(crop_x);
-        let ix1 = x1_excl.min(crop_x_end);
-        if ix0 < ix1 {
-            fill_nonzero_rgba_span_in_zeroed_row(row, ix0 - crop_x, ix1 - crop_x, color);
-        }
-    }
-
-    while y < height && y < crop_y_end {
-        if nibble_pos != 0 {
-            byte_pos += 1;
-            nibble_pos = 0;
-        }
-
-        let in_y_range = y >= crop_y;
-        let row_start = y.saturating_sub(crop_y) * crop_row_bytes;
-
-        if byte_pos >= field_data.len() {
-            if in_y_range {
-                let row = &mut rgba[row_start..row_start + crop_row_bytes];
-                write_cropped_span(row, 0, width, crop_x, crop_x_end, colors[0]);
-            }
-            y += 2;
-            continue;
-        }
-
-        let mut x = 0usize;
-        while x < width && byte_pos < field_data.len() {
-            let prev_byte_pos = byte_pos;
-            let prev_nibble_pos = nibble_pos;
-
-            let token = read_rle_code(field_data, byte_pos, nibble_pos);
-
-            byte_pos = token.next_byte;
-            nibble_pos = token.next_nibble;
-
-            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
-                byte_pos += 1;
-                nibble_pos = 0;
-                if in_y_range {
-                    let row = &mut rgba[row_start..row_start + crop_row_bytes];
-                    write_cropped_span(row, x, width, crop_x, crop_x_end, colors[0]);
-                }
-                x = width;
-                break;
-            }
-
-            match token.run {
-                RleRun::EndOfLine => {
-                    if in_y_range {
-                        let row = &mut rgba[row_start..row_start + crop_row_bytes];
-                        write_cropped_span(
-                            row,
-                            x,
-                            width,
-                            crop_x,
-                            crop_x_end,
-                            colors[token.color_idx],
-                        );
-                    }
-                    x = width;
-                    break;
-                }
-                RleRun::Pixels(run_length) => {
-                    let end_x = (x + run_length).min(width);
-                    if in_y_range {
-                        let row = &mut rgba[row_start..row_start + crop_row_bytes];
-                        write_cropped_span(
-                            row,
-                            x,
-                            end_x,
-                            crop_x,
-                            crop_x_end,
-                            colors[token.color_idx],
-                        );
-                    }
-                    x = end_x;
-                }
-            }
-        }
-
-        if x < width && in_y_range {
-            let row = &mut rgba[row_start..row_start + crop_row_bytes];
-            write_cropped_span(row, x, width, crop_x, crop_x_end, colors[0]);
-        }
-
-        y += 2;
-    }
-}
-
 #[cfg(feature = "encode")]
 pub(crate) fn decode_vobsub_rle_indexed(packet: &SubtitlePacket, sub_data: &[u8]) -> Vec<u8> {
-    let width = packet.width as usize;
-    let height = packet.height as usize;
-
-    if width == 0 || height == 0 {
-        return Vec::new();
-    }
-
-    let Some(pixel_count) = width.checked_mul(height) else {
+    let Some((width, height, pixel_count)) = checked_vobsub_dimensions(packet) else {
         return Vec::new();
     };
-    if pixel_count > MAX_VOBSUB_IMAGE_PIXELS {
-        return Vec::new();
-    }
 
     let mut indices = vec![0u8; pixel_count];
-    decode_field_indexed(
-        packet.even_field_data(sub_data),
-        &mut indices,
-        width,
-        height,
-        0,
-    );
-    decode_field_indexed(
-        packet.odd_field_data(sub_data),
-        &mut indices,
-        width,
-        height,
-        1,
-    );
+    for (field_data, start_line) in [
+        (packet.even_field_data(sub_data), 0),
+        (packet.odd_field_data(sub_data), 1),
+    ] {
+        walk_rle_field(
+            field_data,
+            width,
+            height,
+            start_line,
+            |y| y * width,
+            |row_start, _y, x0, x1, color_idx| {
+                indices[*row_start + x0..*row_start + x1].fill(color_idx as u8);
+            },
+        );
+    }
     indices
-}
-
-#[cfg(feature = "encode")]
-fn decode_field_indexed(
-    field_data: &[u8],
-    indices: &mut [u8],
-    width: usize,
-    height: usize,
-    start_line: usize,
-) {
-    let mut byte_pos = 0;
-    let mut nibble_pos = 0;
-    let mut y = start_line;
-
-    while y < height {
-        let mut x = 0;
-        if nibble_pos != 0 {
-            byte_pos += 1;
-            nibble_pos = 0;
-        }
-        let row = &mut indices[y * width..(y + 1) * width];
-
-        if byte_pos >= field_data.len() {
-            row.fill(0);
-            y += 2;
-            continue;
-        }
-
-        while x < width && byte_pos < field_data.len() {
-            let prev_byte_pos = byte_pos;
-            let prev_nibble_pos = nibble_pos;
-
-            let token = read_rle_code(field_data, byte_pos, nibble_pos);
-
-            byte_pos = token.next_byte;
-            nibble_pos = token.next_nibble;
-
-            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
-                byte_pos += 1;
-                nibble_pos = 0;
-                row[x..].fill(0);
-                break;
-            }
-
-            match token.run {
-                RleRun::EndOfLine => {
-                    row[x..].fill(token.color_idx as u8);
-                    x = width;
-                    break;
-                }
-                RleRun::Pixels(run_length) => {
-                    let end_x = (x + run_length).min(width);
-                    row[x..end_x].fill(token.color_idx as u8);
-                    x = end_x;
-                }
-            }
-        }
-
-        if x < width {
-            row[x..].fill(0);
-        }
-
-        y += 2;
-    }
-}
-
-fn decode_field(
-    field_data: &[u8],
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    start_line: usize,
-    colors: &[[u8; 4]; 4],
-) {
-    let mut byte_pos = 0;
-    let mut nibble_pos = 0;
-    let row_bytes_len = width * 4;
-
-    let mut y = start_line;
-    while y < height {
-        let mut x = 0;
-
-        // Each line must start on a byte boundary
-        if nibble_pos != 0 {
-            byte_pos += 1;
-            nibble_pos = 0;
-        }
-
-        let row_start = y * row_bytes_len;
-        let Some(row) = rgba.get_mut(row_start..row_start + row_bytes_len) else {
-            break;
-        };
-
-        if byte_pos >= field_data.len() {
-            fill_nonzero_rgba_span_in_zeroed_row(row, 0, width, colors[0]);
-            y += 2;
-            continue;
-        }
-
-        while x < width && byte_pos < field_data.len() {
-            let prev_byte_pos = byte_pos;
-            let prev_nibble_pos = nibble_pos;
-
-            let token = read_rle_code(field_data, byte_pos, nibble_pos);
-
-            byte_pos = token.next_byte;
-            nibble_pos = token.next_nibble;
-
-            if byte_pos == prev_byte_pos && nibble_pos == prev_nibble_pos {
-                byte_pos += 1;
-                nibble_pos = 0;
-                fill_nonzero_rgba_span_in_zeroed_row(row, x, width, colors[0]);
-                x = width;
-                break;
-            }
-
-            match token.run {
-                RleRun::EndOfLine => {
-                    fill_nonzero_rgba_span_in_zeroed_row(row, x, width, colors[token.color_idx]);
-                    x = width;
-                    break;
-                }
-                RleRun::Pixels(run_length) => {
-                    let end_x = (x + run_length).min(width);
-                    fill_nonzero_rgba_span_in_zeroed_row(row, x, end_x, colors[token.color_idx]);
-                    x = end_x;
-                }
-            }
-        }
-
-        if x < width {
-            fill_nonzero_rgba_span_in_zeroed_row(row, x, width, colors[0]);
-        }
-
-        y += 2;
-    }
 }
 
 #[inline]
@@ -657,7 +419,7 @@ fn rle_token(code: usize, next_byte: usize, next_nibble: usize) -> RleToken {
 }
 
 #[inline]
-pub(crate) fn read_rle_code(data: &[u8], mut byte_pos: usize, mut nibble_pos: usize) -> RleToken {
+fn read_rle_code(data: &[u8], mut byte_pos: usize, mut nibble_pos: usize) -> RleToken {
     let read_nibble = |data: &[u8], bp: &mut usize, np: &mut usize| -> u8 {
         let nibble = if *bp >= data.len() {
             0

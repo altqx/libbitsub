@@ -1,24 +1,35 @@
-#![cfg(all(feature = "encode", feature = "text"))]
+#![cfg(feature = "encode")]
 
-use std::path::{Path, PathBuf};
+#[cfg(feature = "text")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
+#[cfg(feature = "text")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "text")]
 use libbitsub_core::dvb::DvbParser;
 use libbitsub_core::encode::{
-    DvbBitDepth, DvbEncodeOptions, DvbFraming, EncodeCue, FadeSpec, MksCompression,
-    MksEncodeOptions, MksTrackInput, PgsEncodeOptions, PgsFrameRate, VobSubEncodeOptions,
-    cues_from_dvb, cues_from_pgs, cues_from_vobsub, encode_dvb, encode_pgs, encode_vobsub,
+    DvbBitDepth, DvbEncodeOptions, DvbFraming, EncodeCue, EncodeRegion, encode_dvb,
+};
+#[cfg(feature = "text")]
+use libbitsub_core::encode::{
+    FadeSpec, MksCompression, MksEncodeOptions, MksTrackInput, PgsEncodeOptions, PgsFrameRate,
+    VobSubEncodeOptions, cues_from_dvb, cues_from_pgs, cues_from_vobsub, encode_pgs, encode_vobsub,
     encode_vobsub_mks, encode_vobsub_mks_multi,
 };
+#[cfg(feature = "text")]
 use libbitsub_core::pgs::PgsParser;
+#[cfg(feature = "text")]
 use libbitsub_core::text::{
     TextFormat, TextRenderOptions, TextSubtitleEngine, encode_text_to_dvb, encode_text_to_mks,
     encode_text_to_pgs, encode_text_to_vobsub, parse_ass,
 };
+#[cfg(feature = "text")]
 use libbitsub_core::vobsub::VobSubParser;
 
+#[cfg(feature = "text")]
 static DISCOVERED_FONT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -52,6 +63,7 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[cfg(feature = "text")]
 fn find_system_latin_font_bytes() -> Option<&'static [u8]> {
     DISCOVERED_FONT
         .get_or_init(|| {
@@ -112,6 +124,7 @@ fn find_system_latin_font_bytes() -> Option<&'static [u8]> {
         .as_deref()
 }
 
+#[cfg(feature = "text")]
 fn make_text_engine() -> TextSubtitleEngine {
     let mut engine = TextSubtitleEngine::new();
     if let Some(bytes) = find_system_latin_font_bytes() {
@@ -128,10 +141,12 @@ fn make_text_engine() -> TextSubtitleEngine {
     engine
 }
 
+#[cfg(feature = "text")]
 fn visible_pixel_count(rgba: &[u8]) -> usize {
     rgba.chunks_exact(4).filter(|px| px[3] > 0).count()
 }
 
+#[cfg(feature = "text")]
 fn assert_close_ms(actual: f64, expected: f64, tol_ms: f64, label: &str) {
     assert!(
         (actual - expected).abs() <= tol_ms,
@@ -139,6 +154,7 @@ fn assert_close_ms(actual: f64, expected: f64, tol_ms: f64, label: &str) {
     );
 }
 
+#[cfg(feature = "text")]
 #[derive(Debug, Clone)]
 struct DecodedCueSummary {
     start_ms: f64,
@@ -148,6 +164,7 @@ struct DecodedCueSummary {
     has_yellow: bool,
 }
 
+#[cfg(feature = "text")]
 fn has_yellow_pixel(rgba: &[u8]) -> bool {
     rgba.chunks_exact(4).any(|px| {
         px[3] > 100
@@ -158,6 +175,7 @@ fn has_yellow_pixel(rgba: &[u8]) -> bool {
     })
 }
 
+#[cfg(feature = "text")]
 fn summarize_compositions<'a>(
     comps: impl IntoIterator<Item = (u16, &'a [u8])>,
     start_ms: f64,
@@ -183,6 +201,7 @@ fn summarize_compositions<'a>(
     })
 }
 
+#[cfg(feature = "text")]
 fn summarize_vobsub_parser(
     parser: &mut VobSubParser,
     label: &str,
@@ -210,6 +229,7 @@ fn summarize_vobsub_parser(
     (sw, sh, cues)
 }
 
+#[cfg(feature = "text")]
 fn decode_pgs_visible_cues(sup: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     let mut parser = PgsParser::new();
     let total = parser.parse(sup);
@@ -232,12 +252,14 @@ fn decode_pgs_visible_cues(sup: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     (sw, sh, cues)
 }
 
+#[cfg(feature = "text")]
 fn decode_vobsub_cues(idx: &str, sub: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     let mut parser = VobSubParser::new();
     parser.load_from_data(idx, sub.to_vec());
     summarize_vobsub_parser(&mut parser, "VobSubParser")
 }
 
+#[cfg(feature = "text")]
 fn decode_mks_cues(mks: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     let mut parser = VobSubParser::new();
     parser
@@ -246,6 +268,7 @@ fn decode_mks_cues(mks: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     summarize_vobsub_parser(&mut parser, "MKS VobSubParser")
 }
 
+#[cfg(feature = "text")]
 fn decode_dvb_visible_cues(dvb: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     let mut parser = DvbParser::new();
     let total = parser.parse(dvb);
@@ -268,6 +291,7 @@ fn decode_dvb_visible_cues(dvb: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     (sw, sh, cues)
 }
 
+#[cfg(feature = "text")]
 fn inspect_pgs_segments(sup: &[u8]) -> (usize, usize, usize) {
     let mut pcs_count = 0usize;
     let mut palette_only_pcs = 0usize;
@@ -415,6 +439,107 @@ fn wrap_dvb_pes_in_mpegts(pes_stream: &[u8], page_id: u16, is_hd: bool) -> Vec<u
 }
 
 #[test]
+fn ffmpeg_mpeg_pes_verification_if_available() {
+    if !tool_installed("ffmpeg", "-version") || !tool_installed("ffprobe", "-version") {
+        return;
+    }
+
+    let w = 64u16;
+    let h = 16u16;
+    let palette = [
+        [0, 0, 0, 0],
+        [255, 255, 255, 255],
+        [255, 0, 0, 255],
+        [0, 0, 0, 255],
+    ];
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let idx = (x / 3 + y * 2) % palette.len();
+            rgba.extend_from_slice(&palette[idx]);
+        }
+    }
+    let cue = EncodeCue::new(
+        1_000,
+        3_000,
+        vec![EncodeRegion::from_rgba(100, 400, w, h, rgba)],
+    );
+    let mut guard = TempFileGuard::new();
+
+    for (name, bit_depth, sw, sh) in [
+        ("2bit_sd", DvbBitDepth::Bits2, 720u16, 576u16),
+        ("4bit_hd", DvbBitDepth::Bits4, 1920u16, 1080u16),
+        ("8bit_hd", DvbBitDepth::Bits8, 1920u16, 1080u16),
+    ] {
+        let pes = encode_dvb(
+            std::slice::from_ref(&cue),
+            DvbEncodeOptions {
+                screen_width: sw,
+                screen_height: sh,
+                bit_depth,
+                framing: DvbFraming::Pes,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ts = wrap_dvb_pes_in_mpegts(&pes, 1, sw != 720 || sh != 576);
+        let tmp_path = guard.path(&format!("dvb_{name}.ts"));
+        std::fs::write(&tmp_path, &ts).expect("write temp ts");
+
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name:packet=pts_time",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&tmp_path)
+            .output()
+            .expect("run ffprobe");
+        assert!(
+            probe.status.success(),
+            "ffprobe failed for {name}: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            stdout.contains("codec_name=dvb_subtitle"),
+            "ffprobe did not detect dvb_subtitle for {name}: {stdout}"
+        );
+        assert!(
+            stdout.contains("pts_time=1.000000") && stdout.contains("pts_time=3.000000"),
+            "ffprobe missing expected PTS timestamps for {name}: {stdout}"
+        );
+
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-err_detect", "explode", "-i"])
+            .arg(&tmp_path)
+            .args([
+                "-filter_complex",
+                &format!("color=s={sw}x{sh}:d=4[bg];[bg][0:s:0]overlay"),
+                "-frames:v",
+                "25",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .expect("run ffmpeg");
+
+        let stderr = String::from_utf8_lossy(&decode.stderr);
+        assert!(
+            decode.status.success() && stderr.trim().is_empty(),
+            "ffmpeg dvbsub decode failed for {name}: status={:?}, stderr={stderr}",
+            decode.status
+        );
+    }
+}
+
+#[cfg(feature = "text")]
+#[test]
 fn srt_end_to_end_all_formats() {
     let mut engine = make_text_engine();
     let srt = "\
@@ -536,7 +661,7 @@ Final cue with <u>underline</u>.
     }
 }
 
-#[cfg(feature = "system-fonts")]
+#[cfg(all(feature = "text", feature = "system-fonts"))]
 #[test]
 fn system_fonts_loader_renders_srt_to_pgs() {
     let mut engine = TextSubtitleEngine::new();
@@ -560,6 +685,7 @@ fn system_fonts_loader_renders_srt_to_pgs() {
     assert!(cues[0].visible_pixels > 100);
 }
 
+#[cfg(feature = "text")]
 #[test]
 fn webvtt_cue_settings_color_class_and_progressive_reveal_all_formats() {
     let mut engine = make_text_engine();
@@ -665,6 +791,7 @@ One <00:00:05.000>Two <00:00:06.000><c.accent>Three</c>
     assert!(dvb_cues[3].visible_pixels > dvb_cues[1].visible_pixels);
 }
 
+#[cfg(feature = "text")]
 #[test]
 fn ass_vector_drawing_p1_works_without_any_font_across_all_formats() {
     let mut engine = TextSubtitleEngine::new();
@@ -740,6 +867,7 @@ Dialogue: 0,0:00:01.00,0:00:03.50,Draw,,0,0,0,,{\\an5\\pos(640,360)\\p1}m 0 0 l 
     assert!(dvb_cues[0].visible_pixels > 5000);
 }
 
+#[cfg(feature = "text")]
 #[test]
 fn ass_full_features_blur_rotations_clips_move_transform_karaoke_and_collisions() {
     let mut engine = make_text_engine();
@@ -840,6 +968,7 @@ Dialogue: 0,0:00:06.00,0:00:07.50,Default,,0,0,0,,Bottom line two (stacked above
     assert!(dvb_cues.iter().all(|c| c.visible_pixels > 0));
 }
 
+#[cfg(feature = "text")]
 #[test]
 fn ass_fad_uses_pgs_palette_only_optimization_vs_vobsub_and_dvb_sampled_frames() {
     let mut engine = make_text_engine();
@@ -943,6 +1072,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fad(400,400)}Smooth Fade Su
     );
 }
 
+#[cfg(feature = "text")]
 #[test]
 fn transcode_real_testfile_vobsub_idx_sub_and_mks_to_pgs() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -998,6 +1128,7 @@ fn transcode_real_testfile_vobsub_idx_sub_and_mks_to_pgs() {
     );
 }
 
+#[cfg(feature = "text")]
 #[test]
 fn transcode_pgs_to_vobsub_mks_roundtrip() {
     let mut engine = make_text_engine();
@@ -1064,6 +1195,7 @@ Into Matroska MKS
     assert!(dvb_cues.iter().all(|c| c.visible_pixels > 100));
 }
 
+#[cfg(feature = "text")]
 #[test]
 fn transcode_dvb_to_pgs_and_vobsub_roundtrip() {
     let mut engine = make_text_engine();
@@ -1125,6 +1257,7 @@ Broadcast DVB Subtitle Two
     assert!(vob_cues.iter().all(|c| c.visible_pixels > 100));
 }
 
+#[cfg(feature = "text")]
 #[test]
 fn external_tools_verify_text_rendered_pgs_vobsub_multitrack_mks_and_dvb() {
     let has_ffprobe = tool_installed("ffprobe", "-version");

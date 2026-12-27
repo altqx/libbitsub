@@ -200,6 +200,7 @@ interface TestServerBehavior {
   changeEtagAfterProbe: boolean
   delayRangeMs: number
   rangeRequests: string[]
+  abortedRangeSeen: boolean
   fullGetCount: number
   wireBytes: number
 }
@@ -212,6 +213,7 @@ function defaultBehavior(): TestServerBehavior {
     changeEtagAfterProbe: false,
     delayRangeMs: 0,
     rangeRequests: [],
+    abortedRangeSeen: false,
     fullGetCount: 0,
     wireBytes: 0
   }
@@ -321,6 +323,13 @@ beforeAll(async () => {
           const isProbe = range === 'bytes=0-0'
           if (!isProbe) {
             behavior.rangeRequests.push(range)
+            if (req.signal.aborted) {
+              behavior.abortedRangeSeen = true
+            } else {
+              req.signal.addEventListener('abort', () => {
+                behavior.abortedRangeSeen = true
+              })
+            }
             if (behavior.delayRangeMs > 0) {
               await Bun.sleep(behavior.delayRangeMs)
             }
@@ -509,8 +518,12 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
 
     await waitForCondition(() => behavior.rangeRequests.length >= 1)
     renderer.dispose()
-    await Bun.sleep(60)
+    await waitForCondition(() => behavior.abortedRangeSeen, 1000)
+    await Bun.sleep(20)
 
+    expect(behavior.abortedRangeSeen).toBe(true)
+    expect(lastDrawnPixels).toBeNull()
+    expect(renderer.getLastRenderInfo()).toBeNull()
     expect(loadError).toBeNull()
     expect(warnings.some((w) => w.code === 'RANGE_FALLBACK')).toBe(false)
     expect(behavior.fullGetCount).toBe(0)

@@ -1176,18 +1176,12 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
         return;
     }
 
-    if let Some(rest) = tag.strip_prefix("iclip(") {
-        if let Some(spec) = parse_clip_spec(extract_paren_body(rest), true) {
-            match target {
-                TagTarget::Transform(ops) => ops.push(OverrideOp::Clip(spec)),
-                TagTarget::Event(ev) => ev.clip = Some(spec),
-            }
-        }
-        return;
-    }
-
-    if let Some(rest) = tag.strip_prefix("clip(") {
-        if let Some(spec) = parse_clip_spec(extract_paren_body(rest), false) {
+    if let Some((rest, inverse)) = tag
+        .strip_prefix("iclip(")
+        .map(|r| (r, true))
+        .or_else(|| tag.strip_prefix("clip(").map(|r| (r, false)))
+    {
+        if let Some(spec) = parse_clip_spec(extract_paren_body(rest), inverse) {
             match target {
                 TagTarget::Transform(ops) => ops.push(OverrideOp::Clip(spec)),
                 TagTarget::Event(ev) => ev.clip = Some(spec),
@@ -1433,79 +1427,57 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
         return;
     }
 
-    if let Some(rest) = tag.strip_prefix("1c") {
-        if let Some(rgb) = parse_override_color(rest) {
-            target.emit_op(state, OverrideOp::PrimaryColor(rgb));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::PrimaryColor(_)));
+    const COLOR_TAGS: [(&str, fn([u8; 3]) -> OverrideOp, fn(&OverrideOp) -> bool); 5] = [
+        ("1c", OverrideOp::PrimaryColor, |o| {
+            matches!(o, OverrideOp::PrimaryColor(_))
+        }),
+        ("2c", OverrideOp::SecondaryColor, |o| {
+            matches!(o, OverrideOp::SecondaryColor(_))
+        }),
+        ("3c", OverrideOp::OutlineColor, |o| {
+            matches!(o, OverrideOp::OutlineColor(_))
+        }),
+        ("4c", OverrideOp::BackColor, |o| {
+            matches!(o, OverrideOp::BackColor(_))
+        }),
+        ("c", OverrideOp::PrimaryColor, |o| {
+            matches!(o, OverrideOp::PrimaryColor(_))
+        }),
+    ];
+    for (prefix, make_op, is_match) in COLOR_TAGS {
+        if let Some(rest) = tag.strip_prefix(prefix) {
+            if let Some(rgb) = parse_override_color(rest) {
+                target.emit_op(state, make_op(rgb));
+            } else if rest.trim().is_empty() {
+                target.clear_override(state, is_match);
+            }
+            return;
         }
-        return;
-    }
-    if let Some(rest) = tag.strip_prefix("2c") {
-        if let Some(rgb) = parse_override_color(rest) {
-            target.emit_op(state, OverrideOp::SecondaryColor(rgb));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::SecondaryColor(_)));
-        }
-        return;
-    }
-    if let Some(rest) = tag.strip_prefix("3c") {
-        if let Some(rgb) = parse_override_color(rest) {
-            target.emit_op(state, OverrideOp::OutlineColor(rgb));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::OutlineColor(_)));
-        }
-        return;
-    }
-    if let Some(rest) = tag.strip_prefix("4c") {
-        if let Some(rgb) = parse_override_color(rest) {
-            target.emit_op(state, OverrideOp::BackColor(rgb));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::BackColor(_)));
-        }
-        return;
     }
 
-    if let Some(rest) = tag.strip_prefix("1a") {
-        if let Some(a) = parse_override_alpha(rest) {
-            target.emit_op(state, OverrideOp::PrimaryAlpha(a));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::PrimaryAlpha(_)));
+    const ALPHA_TAGS: [(&str, fn(u8) -> OverrideOp, fn(&OverrideOp) -> bool); 4] = [
+        ("1a", OverrideOp::PrimaryAlpha, |o| {
+            matches!(o, OverrideOp::PrimaryAlpha(_))
+        }),
+        ("2a", OverrideOp::SecondaryAlpha, |o| {
+            matches!(o, OverrideOp::SecondaryAlpha(_))
+        }),
+        ("3a", OverrideOp::OutlineAlpha, |o| {
+            matches!(o, OverrideOp::OutlineAlpha(_))
+        }),
+        ("4a", OverrideOp::BackAlpha, |o| {
+            matches!(o, OverrideOp::BackAlpha(_))
+        }),
+    ];
+    for (prefix, make_op, is_match) in ALPHA_TAGS {
+        if let Some(rest) = tag.strip_prefix(prefix) {
+            if let Some(a) = parse_override_alpha(rest) {
+                target.emit_op(state, make_op(a));
+            } else if rest.trim().is_empty() {
+                target.clear_override(state, is_match);
+            }
+            return;
         }
-        return;
-    }
-    if let Some(rest) = tag.strip_prefix("2a") {
-        if let Some(a) = parse_override_alpha(rest) {
-            target.emit_op(state, OverrideOp::SecondaryAlpha(a));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::SecondaryAlpha(_)));
-        }
-        return;
-    }
-    if let Some(rest) = tag.strip_prefix("3a") {
-        if let Some(a) = parse_override_alpha(rest) {
-            target.emit_op(state, OverrideOp::OutlineAlpha(a));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::OutlineAlpha(_)));
-        }
-        return;
-    }
-    if let Some(rest) = tag.strip_prefix("4a") {
-        if let Some(a) = parse_override_alpha(rest) {
-            target.emit_op(state, OverrideOp::BackAlpha(a));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::BackAlpha(_)));
-        }
-        return;
-    }
-
-    if let Some(rest) = tag.strip_prefix('c') {
-        if let Some(rgb) = parse_override_color(rest) {
-            target.emit_op(state, OverrideOp::PrimaryColor(rgb));
-        } else if rest.trim().is_empty() {
-            target.clear_override(state, |o| matches!(o, OverrideOp::PrimaryColor(_)));
-        }
-        return;
     }
 
     if let Some(rest) = tag.strip_prefix("pbo") {
@@ -1526,38 +1498,6 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
         return;
     }
 
-    if let Some(rest) = tag.strip_prefix("kf").or_else(|| tag.strip_prefix('K')) {
-        if matches!(target, TagTarget::Event(_)) {
-            if let Some(cs) = parse_leading_i32(rest) {
-                let dur_ms = (cs.max(0) as u32).saturating_mul(10);
-                let start_offset_ms = state.karaoke_cursor_ms;
-                state.karaoke_cursor_ms = state.karaoke_cursor_ms.saturating_add(dur_ms);
-                state.karaoke = Some(KaraokeTiming {
-                    kind: KaraokeKind::Fill,
-                    start_offset_ms,
-                    duration_ms: dur_ms,
-                });
-            }
-        }
-        return;
-    }
-
-    if let Some(rest) = tag.strip_prefix("ko") {
-        if matches!(target, TagTarget::Event(_)) {
-            if let Some(cs) = parse_leading_i32(rest) {
-                let dur_ms = (cs.max(0) as u32).saturating_mul(10);
-                let start_offset_ms = state.karaoke_cursor_ms;
-                state.karaoke_cursor_ms = state.karaoke_cursor_ms.saturating_add(dur_ms);
-                state.karaoke = Some(KaraokeTiming {
-                    kind: KaraokeKind::Outline,
-                    start_offset_ms,
-                    duration_ms: dur_ms,
-                });
-            }
-        }
-        return;
-    }
-
     if let Some(rest) = tag.strip_prefix("kt") {
         if matches!(target, TagTarget::Event(_)) {
             if let Some(cs) = parse_leading_i32(rest) {
@@ -1567,20 +1507,28 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
         return;
     }
 
-    if let Some(rest) = tag.strip_prefix('k') {
-        if matches!(target, TagTarget::Event(_)) {
-            if let Some(cs) = parse_leading_i32(rest) {
-                let dur_ms = (cs.max(0) as u32).saturating_mul(10);
-                let start_offset_ms = state.karaoke_cursor_ms;
-                state.karaoke_cursor_ms = state.karaoke_cursor_ms.saturating_add(dur_ms);
-                state.karaoke = Some(KaraokeTiming {
-                    kind: KaraokeKind::Instant,
-                    start_offset_ms,
-                    duration_ms: dur_ms,
-                });
+    const KARAOKE_TAGS: [(&str, KaraokeKind); 4] = [
+        ("kf", KaraokeKind::Fill),
+        ("K", KaraokeKind::Fill),
+        ("ko", KaraokeKind::Outline),
+        ("k", KaraokeKind::Instant),
+    ];
+    for (prefix, kind) in KARAOKE_TAGS {
+        if let Some(rest) = tag.strip_prefix(prefix) {
+            if matches!(target, TagTarget::Event(_)) {
+                if let Some(cs) = parse_leading_i32(rest) {
+                    let dur_ms = (cs.max(0) as u32).saturating_mul(10);
+                    let start_offset_ms = state.karaoke_cursor_ms;
+                    state.karaoke_cursor_ms = state.karaoke_cursor_ms.saturating_add(dur_ms);
+                    state.karaoke = Some(KaraokeTiming {
+                        kind,
+                        start_offset_ms,
+                        duration_ms: dur_ms,
+                    });
+                }
             }
+            return;
         }
-        return;
     }
 
     if let Some(rest) = tag.strip_prefix('b') {

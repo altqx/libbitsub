@@ -83,16 +83,42 @@ pub(crate) fn palette_needs_deband(
     false
 }
 
-/// Apply debanding filter to RGBA buffer.
-///
-/// Pure function: takes immutable input, returns new buffer.
-/// Bit-exact with the reference neo_f3kdb-style cross-sampling formula.
-pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandConfig) -> Vec<u8> {
-    if !config.enabled || threshold_is_noop(config.threshold) || width == 0 || height == 0 {
+struct DebandRegion {
+    width: usize,
+    height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    full_w: usize,
+    full_h: usize,
+}
+
+struct CrossCoords {
+    orig_x: usize,
+    orig_y: usize,
+    up_y: usize,
+    dn_y: usize,
+    lt_x: usize,
+    rt_x: usize,
+}
+
+#[inline(always)]
+fn deband_core(
+    rgba: &[u8],
+    region: DebandRegion,
+    config: &DebandConfig,
+    sample_refs: impl Fn(&[u8], &[u8], CrossCoords) -> [u32; 4],
+) -> Vec<u8> {
+    if !config.enabled
+        || threshold_is_noop(config.threshold)
+        || region.width == 0
+        || region.height == 0
+        || region.full_w == 0
+        || region.full_h == 0
+    {
         return rgba.to_vec();
     }
 
-    let Some(pixel_count) = width.checked_mul(height) else {
+    let Some(pixel_count) = region.width.checked_mul(region.height) else {
         return rgba.to_vec();
     };
     let Some(expected_len) = pixel_count.checked_mul(4) else {
@@ -103,7 +129,6 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
     }
 
     let threshold = config.threshold;
-
     let rgba = &rgba[..expected_len];
     let mut output = rgba.to_vec();
 
@@ -128,20 +153,23 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
     };
     let fast_full_blend_max = full_blend_max_dif(threshold);
 
-    let seed_term = config.seed.wrapping_mul(0x9E37_79B9);
-    let w_minus_1 = width - 1;
-    let h_minus_1 = height - 1;
-    let row_bytes = width * 4;
+    let seed_term = config
+        .seed
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add((region.crop_x as u32).wrapping_mul(0x85EB_CA6B));
+    let max_fx = region.full_w - 1;
+    let max_fy = region.full_h - 1;
+    let row_bytes = region.width * 4;
 
-    for (y, (src_row, out_row)) in rgba
+    for (cy, (src_row, out_row)) in rgba
         .chunks_exact(row_bytes)
         .zip(output.chunks_exact_mut(row_bytes))
         .enumerate()
     {
-        let row_hash = seed_term.wrapping_add((y as u32).wrapping_mul(0xC2B2_AE35));
-        let mut x_hash = row_hash;
+        let orig_y = region.crop_y + cy;
+        let mut x_hash = seed_term.wrapping_add((orig_y as u32).wrapping_mul(0xC2B2_AE35));
 
-        for (x, (src_px, out_px)) in src_row
+        for (cx, (src_px, out_px)) in src_row
             .chunks_exact(4)
             .zip(out_row.chunks_exact_mut(4))
             .enumerate()
@@ -153,19 +181,21 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
                 continue;
             }
 
+            let orig_x = region.crop_x + cx;
             let ox = (mod_u16(hash & 0xFFFF, span, barrett_m) - range).max(1) as usize;
             let oy = (mod_u16(hash >> 16, span, barrett_m) - range).max(1) as usize;
 
-            let up_y = y.saturating_sub(oy);
-            let dn_y = (y + oy).min(h_minus_1);
-            let lt_x = x.saturating_sub(ox);
-            let rt_x = (x + ox).min(w_minus_1);
+            let cross = CrossCoords {
+                orig_x,
+                orig_y,
+                up_y: orig_y.saturating_sub(oy),
+                dn_y: (orig_y + oy).min(max_fy),
+                lt_x: orig_x.saturating_sub(ox),
+                rt_x: (orig_x + ox).min(max_fx),
+            };
 
             let src_u = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
-            let r0_u = read_u32_le(rgba, up_y * row_bytes + x * 4);
-            let r1_u = read_u32_le(rgba, dn_y * row_bytes + x * 4);
-            let r2_u = read_u32_le(src_row, lt_x * 4);
-            let r3_u = read_u32_le(src_row, rt_x * 4);
+            let [r0_u, r1_u, r2_u, r3_u] = sample_refs(rgba, src_row, cross);
 
             if ((r0_u ^ src_u) | (r1_u ^ src_u) | (r2_u ^ src_u) | (r3_u ^ src_u)) & 0x00FF_FFFF
                 == 0
@@ -246,6 +276,30 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
     }
 
     output
+}
+
+/// Apply debanding filter to RGBA buffer.
+///
+/// Pure function: takes immutable input, returns new buffer.
+/// Bit-exact with the reference neo_f3kdb-style cross-sampling formula.
+pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandConfig) -> Vec<u8> {
+    let region = DebandRegion {
+        width,
+        height,
+        crop_x: 0,
+        crop_y: 0,
+        full_w: width,
+        full_h: height,
+    };
+    deband_core(rgba, region, config, |rgba, src_row, c| {
+        let row_bytes = src_row.len();
+        [
+            read_u32_le(rgba, c.up_y * row_bytes + c.orig_x * 4),
+            read_u32_le(rgba, c.dn_y * row_bytes + c.orig_x * 4),
+            read_u32_le(src_row, c.lt_x * 4),
+            read_u32_le(src_row, c.rt_x * 4),
+        ]
+    })
 }
 
 #[inline(always)]
@@ -317,185 +371,34 @@ pub fn apply_deband_cropped(
     outside_color: [u8; 4],
     config: &DebandConfig,
 ) -> Vec<u8> {
-    if !config.enabled
-        || threshold_is_noop(config.threshold)
-        || crop_w == 0
-        || crop_h == 0
-        || full_w == 0
-        || full_h == 0
-    {
-        return rgba.to_vec();
-    }
-
-    let Some(pixel_count) = crop_w.checked_mul(crop_h) else {
-        return rgba.to_vec();
-    };
-    let Some(expected_len) = pixel_count.checked_mul(4) else {
-        return rgba.to_vec();
-    };
-    if rgba.len() < expected_len {
-        return rgba.to_vec();
-    }
-
-    let threshold = config.threshold;
-
-    let rgba = &rgba[..expected_len];
-    let mut output = rgba.to_vec();
-
-    let range = config.range as i32;
-    let span = range.saturating_mul(2).saturating_add(1).max(1) as u32;
-    let barrett_m: u64 = if span <= 65_536 {
-        (1u64 << 32).div_ceil(span as u64)
-    } else {
-        0
-    };
-
-    let t2 = threshold * 0.75;
-    let thresh_ceil: i32 = if threshold >= 256.0 {
-        256
-    } else {
-        threshold.ceil() as i32
-    };
-    let mid_thresh_2x_ceil: i32 = if t2 * 2.0 >= 512.0 {
-        512
-    } else {
-        (t2 * 2.0).ceil() as i32
-    };
-    let fast_full_blend_max = full_blend_max_dif(threshold);
-
-    let seed_term = config.seed.wrapping_mul(0x9E37_79B9);
-    let max_fx = full_w - 1;
-    let max_fy = full_h - 1;
-    let crop_x_end = crop_x + crop_w;
-    let crop_y_end = crop_y + crop_h;
-    let row_bytes = crop_w * 4;
+    let crop_x_end = crop_x.saturating_add(crop_w);
+    let crop_y_end = crop_y.saturating_add(crop_h);
     let outside_u = u32::from_le_bytes(outside_color);
-
-    let sample_u32 = |nx: usize, ny: usize| -> u32 {
-        if nx >= crop_x && nx < crop_x_end && ny >= crop_y && ny < crop_y_end {
-            read_u32_le(rgba, (ny - crop_y) * row_bytes + (nx - crop_x) * 4)
-        } else {
-            outside_u
-        }
+    let region = DebandRegion {
+        width: crop_w,
+        height: crop_h,
+        crop_x,
+        crop_y,
+        full_w,
+        full_h,
     };
 
-    for (cy, (src_row, out_row)) in rgba
-        .chunks_exact(row_bytes)
-        .zip(output.chunks_exact_mut(row_bytes))
-        .enumerate()
-    {
-        let orig_y = crop_y + cy;
-        let row_hash = seed_term
-            .wrapping_add((orig_y as u32).wrapping_mul(0xC2B2_AE35))
-            .wrapping_add((crop_x as u32).wrapping_mul(0x85EB_CA6B));
-        let mut x_hash = row_hash;
-
-        for (cx, (src_px, out_px)) in src_row
-            .chunks_exact(4)
-            .zip(out_row.chunks_exact_mut(4))
-            .enumerate()
-        {
-            let hash = x_hash;
-            x_hash = x_hash.wrapping_add(0x85EB_CA6B);
-
-            if src_px[3] == 0 {
-                continue;
+    deband_core(rgba, region, config, |rgba, src_row, c| {
+        let row_bytes = src_row.len();
+        let sample_u32 = |nx: usize, ny: usize| -> u32 {
+            if nx >= crop_x && nx < crop_x_end && ny >= crop_y && ny < crop_y_end {
+                read_u32_le(rgba, (ny - crop_y) * row_bytes + (nx - crop_x) * 4)
+            } else {
+                outside_u
             }
-
-            let orig_x = crop_x + cx;
-            let ox = (mod_u16(hash & 0xFFFF, span, barrett_m) - range).max(1) as usize;
-            let oy = (mod_u16(hash >> 16, span, barrett_m) - range).max(1) as usize;
-
-            let up_y = orig_y.saturating_sub(oy);
-            let dn_y = (orig_y + oy).min(max_fy);
-            let lt_x = orig_x.saturating_sub(ox);
-            let rt_x = (orig_x + ox).min(max_fx);
-
-            let src_u = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
-            let r0_u = sample_u32(orig_x, up_y);
-            let r1_u = sample_u32(orig_x, dn_y);
-            let r2_u = sample_u32(lt_x, orig_y);
-            let r3_u = sample_u32(rt_x, orig_y);
-
-            if ((r0_u ^ src_u) | (r1_u ^ src_u) | (r2_u ^ src_u) | (r3_u ^ src_u)) & 0x00FF_FFFF
-                == 0
-            {
-                continue;
-            }
-
-            let src_b = src_u.to_le_bytes();
-            let r0_b = r0_u.to_le_bytes();
-            let r1_b = r1_u.to_le_bytes();
-            let r2_b = r2_u.to_le_bytes();
-            let r3_b = r3_u.to_le_bytes();
-
-            for c in 0..3 {
-                let s = src_b[c] as i32;
-                let r0 = r0_b[c] as i32;
-                let r1 = r1_b[c] as i32;
-                let r2 = r2_b[c] as i32;
-                let r3 = r3_b[c] as i32;
-
-                let max_dif_i = (r0 - s)
-                    .abs()
-                    .max((r1 - s).abs())
-                    .max((r2 - s).abs())
-                    .max((r3 - s).abs());
-
-                if max_dif_i == 0 || max_dif_i >= thresh_ceil {
-                    continue;
-                }
-
-                let sum_v = r0 + r1;
-                let sum_h = r2 + r3;
-                let sum_all = sum_v + sum_h;
-
-                if sum_all == s * 4 {
-                    continue;
-                }
-
-                if max_dif_i <= fast_full_blend_max {
-                    out_px[c] = (sum_all >> 2) as u8;
-                    continue;
-                }
-
-                let mid_v_2x = (sum_v - s * 2).abs();
-                if mid_v_2x >= mid_thresh_2x_ceil {
-                    continue;
-                }
-                let mid_h_2x = (sum_h - s * 2).abs();
-                if mid_h_2x >= mid_thresh_2x_ceil {
-                    continue;
-                }
-
-                let s_f = s as f32;
-                let avg = (sum_all as f32) * 0.25;
-                let avg_dif = (avg - s_f).abs();
-                let max_dif = max_dif_i as f32;
-                let mid_v = (mid_v_2x as f32) * 0.5;
-                let mid_h = (mid_h_2x as f32) * 0.5;
-
-                let f1 = (3.0 * (1.0 - avg_dif / threshold)).clamp(0.0, 1.0);
-                let f2 = (3.0 * (1.0 - max_dif / threshold)).clamp(0.0, 1.0);
-                let f3 = (3.0 * (1.0 - mid_v / t2)).clamp(0.0, 1.0);
-                let f4 = (3.0 * (1.0 - mid_h / t2)).clamp(0.0, 1.0);
-
-                let prod = f1 * f2 * f3 * f4;
-                if prod <= 0.0 {
-                    continue;
-                }
-                if prod >= 1.0 {
-                    out_px[c] = (sum_all >> 2) as u8;
-                } else {
-                    let factor = prod.powf(0.1);
-                    let blended = s_f + (avg - s_f) * factor;
-                    out_px[c] = blended.clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-    }
-
-    output
+        };
+        [
+            sample_u32(c.orig_x, c.up_y),
+            sample_u32(c.orig_x, c.dn_y),
+            sample_u32(c.lt_x, c.orig_y),
+            sample_u32(c.rt_x, c.orig_y),
+        ]
+    })
 }
 
 #[cfg(test)]

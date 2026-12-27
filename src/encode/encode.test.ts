@@ -52,8 +52,19 @@ function findSystemFont(): Uint8Array | null {
     '/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf',
     '/usr/share/fonts/TTF/DejaVuSans.ttf',
     '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
     '/usr/share/fonts/liberation/LiberationSans-Regular.ttf',
-    '/usr/share/fonts/noto/NotoSans-Regular.ttf'
+    '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf',
+    '/usr/share/fonts/noto/NotoSans-Regular.ttf',
+    '/usr/share/fonts/gnu-free/FreeSans.ttf',
+    '/usr/share/fonts/truetype/freefont/FreeSans.ttf',
+    '/System/Library/Fonts/Supplemental/Arial.ttf',
+    '/System/Library/Fonts/Helvetica.ttc',
+    '/System/Library/Fonts/SFNS.ttf',
+    '/Library/Fonts/Arial.ttf',
+    'C:\\Windows\\Fonts\\arial.ttf',
+    'C:\\Windows\\Fonts\\segoeui.ttf',
+    'C:\\Windows\\Fonts\\tahoma.ttf'
   ]
   for (const path of candidates) {
     if (existsSync(path)) {
@@ -63,6 +74,8 @@ function findSystemFont(): Uint8Array | null {
   }
   return null
 }
+
+const systemFont = findSystemFont()
 
 beforeAll(async () => {
   await initEncodeWasm()
@@ -531,13 +544,12 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an7\\pos(40,40)\\bord0\\sha
     }
   })
 
-  test('SRT, WebVTT, styled ASS, and programmatic plain cues encode with loaded TTF font', async () => {
-    const font = findSystemFont()
-    if (!font) {
-      return
-    }
+  test.skipIf(!systemFont)(
+    'SRT, WebVTT, styled ASS, and programmatic plain cues encode with loaded TTF font',
+    async () => {
+      const font = systemFont!
 
-    const srt = `1
+      const srt = `1
 00:00:01,000 --> 00:00:03,000
 Hello <b>libbitsub</b>!
 
@@ -546,83 +558,124 @@ Hello <b>libbitsub</b>!
 <i>Second line</i>
 `
 
-    const vtt = `WEBVTT
+      const vtt = `WEBVTT
 
 00:00:00.500 --> 00:00:02.500
 WebVTT subtitle test
 `
 
-    const engine = new TextSubtitleEngine()
-    try {
-      const loaded = engine.addFontData(font)
-      expect(loaded).toBeGreaterThan(0)
-      expect(engine.fontCount).toBe(loaded)
+      const styledAss = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
 
-      const supFromSrt = engine.encodeTextToPgs(
-        srt,
-        'srt',
-        {
-          screenWidth: 1280,
-          screenHeight: 720,
-          defaultStyle: {
-            fontSize: 42,
-            primaryColor: '#ffffff',
-            outlineColor: '#000000',
-            outlineX: 2,
-            outlineY: 2
-          }
-        },
-        { screenWidth: 1280, screenHeight: 720 }
-      )
-      const pgsParser = new decodeWasm.PgsParser()
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Highlight,Sans,44,&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,2,20,20,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.50,Highlight,,0,0,0,,{\\an8\\i1\\c&H0080FF&}Styled ASS cue
+`
+
+      const engine = new TextSubtitleEngine()
       try {
-        expect(pgsParser.parse(supFromSrt)).toBeGreaterThanOrEqual(2)
-        const idx = pgsParser.findIndexAtTimestamp(1500)
-        expect(idx).toBeGreaterThanOrEqual(0)
-        const frame = pgsParser.renderAtIndex(idx)!
-        expect(frame.compositionCount).toBeGreaterThanOrEqual(1)
-        frame.free()
-      } finally {
-        pgsParser.free()
-      }
+        const loaded = engine.addFontData(font)
+        expect(loaded).toBeGreaterThan(0)
+        expect(engine.fontCount).toBe(loaded)
 
-      const plainMks = engine.encodePlainCuesToMks(
-        [
+        const supFromSrt = engine.encodeTextToPgs(
+          srt,
+          'srt',
           {
-            startMs: 1000,
-            endMs: 2500,
-            text: 'Programmatic cue',
-            forced: true,
-            style: { fontSize: 32, primaryColor: [255, 255, 0, 255], alignment: 2 }
-          }
-        ],
-        { screenWidth: 720, screenHeight: 480 },
-        { screenWidth: 720, screenHeight: 480, language: 'en' }
-      )
-      const mksParser = new decodeWasm.VobSubParser()
-      try {
-        mksParser.loadFromMks(plainMks)
-        expect(mksParser.count).toBe(1)
-      } finally {
-        mksParser.free()
-      }
-    } finally {
-      engine.dispose()
-    }
+            screenWidth: 1280,
+            screenHeight: 720,
+            defaultStyle: {
+              fontSize: 42,
+              primaryColor: '#ffffff',
+              outlineColor: '#000000',
+              outlineX: 2,
+              outlineY: 2
+            }
+          },
+          { screenWidth: 1280, screenHeight: 720 }
+        )
+        const pgsParser = new decodeWasm.PgsParser()
+        try {
+          expect(pgsParser.parse(supFromSrt)).toBeGreaterThanOrEqual(2)
+          const idx = pgsParser.findIndexAtTimestamp(1500)
+          expect(idx).toBeGreaterThanOrEqual(0)
+          const frame = pgsParser.renderAtIndex(idx)!
+          expect(frame.compositionCount).toBeGreaterThanOrEqual(1)
+          frame.free()
+        } finally {
+          pgsParser.free()
+        }
 
-    const dvbFromVtt = await encodeTextToDvb(vtt, {
-      format: 'vtt',
-      fonts: [font],
-      render: { screenWidth: 1280, screenHeight: 720 },
-      dvb: { screenWidth: 1280, screenHeight: 720, bitDepth: 8 }
-    })
-    const dvbParser = new decodeWasm.DvbParser()
-    try {
-      expect(dvbParser.parse(dvbFromVtt)).toBeGreaterThanOrEqual(1)
-    } finally {
-      dvbParser.free()
+        const renderedAss = engine.renderText(styledAss, 'ass', { screenWidth: 1280, screenHeight: 720 })
+        expect(renderedAss.length).toBe(1)
+        expect(renderedAss[0].startMs).toBe(1000)
+        expect(renderedAss[0].endMs).toBe(3500)
+        expect(renderedAss[0].regions.length).toBeGreaterThanOrEqual(1)
+        expect(renderedAss[0].regions[0].width).toBeGreaterThan(0)
+        expect(renderedAss[0].regions[0].height).toBeGreaterThan(0)
+
+        const vobFromAss = engine.encodeTextToVobSub(
+          styledAss,
+          'ass',
+          { screenWidth: 720, screenHeight: 480 },
+          { screenWidth: 720, screenHeight: 480, language: 'en' }
+        )
+        const assVobParser = new decodeWasm.VobSubParser()
+        try {
+          assVobParser.loadFromData(vobFromAss.idx, vobFromAss.sub)
+          expect(assVobParser.count).toBe(1)
+          const assFrame = assVobParser.renderAtIndex(0)!
+          expect(assFrame.width).toBeGreaterThan(0)
+          expect(assFrame.height).toBeGreaterThan(0)
+          assFrame.free()
+        } finally {
+          assVobParser.free()
+        }
+
+        const plainMks = engine.encodePlainCuesToMks(
+          [
+            {
+              startMs: 1000,
+              endMs: 2500,
+              text: 'Programmatic cue',
+              forced: true,
+              style: { fontSize: 32, primaryColor: [255, 255, 0, 255], alignment: 2 }
+            }
+          ],
+          { screenWidth: 720, screenHeight: 480 },
+          { screenWidth: 720, screenHeight: 480, language: 'en' }
+        )
+        const mksParser = new decodeWasm.VobSubParser()
+        try {
+          mksParser.loadFromMks(plainMks)
+          expect(mksParser.count).toBe(1)
+        } finally {
+          mksParser.free()
+        }
+      } finally {
+        engine.dispose()
+      }
+
+      const dvbFromVtt = await encodeTextToDvb(vtt, {
+        format: 'vtt',
+        fonts: [font],
+        render: { screenWidth: 1280, screenHeight: 720 },
+        dvb: { screenWidth: 1280, screenHeight: 720, bitDepth: 8 }
+      })
+      const dvbParser = new decodeWasm.DvbParser()
+      try {
+        expect(dvbParser.parse(dvbFromVtt)).toBeGreaterThanOrEqual(1)
+      } finally {
+        dvbParser.free()
+      }
     }
-  })
+  )
 })
 
 describe('Cross-format transcoding (transcodeSubtitles)', () => {
@@ -664,20 +717,26 @@ describe('Cross-format transcoding (transcodeSubtitles)', () => {
         p.free()
       }
     }
-    const verifyVob = (v: { idx: string; sub: Uint8Array }) => {
+    const verifyVob = (v: { idx: string; sub: Uint8Array }, expectedLanguage?: string) => {
       const p = new decodeWasm.VobSubParser()
       try {
         p.loadFromData(v.idx, v.sub)
         expect(p.count).toBe(1)
+        if (expectedLanguage !== undefined) {
+          expect(p.language).toBe(expectedLanguage)
+        }
       } finally {
         p.free()
       }
     }
-    const verifyMks = (bytes: Uint8Array) => {
+    const verifyMks = (bytes: Uint8Array, expectedLanguage?: string) => {
       const p = new decodeWasm.VobSubParser()
       try {
         p.loadFromMks(bytes)
         expect(p.count).toBe(1)
+        if (expectedLanguage !== undefined) {
+          expect(p.language).toBe(expectedLanguage)
+        }
       } finally {
         p.free()
       }
@@ -692,18 +751,18 @@ describe('Cross-format transcoding (transcodeSubtitles)', () => {
       }
     }
 
-    verifyVob(pgsToVob)
-    verifyMks(pgsToMks)
+    verifyVob(pgsToVob, 'en')
+    verifyMks(pgsToMks, 'eng')
     verifyDvb(pgsToDvb)
     verifyPgs(vobToPgs)
-    verifyMks(vobToMks)
+    verifyMks(vobToMks, 'fre')
     verifyDvb(vobToDvb)
     verifyPgs(mksToPgs)
-    verifyVob(mksToVob)
+    verifyVob(mksToVob, 'de')
     verifyDvb(mksToDvb)
     verifyPgs(dvbToPgs)
-    verifyVob(dvbToVob)
-    verifyMks(dvbToMks)
+    verifyVob(dvbToVob, 'en')
+    verifyMks(dvbToMks, 'eng')
 
     const fakeImageData = {
       width: 24,

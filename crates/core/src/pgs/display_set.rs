@@ -59,6 +59,81 @@ fn parse_segment_header(
     }
 }
 
+struct SegmentTarget<'a> {
+    pts: &'a mut u32,
+    dts: Option<&'a mut u32>,
+    composition: &'a mut Option<PresentationCompositionSegment>,
+    palettes: &'a mut Vec<PaletteDefinitionSegment>,
+    windows: Option<&'a mut Vec<WindowDefinitionSegment>>,
+}
+
+#[inline]
+fn feed_segment_common(
+    buf: &[u8],
+    base_offset: usize,
+    include_header: bool,
+    mut target: SegmentTarget<'_>,
+    on_object: impl FnOnce(usize, usize),
+) -> SegmentFeedAttempt {
+    let slice = &buf[base_offset..];
+    let (pts, dts, segment_type, header_len, segment_size) =
+        match parse_segment_header(slice, include_header) {
+            Ok(parsed) => parsed,
+            Err(attempt) => return attempt,
+        };
+
+    if include_header && *target.pts == 0 {
+        *target.pts = pts;
+        if let Some(target_dts) = target.dts.as_deref_mut() {
+            *target_dts = dts;
+        }
+    }
+
+    let payload_start = base_offset + header_len;
+    let total = header_len + segment_size;
+
+    match SegmentType::try_from(segment_type) {
+        Ok(SegmentType::PaletteDefinition) => {
+            let mut reader =
+                BigEndianReader::new(&buf[payload_start..payload_start + segment_size]);
+            if let Some(palette) = PaletteDefinitionSegment::parse(&mut reader, segment_size) {
+                target.palettes.push(palette);
+            }
+        }
+        Ok(SegmentType::ObjectDefinition) => {
+            on_object(payload_start, segment_size);
+        }
+        Ok(SegmentType::PresentationComposition) => {
+            let mut reader =
+                BigEndianReader::new(&buf[payload_start..payload_start + segment_size]);
+            if let Some(composition) =
+                PresentationCompositionSegment::parse(&mut reader, segment_size)
+            {
+                *target.pts = pts;
+                if let Some(target_dts) = target.dts {
+                    *target_dts = dts;
+                }
+                *target.composition = Some(composition);
+            }
+        }
+        Ok(SegmentType::WindowDefinition) => {
+            if let Some(windows) = target.windows {
+                let mut reader =
+                    BigEndianReader::new(&buf[payload_start..payload_start + segment_size]);
+                if let Some(window) = WindowDefinitionSegment::parse(&mut reader, segment_size) {
+                    windows.push(window);
+                }
+            }
+        }
+        Ok(SegmentType::End) => {
+            return SegmentFeedAttempt::End(total);
+        }
+        Err(_) => {}
+    }
+
+    SegmentFeedAttempt::Segment(total)
+}
+
 /// A display set contains all segments for a single subtitle update.
 #[derive(Debug, Clone)]
 pub struct DisplaySet {
@@ -102,59 +177,26 @@ impl DisplaySet {
 
     /// Parse and absorb a single complete PGS segment from the front of `data`.
     pub fn feed_segment(&mut self, data: &[u8], include_header: bool) -> SegmentFeedAttempt {
-        let (pts, dts, segment_type, header_len, segment_size) =
-            match parse_segment_header(data, include_header) {
-                Ok(parsed) => parsed,
-                Err(attempt) => return attempt,
-            };
-
-        if include_header && self.pts == 0 {
-            self.pts = pts;
-            self.dts = dts;
-        }
-
-        let total = header_len + segment_size;
-        let payload = &data[header_len..total];
-        let mut segment_reader = BigEndianReader::new(payload);
-
-        match SegmentType::try_from(segment_type) {
-            Ok(SegmentType::PaletteDefinition) => {
-                if let Some(palette) =
-                    PaletteDefinitionSegment::parse(&mut segment_reader, segment_size)
-                {
-                    self.palettes.push(palette);
+        let objects = &mut self.objects;
+        feed_segment_common(
+            data,
+            0,
+            include_header,
+            SegmentTarget {
+                pts: &mut self.pts,
+                dts: Some(&mut self.dts),
+                composition: &mut self.composition,
+                palettes: &mut self.palettes,
+                windows: Some(&mut self.windows),
+            },
+            |payload_start, segment_size| {
+                let mut reader =
+                    BigEndianReader::new(&data[payload_start..payload_start + segment_size]);
+                if let Some(object) = ObjectDefinitionSegment::parse(&mut reader, segment_size) {
+                    objects.push(object);
                 }
-            }
-            Ok(SegmentType::ObjectDefinition) => {
-                if let Some(object) =
-                    ObjectDefinitionSegment::parse(&mut segment_reader, segment_size)
-                {
-                    self.objects.push(object);
-                }
-            }
-            Ok(SegmentType::PresentationComposition) => {
-                if let Some(composition) =
-                    PresentationCompositionSegment::parse(&mut segment_reader, segment_size)
-                {
-                    self.pts = pts;
-                    self.dts = dts;
-                    self.composition = Some(composition);
-                }
-            }
-            Ok(SegmentType::WindowDefinition) => {
-                if let Some(window) =
-                    WindowDefinitionSegment::parse(&mut segment_reader, segment_size)
-                {
-                    self.windows.push(window);
-                }
-            }
-            Ok(SegmentType::End) => {
-                return SegmentFeedAttempt::End(total);
-            }
-            Err(_) => {}
-        }
-
-        SegmentFeedAttempt::Segment(total)
+            },
+        )
     }
 
     pub fn try_parse(data: &[u8], include_header: bool) -> DisplaySetParseAttempt {
@@ -238,56 +280,28 @@ impl IndexedDisplaySet {
         include_header: bool,
         zero_copy: bool,
     ) -> SegmentFeedAttempt {
-        let slice = &buf[base_offset..];
-        let (pts, _, segment_type, header_len, segment_size) =
-            match parse_segment_header(slice, include_header) {
-                Ok(parsed) => parsed,
-                Err(attempt) => return attempt,
-            };
-
-        if include_header && self.pts == 0 {
-            self.pts = pts;
-        }
-
-        let payload_start = base_offset + header_len;
-        let total = header_len + segment_size;
-
-        match SegmentType::try_from(segment_type) {
-            Ok(SegmentType::PaletteDefinition) => {
-                let mut segment_reader =
-                    BigEndianReader::new(&buf[payload_start..payload_start + segment_size]);
-                if let Some(palette) =
-                    PaletteDefinitionSegment::parse(&mut segment_reader, segment_size)
-                {
-                    self.palettes.push(palette);
-                }
-            }
-            Ok(SegmentType::ObjectDefinition) => {
+        let objects = &mut self.objects;
+        feed_segment_common(
+            buf,
+            base_offset,
+            include_header,
+            SegmentTarget {
+                pts: &mut self.pts,
+                dts: None,
+                composition: &mut self.composition,
+                palettes: &mut self.palettes,
+                windows: None,
+            },
+            |payload_start, segment_size| {
                 if let Some(object) = IndexedObjectSegment::parse_from_buffer(
                     buf,
                     payload_start,
                     segment_size,
                     zero_copy,
                 ) {
-                    self.objects.push(object);
+                    objects.push(object);
                 }
-            }
-            Ok(SegmentType::PresentationComposition) => {
-                let mut segment_reader =
-                    BigEndianReader::new(&buf[payload_start..payload_start + segment_size]);
-                if let Some(composition) =
-                    PresentationCompositionSegment::parse(&mut segment_reader, segment_size)
-                {
-                    self.pts = pts;
-                    self.composition = Some(composition);
-                }
-            }
-            Ok(SegmentType::End) => {
-                return SegmentFeedAttempt::End(total);
-            }
-            Ok(SegmentType::WindowDefinition) | Err(_) => {}
-        }
-
-        SegmentFeedAttempt::Segment(total)
+            },
+        )
     }
 }
