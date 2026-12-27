@@ -273,7 +273,7 @@ export interface WasmSubtitleHandle<TFrame> {
 
 export abstract class BaseSubtitleParser<THandle extends WasmSubtitleHandle<TFrame>, TFrame> {
   protected timestamps: Float64Array = new Float64Array(0)
-  protected cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
+  protected cueMetadataCache: Map<number, SubtitleCueMetadata | null> = new Map()
   private frameCache = new ParserFrameCache()
   private lastTimestampInterval: CachedTimestampInterval | null = null
   private lastCachedRenderIssue: string | null | undefined = undefined
