@@ -395,7 +395,7 @@ impl DvbEncoder {
         // Sort regions by ascending y (ETSI EN 300 743 Clause 7.2.2), then ascending x.
         active.sort_by_key(|r| (r.y, r.x));
 
-        let mut prepared = Vec::with_capacity(active.len());
+        let mut prepared: Vec<PreparedRegion> = Vec::with_capacity(active.len());
         let mut total_pixels = 0usize;
 
         for (idx, region) in active.iter().enumerate() {
@@ -403,40 +403,22 @@ impl DvbEncoder {
             let mut pad_top = false;
 
             if self.options.even_height && (region.height & 1) == 1 {
+                let overlaps_any = |x: u16, y: u16, w: u16, h: u16| -> bool {
+                    prepared.iter().any(|other| {
+                        rect_overlaps(x, y, w, h, other.x, other.y, other.width, other.height)
+                    }) || active[idx + 1..].iter().any(|other| {
+                        rect_overlaps(x, y, w, h, other.x, other.y, other.width, other.height)
+                    })
+                };
                 let can_pad_bottom = (region.y as u32 + region.height as u32)
                     < self.options.screen_height as u32
-                    && !active.iter().enumerate().any(|(j, other)| {
-                        j != idx
-                            && rect_overlaps(
-                                region.x,
-                                region.y,
-                                region.width,
-                                region.height + 1,
-                                other.x,
-                                other.y,
-                                other.width,
-                                other.height,
-                            )
-                    });
+                    && !overlaps_any(region.x, region.y, region.width, region.height + 1);
                 if can_pad_bottom {
                     pad_bottom = true;
-                } else if region.y > 0 {
-                    let can_pad_top = !active.iter().enumerate().any(|(j, other)| {
-                        j != idx
-                            && rect_overlaps(
-                                region.x,
-                                region.y - 1,
-                                region.width,
-                                region.height + 1,
-                                other.x,
-                                other.y,
-                                other.width,
-                                other.height,
-                            )
-                    });
-                    if can_pad_top {
-                        pad_top = true;
-                    }
+                } else if region.y > 0
+                    && !overlaps_any(region.x, region.y - 1, region.width, region.height + 1)
+                {
+                    pad_top = true;
                 }
             }
 
@@ -574,13 +556,14 @@ impl DvbEncoder {
             let mut object_refs = Vec::with_capacity(strips.len());
             for strip in strips {
                 let obj_id = next_object_id;
-                next_object_id = next_object_id.checked_add(1).ok_or_else(|| {
-                    EncodeError::PayloadTooLarge {
-                        format: "DVB-SUB",
-                        size: u16::MAX as usize + 1,
-                        limit: u16::MAX as usize,
-                    }
-                })?;
+                next_object_id =
+                    next_object_id
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError::PayloadTooLarge {
+                            format: "DVB-SUB",
+                            size: u16::MAX as usize + 1,
+                            limit: u16::MAX as usize,
+                        })?;
 
                 object_refs.push((obj_id, 0u16, strip.y_offset));
                 ods_segments.push(encode_ods_segment(
@@ -670,13 +653,12 @@ impl DvbEncoder {
                     ))
                 })?;
                 let payload = wrap_pes_data_field(segments);
-                let payload_len = u32::try_from(payload.len()).map_err(|_| {
-                    EncodeError::PayloadTooLarge {
+                let payload_len =
+                    u32::try_from(payload.len()).map_err(|_| EncodeError::PayloadTooLarge {
                         format: "DVB-SUB DV",
                         size: payload.len(),
                         limit: u32::MAX as usize,
-                    }
-                })?;
+                    })?;
                 out.extend_from_slice(&crate::dvb::DV_MAGIC);
                 out.extend_from_slice(&pts_u32.to_be_bytes());
                 out.extend_from_slice(&payload_len.to_be_bytes());
@@ -966,7 +948,11 @@ fn encode_ods_segment(
         body.push(0x00);
     }
 
-    debug_assert_eq!(body.len() % 2, 0, "ETSI Table 19 ODS segment_length must be even");
+    debug_assert_eq!(
+        body.len() % 2,
+        0,
+        "ETSI Table 19 ODS segment_length must be even"
+    );
     wrap_segment(OBJECT_DATA, page_id, &body)
 }
 
@@ -1393,7 +1379,11 @@ mod tests {
 
     fn assert_rgba_close(actual: &[u8], expected: &[u8], max_delta: u8) {
         assert_eq!(actual.len(), expected.len());
-        for (i, (a, e)) in actual.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate() {
+        for (i, (a, e)) in actual
+            .chunks_exact(4)
+            .zip(expected.chunks_exact(4))
+            .enumerate()
+        {
             if e[3] == 0 {
                 assert_eq!(a[3], 0, "pixel {i} expected transparent, got {a:?}");
                 continue;
@@ -1410,7 +1400,12 @@ mod tests {
 
     #[test]
     fn round_trip_2bit_4bit_8bit_pes_and_dv() {
-        let pal_2bit = [[0, 0, 0, 0], [255, 255, 255, 255], [255, 0, 0, 255], [0, 0, 255, 255]];
+        let pal_2bit = [
+            [0, 0, 0, 0],
+            [255, 255, 255, 255],
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+        ];
         let pal_4bit = [
             [0, 0, 0, 0],
             [255, 255, 255, 255],
@@ -1459,7 +1454,10 @@ mod tests {
                 };
 
                 let bytes = encode_dvb(&[cue], opts).expect("encode_dvb");
-                assert!(looks_like_dvb(&bytes), "{label} {framing:?} should be detected as DVB");
+                assert!(
+                    looks_like_dvb(&bytes),
+                    "{label} {framing:?} should be detected as DVB"
+                );
 
                 let mut parser = DvbParser::new();
                 let count = parser.parse(&bytes);
@@ -1468,7 +1466,10 @@ mod tests {
                 assert_eq!(parser.screen_height(), 1080);
                 assert_eq!(parser.get_cue_start_time(0), 1000.0);
                 assert_eq!(parser.get_cue_end_time(0), 3500.0);
-                assert!(parser.render_at_index(1).is_none(), "second DS must clear screen");
+                assert!(
+                    parser.render_at_index(1).is_none(),
+                    "second DS must clear screen"
+                );
 
                 let frame = parser.render_at_index(0).expect("visible frame");
                 assert_eq!(frame.compositions.len(), 1);
@@ -1482,7 +1483,11 @@ mod tests {
     #[test]
     fn sd_omits_dds_and_hd_auto_emits_dds() {
         let rgba = solid_rgba(20, 8, [255, 255, 255, 255]);
-        let cue = EncodeCue::new(500, 2_000, vec![EncodeRegion::from_rgba(40, 80, 20, 8, rgba)]);
+        let cue = EncodeCue::new(
+            500,
+            2_000,
+            vec![EncodeRegion::from_rgba(40, 80, 20, 8, rgba)],
+        );
 
         let sd_opts = DvbEncodeOptions {
             screen_width: 720,
@@ -1532,7 +1537,10 @@ mod tests {
 
         let hd_bytes = encode_dvb(&[cue], hd_opts).unwrap();
         parser.parse(&hd_bytes);
-        assert_eq!((parser.screen_width(), parser.screen_height()), (1920, 1080));
+        assert_eq!(
+            (parser.screen_width(), parser.screen_height()),
+            (1920, 1080)
+        );
     }
 
     #[test]
@@ -1553,7 +1561,11 @@ mod tests {
             }
         }
 
-        let cue = EncodeCue::new(1_000, 3_000, vec![EncodeRegion::from_rgba(10, 20, w, h, rgba)]);
+        let cue = EncodeCue::new(
+            1_000,
+            3_000,
+            vec![EncodeRegion::from_rgba(10, 20, w, h, rgba)],
+        );
         let bytes = encode_dvb(&[cue], DvbEncodeOptions::default()).unwrap();
 
         let mut parser = DvbParser::new();
@@ -1572,7 +1584,10 @@ mod tests {
                     assert_eq!(px[3], 255);
                     assert!(px[0] >= 230 && px[1] >= 230 && px[2] >= 230);
                 } else {
-                    assert_eq!(px[3], 0, "transparent pixel at ({x},{y}) must stay transparent");
+                    assert_eq!(
+                        px[3], 0,
+                        "transparent pixel at ({x},{y}) must stay transparent"
+                    );
                 }
             }
         }
@@ -1607,15 +1622,20 @@ mod tests {
             )],
         );
 
-        let pkts =
-            encode_dvb_raw_packets(&[cue1.clone(), cue2.clone(), cue3.clone()], DvbEncodeOptions::default())
-                .unwrap();
+        let pkts = encode_dvb_raw_packets(
+            &[cue1.clone(), cue2.clone(), cue3.clone()],
+            DvbEncodeOptions::default(),
+        )
+        .unwrap();
         let pts_list: Vec<u32> = pkts.iter().map(|p| p.pts_ms).collect();
         assert_eq!(pts_list, vec![1_000, 3_000, 5_500, 7_000, 9_000]);
 
         let raw_segs = pkts[0].segments_only();
         assert_eq!(raw_segs[0], SYNC_BYTE);
-        assert_eq!(raw_segs[raw_segs.len() - 6..], [SYNC_BYTE, END_OF_DISPLAY_SET, 0, 1, 0, 0]);
+        assert_eq!(
+            raw_segs[raw_segs.len() - 6..],
+            [SYNC_BYTE, END_OF_DISPLAY_SET, 0, 1, 0, 0]
+        );
 
         let bytes = encode_dvb(&[cue1, cue2, cue3], DvbEncodeOptions::default()).unwrap();
         let mut parser = DvbParser::new();
@@ -1647,12 +1667,24 @@ mod tests {
         let cue1 = EncodeCue::new(
             1_000,
             2_500,
-            vec![EncodeRegion::from_rgba(50, 100, 16, 4, solid_rgba(16, 4, [255, 0, 0, 255]))],
+            vec![EncodeRegion::from_rgba(
+                50,
+                100,
+                16,
+                4,
+                solid_rgba(16, 4, [255, 0, 0, 255]),
+            )],
         );
         let cue2 = EncodeCue::new(
             4_000,
             6_000,
-            vec![EncodeRegion::from_rgba(80, 200, 16, 4, solid_rgba(16, 4, [0, 255, 0, 255]))],
+            vec![EncodeRegion::from_rgba(
+                80,
+                200,
+                16,
+                4,
+                solid_rgba(16, 4, [0, 255, 0, 255]),
+            )],
         );
 
         let chunk1 = enc.encode_cue_bytes(&cue1).unwrap();
@@ -1700,7 +1732,9 @@ mod tests {
 
     #[test]
     fn all_rle_run_lengths_round_trip_exact() {
-        let run_lengths = [1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 24, 25, 27, 28, 29, 127, 128, 280, 284, 300];
+        let run_lengths = [
+            1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 24, 25, 27, 28, 29, 127, 128, 280, 284, 300,
+        ];
         let mut row0 = Vec::new();
         let mut row1 = Vec::new();
         for (i, &len) in run_lengths.iter().enumerate() {
@@ -1751,10 +1785,26 @@ mod tests {
                 },
             );
 
-            assert_eq!(&region[0..width], row0.as_slice(), "{bit_depth:?} row 0 mismatch");
-            assert_eq!(&region[width..2 * width], row1.as_slice(), "{bit_depth:?} row 1 mismatch");
-            assert_eq!(&region[2 * width..3 * width], row1.as_slice(), "{bit_depth:?} row 2 mismatch");
-            assert_eq!(&region[3 * width..4 * width], row0.as_slice(), "{bit_depth:?} row 3 mismatch");
+            assert_eq!(
+                &region[0..width],
+                row0.as_slice(),
+                "{bit_depth:?} row 0 mismatch"
+            );
+            assert_eq!(
+                &region[width..2 * width],
+                row1.as_slice(),
+                "{bit_depth:?} row 1 mismatch"
+            );
+            assert_eq!(
+                &region[2 * width..3 * width],
+                row1.as_slice(),
+                "{bit_depth:?} row 2 mismatch"
+            );
+            assert_eq!(
+                &region[3 * width..4 * width],
+                row0.as_slice(),
+                "{bit_depth:?} row 3 mismatch"
+            );
         }
     }
 
@@ -1777,7 +1827,14 @@ mod tests {
         let cue = EncodeCue::new(
             2_000,
             5_000,
-            vec![EncodeRegion::from_indexed(10, 20, w, h, indices.clone(), palette)],
+            vec![EncodeRegion::from_indexed(
+                10,
+                20,
+                w,
+                h,
+                indices.clone(),
+                palette,
+            )],
         );
         let opts = DvbEncodeOptions {
             screen_width: 1920,
@@ -1793,13 +1850,19 @@ mod tests {
             .windows(4)
             .filter(|w| *w == [0x00, 0x00, 0x01, 0xBD])
             .count();
-        assert!(pes_count >= 3, "expected multi-PES split, got only {pes_count} PES packets");
+        assert!(
+            pes_count >= 3,
+            "expected multi-PES split, got only {pes_count} PES packets"
+        );
 
         let mut parser = DvbParser::new();
         assert_eq!(parser.parse(&bytes), 2);
         let frame = parser.render_at_index(0).expect("split frame");
         assert_eq!(frame.compositions.len(), 1);
-        assert_eq!((frame.compositions[0].width, frame.compositions[0].height), (w, h));
+        assert_eq!(
+            (frame.compositions[0].width, frame.compositions[0].height),
+            (w, h)
+        );
     }
 
     #[test]
@@ -1816,7 +1879,13 @@ mod tests {
         let cue = EncodeCue::new(
             1_000,
             2_000,
-            vec![EncodeRegion::from_rgba(0, 0, 8, 4, solid_rgba(8, 4, [255, 255, 255, 255]))],
+            vec![EncodeRegion::from_rgba(
+                0,
+                0,
+                8,
+                4,
+                solid_rgba(8, 4, [255, 255, 255, 255]),
+            )],
         );
         let raw = encode_dvb(
             &[cue],
@@ -1874,12 +1943,24 @@ mod tests {
         let c1 = EncodeCue::new(
             1_000,
             4_000,
-            vec![EncodeRegion::from_rgba(10, 10, 8, 4, solid_rgba(8, 4, [255, 0, 0, 255]))],
+            vec![EncodeRegion::from_rgba(
+                10,
+                10,
+                8,
+                4,
+                solid_rgba(8, 4, [255, 0, 0, 255]),
+            )],
         );
         let c2 = EncodeCue::new(
             2_500,
             5_000,
-            vec![EncodeRegion::from_rgba(10, 80, 8, 4, solid_rgba(8, 4, [0, 255, 0, 255]))],
+            vec![EncodeRegion::from_rgba(
+                10,
+                80,
+                8,
+                4,
+                solid_rgba(8, 4, [0, 255, 0, 255]),
+            )],
         );
         assert!(matches!(
             encode_dvb(
@@ -1937,7 +2018,10 @@ mod tests {
             let mut off = 2usize;
             while off < cds.data.len() {
                 let flags = cds.data[off + 1];
-                assert_eq!(flags, expected_flag, "CDS entry flags must set exactly one depth bit + full_range=1");
+                assert_eq!(
+                    flags, expected_flag,
+                    "CDS entry flags must set exactly one depth bit + full_range=1"
+                );
                 off += 6;
             }
             for ods in segs.iter().filter(|s| s.segment_type == OBJECT_DATA) {
@@ -1980,30 +2064,34 @@ mod tests {
         let mut ts = Vec::new();
 
         let pat = [
-            0x00,
-            0xB0, 0x0D,
-            0x00, 0x01,
-            0xC1,
-            0x00, 0x00,
-            0x00, 0x01,
-            0xE1, 0x00,
+            0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00,
         ];
         push_psi_packet(&mut ts, 0x0000, &pat);
 
         let subtitling_type = if is_hd { 0x14u8 } else { 0x10u8 };
         let mut pmt = vec![
             0x02,
-            0xB0, 0x1C,
-            0x00, 0x01,
+            0xB0,
+            0x1C,
+            0x00,
+            0x01,
             0xC1,
-            0x00, 0x00,
-            0xE1, 0x01,
-            0xF0, 0x00,
+            0x00,
+            0x00,
+            0xE1,
+            0x01,
+            0xF0,
+            0x00,
             0x06,
-            0xE1, 0x01,
-            0xF0, 0x0A,
-            0x59, 0x08,
-            b'e', b'n', b'g',
+            0xE1,
+            0x01,
+            0xF0,
+            0x0A,
+            0x59,
+            0x08,
+            b'e',
+            b'n',
+            b'g',
             subtitling_type,
         ];
         pmt.extend_from_slice(&page_id.to_be_bytes());
@@ -2132,13 +2220,7 @@ mod tests {
             );
 
             let decode = Command::new("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-err_detect",
-                    "explode",
-                    "-i",
-                ])
+                .args(["-v", "error", "-err_detect", "explode", "-i"])
                 .arg(&tmp_path)
                 .args([
                     "-filter_complex",
@@ -2207,6 +2289,59 @@ mod tests {
             }
             bw.flush_zero_pad();
             assert_eq!(fast, ref_write(&ops), "BitWriter mismatch at step {step}");
+        }
+    }
+
+    #[test]
+    fn even_height_padding_checks_already_padded_regions_no_overlap() {
+        let opts = DvbEncodeOptions {
+            screen_width: 100,
+            screen_height: 100,
+            even_height: true,
+            ..Default::default()
+        };
+        let enc = DvbEncoder::new(opts).unwrap();
+
+        let cue_bottom = EncodeCue::new(
+            0,
+            1000,
+            vec![
+                EncodeRegion::from_rgba(0, 93, 20, 3, vec![255; 20 * 3 * 4]),
+                EncodeRegion::from_rgba(0, 97, 20, 3, vec![255; 20 * 3 * 4]),
+            ],
+        );
+        let prepared_bottom = enc.prepare_cue_regions(&cue_bottom).unwrap();
+        assert_eq!(prepared_bottom.len(), 2);
+        assert_eq!((prepared_bottom[0].y, prepared_bottom[0].height), (93, 4));
+        assert_eq!((prepared_bottom[1].y, prepared_bottom[1].height), (97, 3));
+        assert!(!rect_overlaps(
+            prepared_bottom[0].x,
+            prepared_bottom[0].y,
+            prepared_bottom[0].width,
+            prepared_bottom[0].height,
+            prepared_bottom[1].x,
+            prepared_bottom[1].y,
+            prepared_bottom[1].width,
+            prepared_bottom[1].height,
+        ));
+
+        let cue_mid = EncodeCue::new(
+            0,
+            1000,
+            vec![
+                EncodeRegion::from_rgba(0, 10, 20, 3, vec![255; 20 * 3 * 4]),
+                EncodeRegion::from_rgba(0, 14, 20, 3, vec![255; 20 * 3 * 4]),
+                EncodeRegion::from_rgba(0, 17, 20, 4, vec![255; 20 * 4 * 4]),
+            ],
+        );
+        let prepared_mid = enc.prepare_cue_regions(&cue_mid).unwrap();
+        assert_eq!(prepared_mid.len(), 3);
+        for (i, a) in prepared_mid.iter().enumerate() {
+            for b in &prepared_mid[i + 1..] {
+                assert!(!rect_overlaps(
+                    a.x, a.y, a.width, a.height, b.x, b.y, b.width, b.height
+                ));
+            }
         }
     }
 }

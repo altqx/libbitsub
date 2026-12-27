@@ -94,15 +94,45 @@ fn decode_text_format(code: u8) -> Result<Option<core::TextFormat>, JsValue> {
     }
 }
 
-fn decode_border_style(code: u8) -> Result<core::BorderStyle, JsValue> {
+fn decode_border_style_str(code: u8) -> Result<core::BorderStyle, String> {
     match code {
         1 => Ok(core::BorderStyle::OutlineAndShadow),
         3 => Ok(core::BorderStyle::OpaqueBox),
         4 => Ok(core::BorderStyle::OpaqueBoxNoShadow),
-        _ => Err(err_js(format!(
+        _ => Err(format!(
             "invalid border style code: {code} (expected 1, 3, or 4)"
-        ))),
+        )),
     }
+}
+
+fn decode_border_style(code: u8) -> Result<core::BorderStyle, JsValue> {
+    decode_border_style_str(code).map_err(err_js)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_style_layout(
+    st: &mut core::TextStyle,
+    alignment: u8,
+    margin_l: f32,
+    margin_r: f32,
+    margin_v: f32,
+    border_style_code: u8,
+    outline_x: f32,
+    outline_y: f32,
+    shadow_x: f32,
+    shadow_y: f32,
+) -> Result<(), String> {
+    let border_style = decode_border_style_str(border_style_code)?;
+    st.alignment = alignment.clamp(1, 9);
+    st.margin_l = margin_l;
+    st.margin_r = margin_r;
+    st.margin_v = margin_v;
+    st.border_style = border_style;
+    st.outline_x = outline_x;
+    st.outline_y = outline_y;
+    st.shadow_x = shadow_x;
+    st.shadow_y = shadow_y;
+    Ok(())
 }
 
 fn decode_rgba_u32(packed: u32) -> core::AssColor {
@@ -1240,17 +1270,19 @@ impl WasmTextSubtitleEngine {
         shadow_x: f32,
         shadow_y: f32,
     ) -> Result<(), JsValue> {
-        let st = &mut self.render_options.default_style;
-        st.alignment = alignment.clamp(1, 9);
-        st.margin_l = margin_l;
-        st.margin_r = margin_r;
-        st.margin_v = margin_v;
-        st.border_style = decode_border_style(border_style_code)?;
-        st.outline_x = outline_x;
-        st.outline_y = outline_y;
-        st.shadow_x = shadow_x;
-        st.shadow_y = shadow_y;
-        Ok(())
+        apply_style_layout(
+            &mut self.render_options.default_style,
+            alignment,
+            margin_l,
+            margin_r,
+            margin_v,
+            border_style_code,
+            outline_x,
+            outline_y,
+            shadow_x,
+            shadow_y,
+        )
+        .map_err(err_js)
     }
 
     #[wasm_bindgen(js_name = setDefaultStyleTransform)]
@@ -2340,6 +2372,59 @@ mod tests {
         assert_eq!(
             decode_rgba_u32(0x1122_3344),
             core::AssColor::rgba(0x11, 0x22, 0x33, 0x44)
+        );
+    }
+
+    #[test]
+    fn apply_style_layout_does_not_mutate_on_invalid_border_style() {
+        let mut engine = WasmTextSubtitleEngine::new();
+        let before = engine.render_options.default_style.clone();
+
+        let err = apply_style_layout(
+            &mut engine.render_options.default_style,
+            8,
+            40.0,
+            50.0,
+            60.0,
+            2,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+        );
+        assert!(err.is_err());
+
+        let after = &engine.render_options.default_style;
+        assert_eq!(after.alignment, before.alignment);
+        assert_eq!(after.margin_l, before.margin_l);
+        assert_eq!(after.margin_r, before.margin_r);
+        assert_eq!(after.margin_v, before.margin_v);
+        assert_eq!(after.border_style, before.border_style);
+        assert_eq!(after.outline_x, before.outline_x);
+        assert_eq!(after.outline_y, before.outline_y);
+        assert_eq!(after.shadow_x, before.shadow_x);
+        assert_eq!(after.shadow_y, before.shadow_y);
+
+        assert!(
+            apply_style_layout(
+                &mut engine.render_options.default_style,
+                8,
+                40.0,
+                50.0,
+                60.0,
+                3,
+                3.0,
+                4.0,
+                5.0,
+                6.0,
+            )
+            .is_ok()
+        );
+        assert_eq!(engine.render_options.default_style.alignment, 8);
+        assert_eq!(engine.render_options.default_style.margin_l, 40.0);
+        assert_eq!(
+            engine.render_options.default_style.border_style,
+            core::BorderStyle::OpaqueBox
         );
     }
 }

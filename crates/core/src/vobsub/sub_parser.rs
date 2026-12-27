@@ -149,7 +149,9 @@ pub(crate) fn scan_subtitle_packet_checked(
         return (None, start_offset, true);
     }
 
-    let max_scan = start_offset.saturating_add(MAX_CUE_SCAN_BYTES).min(data_len);
+    let max_scan = start_offset
+        .saturating_add(MAX_CUE_SCAN_BYTES)
+        .min(data_len);
 
     let mut pts: u32 = 0;
     let mut data_chunks: Vec<(usize, usize)> = Vec::new();
@@ -255,9 +257,8 @@ pub(crate) fn scan_subtitle_packet_checked(
                 if expected_size > 0 && collected_size >= expected_size {
                     break;
                 }
-
-                continue;
             }
+            continue;
         }
 
         if stream_id == 0xBE {
@@ -370,7 +371,9 @@ pub(crate) fn scan_subtitle_duration(
 ) -> Option<u32> {
     let mut offset = start_offset;
     let data_len = data.len();
-    let max_scan = start_offset.saturating_add(MAX_CUE_SCAN_BYTES).min(data_len);
+    let max_scan = start_offset
+        .saturating_add(MAX_CUE_SCAN_BYTES)
+        .min(data_len);
 
     let mut first_chunk: Option<(usize, usize)> = None;
     let mut expected_size: usize = 0;
@@ -472,8 +475,8 @@ pub(crate) fn scan_subtitle_duration(
                 if expected_size > 0 && collected_size >= expected_size {
                     break;
                 }
-                continue;
             }
+            continue;
         }
 
         if stream_id == 0xBE {
@@ -556,10 +559,16 @@ pub(crate) fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
                     duration = (delay * 1024) / 90;
                     found_stop = true;
                 }
-                0x03 | 0x04 if ctrl_offset + 2 <= end_offset => {
+                0x03 | 0x04 => {
+                    if ctrl_offset + 2 > end_offset {
+                        break;
+                    }
                     ctrl_offset += 2;
                 }
-                0x05 if ctrl_offset + 6 <= end_offset => {
+                0x05 => {
+                    if ctrl_offset + 6 > end_offset {
+                        break;
+                    }
                     let x1 =
                         ((data[ctrl_offset] as u16) << 4) | ((data[ctrl_offset + 1] >> 4) as u16);
                     let x2 = (((data[ctrl_offset + 1] & 0x0F) as u16) << 8)
@@ -578,7 +587,10 @@ pub(crate) fn parse_subtitle_duration_from_spu(data: &[u8]) -> Option<u32> {
                     }
                     ctrl_offset += 6;
                 }
-                0x06 if ctrl_offset + 4 <= end_offset => {
+                0x06 => {
+                    if ctrl_offset + 4 > end_offset {
+                        break;
+                    }
                     ctrl_offset += 4;
                 }
                 0x07 => {
@@ -675,28 +687,36 @@ pub(crate) fn parse_subtitle_data(
             ctrl_offset += 1;
 
             match cmd {
-                0x00 => {}
-                0x01 => {}
+                0x00 | 0x01 => {}
                 0x02 => {
                     // Stop display - delay is when to stop (duration in 1024/90000 sec units)
                     duration = (delay * 1024) / 90;
                     found_stop = true;
                 }
-                0x03 if ctrl_offset + 2 <= end_offset => {
+                0x03 => {
+                    if ctrl_offset + 2 > end_offset {
+                        break;
+                    }
                     color_indices[3] = (data[ctrl_offset] >> 4) & 0x0F;
                     color_indices[2] = data[ctrl_offset] & 0x0F;
                     color_indices[1] = (data[ctrl_offset + 1] >> 4) & 0x0F;
                     color_indices[0] = data[ctrl_offset + 1] & 0x0F;
                     ctrl_offset += 2;
                 }
-                0x04 if ctrl_offset + 2 <= end_offset => {
+                0x04 => {
+                    if ctrl_offset + 2 > end_offset {
+                        break;
+                    }
                     alpha_values[3] = (data[ctrl_offset] >> 4) & 0x0F;
                     alpha_values[2] = data[ctrl_offset] & 0x0F;
                     alpha_values[1] = (data[ctrl_offset + 1] >> 4) & 0x0F;
                     alpha_values[0] = data[ctrl_offset + 1] & 0x0F;
                     ctrl_offset += 2;
                 }
-                0x05 if ctrl_offset + 6 <= end_offset => {
+                0x05 => {
+                    if ctrl_offset + 6 > end_offset {
+                        break;
+                    }
                     let x1 =
                         ((data[ctrl_offset] as u16) << 4) | ((data[ctrl_offset + 1] >> 4) as u16);
                     let x2 = (((data[ctrl_offset + 1] & 0x0F) as u16) << 8)
@@ -721,7 +741,10 @@ pub(crate) fn parse_subtitle_data(
                     height = height_usize as u16;
                     ctrl_offset += 6;
                 }
-                0x06 if ctrl_offset + 4 <= end_offset => {
+                0x06 => {
+                    if ctrl_offset + 4 > end_offset {
+                        break;
+                    }
                     top_field_offset =
                         ((data[ctrl_offset] as usize) << 8) | (data[ctrl_offset + 1] as usize);
                     bottom_field_offset =
@@ -779,17 +802,21 @@ pub(crate) fn parse_subtitle_data(
         even_start
     };
 
-    let even_field_end = odd_start;
-    let odd_field_end = packet_start + dcsq_offset;
+    let field_data_end = (packet_start + dcsq_offset).min(end_offset);
+    let even_field_end = if odd_start > even_start {
+        odd_start.min(field_data_end)
+    } else {
+        field_data_end
+    };
 
-    let even_field_range = if even_start < even_field_end.min(end_offset) {
-        even_start..even_field_end.min(end_offset)
+    let even_field_range = if even_start < even_field_end {
+        even_start..even_field_end
     } else {
         0..0
     };
 
-    let odd_field_range = if odd_start < odd_field_end.min(end_offset) {
-        odd_start..odd_field_end.min(end_offset)
+    let odd_field_range = if odd_start < field_data_end {
+        odd_start..field_data_end
     } else {
         0..0
     };
@@ -1002,5 +1029,109 @@ mod tests {
             .expect("packet with malformed CHG_COLCON should still parse");
         assert_eq!(packet.color_indices, [8, 9, 10, 11]);
         assert!(packet.colcon_bands().is_empty());
+    }
+
+    fn build_pes_0xbd(payload: &[u8]) -> Vec<u8> {
+        let pes_length = (4 + payload.len()) as u16;
+        let mut out = vec![0x00, 0x00, 0x01, 0xBD];
+        out.extend_from_slice(&pes_length.to_be_bytes());
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 0x20]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn test_zero_payload_0xbd_pes_does_not_corrupt_scan_or_truncate_reassembly() {
+        let spu = [
+            0x00u8, 0x10, 0x00, 0x04, 0x00, 0x2C, 0x00, 0x04, 0x03, 0x32, 0x10, 0x04, 0xFF, 0xF0,
+            0x02, 0xFF,
+        ];
+        let expected_dur = (0x2Cu32 * 1024) / 90;
+
+        let mut leading_empty = build_pes_0xbd(&[]);
+        leading_empty.extend_from_slice(&build_pes_0xbd(&spu));
+        let (pkt, _) = parse_subtitle_packet(&leading_empty, 0, &VobSubPalette::default())
+            .expect("leading zero-payload 0xBD should not corrupt following PES");
+        assert_eq!(pkt.duration_ms, expected_dur);
+        let mut scratch = Vec::new();
+        assert_eq!(
+            scan_subtitle_duration(&leading_empty, 0, &mut scratch),
+            Some(expected_dur)
+        );
+
+        let mut mid_empty = build_pes_0xbd(&spu[..8]);
+        mid_empty.extend_from_slice(&build_pes_0xbd(&[]));
+        mid_empty.extend_from_slice(&build_pes_0xbd(&spu[8..]));
+        let (pkt2, _) = parse_subtitle_packet(&mid_empty, 0, &VobSubPalette::default())
+            .expect("mid-stream zero-payload 0xBD should not truncate reassembly");
+        assert_eq!(pkt2.duration_ms, expected_dur);
+        assert_eq!(
+            scan_subtitle_duration(&mid_empty, 0, &mut scratch),
+            Some(expected_dur)
+        );
+    }
+
+    #[test]
+    fn test_even_field_range_handles_zero_shared_reversed_and_past_dcsq_offsets() {
+        let make_spu = |top: u16, bottom: u16| -> Vec<u8> {
+            let mut spu = vec![0x00, 0x00, 0x00, 0x10];
+            spu.extend_from_slice(&[
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+            ]);
+            spu.extend_from_slice(&[0x00, 0x00, 0x00, 0x10]);
+            spu.push(0x06);
+            spu.extend_from_slice(&top.to_be_bytes());
+            spu.extend_from_slice(&bottom.to_be_bytes());
+            spu.extend_from_slice(&[0x01, 0xFF]);
+            let total = spu.len() as u16;
+            spu[0..2].copy_from_slice(&total.to_be_bytes());
+            spu
+        };
+
+        let p_zero =
+            parse_subtitle_data(SubtitlePacketData::Owned(make_spu(4, 0)), &[], 0).unwrap();
+        assert_eq!(p_zero.even_field_range, 4..16);
+        assert_eq!(p_zero.odd_field_range, 4..16);
+
+        let p_same =
+            parse_subtitle_data(SubtitlePacketData::Owned(make_spu(4, 4)), &[], 0).unwrap();
+        assert_eq!(p_same.even_field_range, 4..16);
+        assert_eq!(p_same.odd_field_range, 4..16);
+
+        let p_rev =
+            parse_subtitle_data(SubtitlePacketData::Owned(make_spu(10, 4)), &[], 0).unwrap();
+        assert_eq!(p_rev.even_field_range, 10..16);
+        assert_eq!(p_rev.odd_field_range, 4..16);
+
+        let p_past =
+            parse_subtitle_data(SubtitlePacketData::Owned(make_spu(4, 20)), &[], 0).unwrap();
+        assert_eq!(p_past.even_field_range, 4..16);
+        assert_eq!(p_past.odd_field_range, 0..0);
+    }
+
+    #[test]
+    fn test_truncated_fixed_length_spu_commands_do_not_execute_operands_as_opcodes() {
+        for (cmd, operands) in [
+            (0x03u8, &[0x02u8][..]),
+            (0x04u8, &[0x02u8][..]),
+            (0x05u8, &[0x02u8, 0x03, 0x00][..]),
+            (0x06u8, &[0x02u8, 0x04, 0x00][..]),
+        ] {
+            let mut spu = vec![0x00, 0x00, 0x00, 0x04, 0x00, 0x50, 0x00, 0x04, cmd];
+            spu.extend_from_slice(operands);
+            let total = spu.len() as u16;
+            spu[0..2].copy_from_slice(&total.to_be_bytes());
+
+            let pkt = parse_subtitle_data(SubtitlePacketData::Owned(spu.clone()), &spu, 0)
+                .expect("truncated command packet should parse without reading operand as 0x02");
+            assert_eq!(pkt.duration_ms, 5000, "cmd 0x{cmd:02X} leaked 0x02 operand");
+            assert_eq!(pkt.color_indices, [0, 1, 2, 3]);
+            assert_eq!(pkt.alpha_values, [0, 15, 15, 15]);
+            assert_eq!(
+                parse_subtitle_duration_from_spu(&spu),
+                Some(5000),
+                "duration parser leaked 0x02 operand for cmd 0x{cmd:02X}"
+            );
+        }
     }
 }

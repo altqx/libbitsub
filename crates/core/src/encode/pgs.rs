@@ -268,9 +268,7 @@ impl PgsRegionCache {
         dither: DitherMode,
     ) -> Option<(Vec<[u8; 4]>, Vec<Vec<u8>>)> {
         for entry in &mut self.entries {
-            if entry.hash != hash
-                || entry.dither != dither
-                || entry.sources.len() != regions.len()
+            if entry.hash != hash || entry.dither != dither || entry.sources.len() != regions.len()
             {
                 continue;
             }
@@ -337,7 +335,10 @@ impl PgsRegionCache {
             byte_size,
             palette.len() * 4
                 + rles.iter().map(Vec::len).sum::<usize>()
-                + sources.iter().map(CachedRegionSource::byte_len).sum::<usize>()
+                + sources
+                    .iter()
+                    .map(CachedRegionSource::byte_len)
+                    .sum::<usize>()
         );
 
         self.tick = self.tick.wrapping_add(1);
@@ -531,14 +532,16 @@ impl PgsEncoder {
         };
 
         let mut objects = Vec::with_capacity(region_refs.len());
+        let mut total_coded_bytes = 0usize;
         for (idx, (region, rle)) in region_refs.iter().zip(rles.into_iter()).enumerate() {
-            let object_data_len = 4usize.checked_add(rle.len()).ok_or_else(|| {
-                EncodeError::PayloadTooLarge {
-                    format: "PGS",
-                    size: usize::MAX,
-                    limit: MAX_ODS_DATA_LEN,
-                }
-            })?;
+            let object_data_len =
+                4usize
+                    .checked_add(rle.len())
+                    .ok_or_else(|| EncodeError::PayloadTooLarge {
+                        format: "PGS",
+                        size: usize::MAX,
+                        limit: MAX_ODS_DATA_LEN,
+                    })?;
             if object_data_len > MAX_ODS_DATA_LEN {
                 return Err(EncodeError::PayloadTooLarge {
                     format: "PGS",
@@ -546,12 +549,15 @@ impl PgsEncoder {
                     limit: MAX_ODS_DATA_LEN,
                 });
             }
-            if self.options.strict_bluray && object_data_len > BDROM_MAX_CODED_OBJECT_BYTES {
-                return Err(EncodeError::PayloadTooLarge {
-                    format: "PGS (BD-ROM coded object buffer)",
-                    size: object_data_len,
-                    limit: BDROM_MAX_CODED_OBJECT_BYTES,
-                });
+            if self.options.strict_bluray {
+                total_coded_bytes = total_coded_bytes
+                    .checked_add(object_data_len)
+                    .filter(|&sum| sum <= BDROM_MAX_CODED_OBJECT_BYTES)
+                    .ok_or_else(|| EncodeError::PayloadTooLarge {
+                        format: "PGS (BD-ROM coded object buffer)",
+                        size: total_coded_bytes.saturating_add(object_data_len),
+                        limit: BDROM_MAX_CODED_OBJECT_BYTES,
+                    })?;
             }
 
             objects.push(PreparedObject {
@@ -582,14 +588,15 @@ impl PgsEncoder {
         epoch_state: &mut Option<ActiveEpochState>,
         out: &mut Vec<u8>,
     ) -> Result<(), EncodeError> {
-        let matrix = self.options.color_matrix.resolve_pgs(self.options.screen_height);
+        let matrix = self
+            .options
+            .color_matrix
+            .resolve_pgs(self.options.screen_height);
         let start_pts = ms_to_pts90k(cue.start_ms)?;
         let end_pts = ms_to_pts90k(cue.end_ms)?;
         let duration_ms = cue.end_ms - cue.start_ms;
 
-        let active_fade = cue
-            .fade
-            .filter(|f| f.fade_in_ms > 0 || f.fade_out_ms > 0);
+        let active_fade = cue.fade.filter(|f| f.fade_in_ms > 0 || f.fade_out_ms > 0);
 
         if active_fade.is_none() {
             if let Some(epoch) = epoch_state.as_mut() {
@@ -613,7 +620,14 @@ impl PgsEncoder {
                         &cue.objects,
                         cue.forced,
                     );
-                    write_pds(out, start_pts, 0, epoch.palette_version, &cue.palette, matrix);
+                    write_pds(
+                        out,
+                        start_pts,
+                        0,
+                        epoch.palette_version,
+                        &cue.palette,
+                        matrix,
+                    );
                     write_end(out, start_pts);
 
                     if emit_clear {
@@ -1096,8 +1110,8 @@ fn try_remap_single_indexed<'a>(
     indices: &'a [u8],
     palette: &[[u8; 4]],
 ) -> Option<(Vec<[u8; 4]>, Cow<'a, [u8]>)> {
-    let direct_compatible = palette.len() <= MAX_PGS_PALETTE_ENTRIES
-        && palette.first().is_some_and(|c| c[3] == 0);
+    let direct_compatible =
+        palette.len() <= MAX_PGS_PALETTE_ENTRIES && palette.first().is_some_and(|c| c[3] == 0);
 
     if direct_compatible {
         let mut out_pal = palette.to_vec();
@@ -1255,7 +1269,7 @@ fn compute_fade_steps(duration_ms: u32, fade: FadeSpec, fade_fps: f64) -> Vec<(u
     if fade_out > 0 {
         let mut k = 1u64;
         loop {
-            let t = fade_out_start as u64 + (k as f64 * step_ms).round() as u64;
+            let t = (fade_out_start as u64).saturating_add((k as f64 * step_ms).round() as u64);
             if t >= duration_ms as u64 {
                 break;
             }
@@ -1658,7 +1672,9 @@ mod tests {
 
         let mut parser = PgsParser::new();
         assert_eq!(parser.parse(&sup), 2);
-        let frame = parser.render_at_index(0).expect("multi-ODS frame should render");
+        let frame = parser
+            .render_at_index(0)
+            .expect("multi-ODS frame should render");
         assert_eq!(frame.compositions.len(), 1);
         assert_eq!(frame.compositions[0].width, width);
         assert_eq!(frame.compositions[0].height, height);
@@ -1670,13 +1686,8 @@ mod tests {
 
     #[test]
     fn two_non_overlapping_windows_vs_overlapping_auto_composite() {
-        let top = EncodeRegion::from_rgba(
-            100,
-            50,
-            40,
-            20,
-            make_solid_rgba(40, 20, [255, 255, 0, 255]),
-        );
+        let top =
+            EncodeRegion::from_rgba(100, 50, 40, 20, make_solid_rgba(40, 20, [255, 255, 0, 255]));
         let bottom = EncodeRegion::from_rgba(
             100,
             900,
@@ -1704,20 +1715,10 @@ mod tests {
         assert_eq!(frame1.compositions[0].y, 50);
         assert_eq!(frame1.compositions[1].y, 900);
 
-        let overlap_a = EncodeRegion::from_rgba(
-            100,
-            100,
-            40,
-            20,
-            make_solid_rgba(40, 20, [255, 0, 0, 255]),
-        );
-        let overlap_b = EncodeRegion::from_rgba(
-            120,
-            110,
-            40,
-            20,
-            make_solid_rgba(40, 20, [0, 0, 255, 255]),
-        );
+        let overlap_a =
+            EncodeRegion::from_rgba(100, 100, 40, 20, make_solid_rgba(40, 20, [255, 0, 0, 255]));
+        let overlap_b =
+            EncodeRegion::from_rgba(120, 110, 40, 20, make_solid_rgba(40, 20, [0, 0, 255, 255]));
         let cue_overlap = EncodeCue::new(1000, 3000, vec![overlap_a, overlap_b]);
         let sup2 = encode_pgs(&[cue_overlap], PgsEncodeOptions::new(1920, 1080))
             .expect("overlapping regions should auto-composite");
@@ -1742,7 +1743,15 @@ mod tests {
         let sup3 = encode_pgs(&[cue_three], PgsEncodeOptions::new(1920, 1080))
             .expect("3 regions should smart-merge under strict_bluray");
         let ds3 = parse_all_display_sets(&sup3);
-        assert_eq!(ds3[0].composition.as_ref().unwrap().composition_objects.len(), 2);
+        assert_eq!(
+            ds3[0]
+                .composition
+                .as_ref()
+                .unwrap()
+                .composition_objects
+                .len(),
+            2
+        );
         assert_eq!(ds3[0].windows[0].windows.len(), 2);
         assert_eq!(ds3[0].windows[0].windows[0].y, 50);
         assert_eq!(ds3[0].windows[0].windows[0].height, 20);
@@ -1778,7 +1787,13 @@ mod tests {
 
         assert_eq!(dsets[0].pts_ms(), 1000);
         assert!(dsets[0].composition.as_ref().unwrap().is_epoch_start());
-        assert!(!dsets[0].composition.as_ref().unwrap().is_palette_update_only());
+        assert!(
+            !dsets[0]
+                .composition
+                .as_ref()
+                .unwrap()
+                .is_palette_update_only()
+        );
         assert_eq!(dsets[0].objects.len(), 1);
         assert_eq!(dsets[0].windows.len(), 1);
         assert_eq!(dsets[0].palettes[0].version, 0);
@@ -1848,7 +1863,10 @@ mod tests {
         assert_eq!(dsets.len(), 4);
 
         for (i, ds) in dsets.iter().enumerate() {
-            assert_eq!(ds.composition.as_ref().unwrap().composition_number, i as u16);
+            assert_eq!(
+                ds.composition.as_ref().unwrap().composition_number,
+                i as u16
+            );
         }
 
         let obj1 = dsets[0].composition.as_ref().unwrap().composition_objects[0];
@@ -1940,13 +1958,44 @@ mod tests {
         let dsets = parse_all_display_sets(&flattened_sup);
         assert_eq!(dsets.len(), 4);
         assert_eq!(dsets[0].pts_ms(), 1000);
-        assert_eq!(dsets[0].composition.as_ref().unwrap().composition_objects.len(), 1);
+        assert_eq!(
+            dsets[0]
+                .composition
+                .as_ref()
+                .unwrap()
+                .composition_objects
+                .len(),
+            1
+        );
         assert_eq!(dsets[1].pts_ms(), 2000);
-        assert_eq!(dsets[1].composition.as_ref().unwrap().composition_objects.len(), 2);
+        assert_eq!(
+            dsets[1]
+                .composition
+                .as_ref()
+                .unwrap()
+                .composition_objects
+                .len(),
+            2
+        );
         assert_eq!(dsets[2].pts_ms(), 3000);
-        assert_eq!(dsets[2].composition.as_ref().unwrap().composition_objects.len(), 1);
+        assert_eq!(
+            dsets[2]
+                .composition
+                .as_ref()
+                .unwrap()
+                .composition_objects
+                .len(),
+            1
+        );
         assert_eq!(dsets[3].pts_ms(), 4000);
-        assert!(dsets[3].composition.as_ref().unwrap().composition_objects.is_empty());
+        assert!(
+            dsets[3]
+                .composition
+                .as_ref()
+                .unwrap()
+                .composition_objects
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2042,10 +2091,8 @@ mod tests {
         opts.palette_fade_fps = Some(10.0);
         let sup = encode_pgs(&[cue1], opts).expect("encode_pgs failed");
 
-        let tmp_path = std::env::temp_dir().join(format!(
-            "libbitsub_pgs_verify_{}.sup",
-            std::process::id()
-        ));
+        let tmp_path =
+            std::env::temp_dir().join(format!("libbitsub_pgs_verify_{}.sup", std::process::id()));
         std::fs::write(&tmp_path, &sup).expect("failed to write temp .sup");
 
         let probe = Command::new("ffprobe")
@@ -2128,8 +2175,14 @@ mod tests {
         let dsets = parse_all_display_sets(&sup);
         let wds = &dsets[0].windows[0].windows;
         assert_eq!(wds.len(), 2, "must emit 2 compact BD-ROM windows");
-        assert_eq!((wds[0].x, wds[0].y, wds[0].width, wds[0].height), (660, 20, 200, 70));
-        assert_eq!((wds[1].x, wds[1].y, wds[1].width, wds[1].height), (460, 960, 800, 50));
+        assert_eq!(
+            (wds[0].x, wds[0].y, wds[0].width, wds[0].height),
+            (660, 20, 200, 70)
+        );
+        assert_eq!(
+            (wds[1].x, wds[1].y, wds[1].width, wds[1].height),
+            (460, 960, 800, 50)
+        );
 
         let mut parser = PgsParser::new();
         assert_eq!(parser.parse(&sup), 2);
@@ -2147,10 +2200,19 @@ mod tests {
 
     #[test]
     fn strict_bluray_cascading_overlap_merge_guarantees_disjoint_windows() {
-        let left = EncodeRegion::from_rgba(100, 100, 40, 40, make_solid_rgba(40, 40, [255, 0, 0, 255]));
-        let bar = EncodeRegion::from_rgba(145, 90, 10, 120, make_solid_rgba(10, 120, [0, 255, 0, 255]));
-        let right = EncodeRegion::from_rgba(160, 160, 40, 40, make_solid_rgba(40, 40, [0, 0, 255, 255]));
-        let overlap_left = EncodeRegion::from_rgba(110, 110, 20, 20, make_solid_rgba(20, 20, [255, 255, 0, 180]));
+        let left =
+            EncodeRegion::from_rgba(100, 100, 40, 40, make_solid_rgba(40, 40, [255, 0, 0, 255]));
+        let bar =
+            EncodeRegion::from_rgba(145, 90, 10, 120, make_solid_rgba(10, 120, [0, 255, 0, 255]));
+        let right =
+            EncodeRegion::from_rgba(160, 160, 40, 40, make_solid_rgba(40, 40, [0, 0, 255, 255]));
+        let overlap_left = EncodeRegion::from_rgba(
+            110,
+            110,
+            20,
+            20,
+            make_solid_rgba(20, 20, [255, 255, 0, 180]),
+        );
 
         let cue = EncodeCue::new(1000, 2500, vec![left, bar, right, overlap_left]);
         let mut opts = PgsEncodeOptions::new(640, 480);
@@ -2166,7 +2228,10 @@ mod tests {
                 && (b.x as u32) < (a.x as u32 + a.width as u32)
                 && (a.y as u32) < (b.y as u32 + b.height as u32)
                 && (b.y as u32) < (a.y as u32 + a.height as u32);
-            assert!(!overlaps, "BD-ROM windows must never overlap: {a:?} vs {b:?}");
+            assert!(
+                !overlaps,
+                "BD-ROM windows must never overlap: {a:?} vs {b:?}"
+            );
         }
 
         let mut parser = PgsParser::new();
@@ -2248,7 +2313,13 @@ mod tests {
             );
             let refs = [&reg];
             let h = PgsRegionCache::hash_regions(&refs, DitherMode::None);
-            cache.insert(h, &refs, DitherMode::None, &[[0, 0, 0, 0]], &[vec![1, 2, 3]]);
+            cache.insert(
+                h,
+                &refs,
+                DitherMode::None,
+                &[[0, 0, 0, 0]],
+                &[vec![1, 2, 3]],
+            );
             assert!(cache.entries.len() <= PGS_CACHE_MAX_ENTRIES);
             assert!(cache.total_bytes <= PGS_CACHE_MAX_BYTES);
         }
@@ -2263,9 +2334,15 @@ mod tests {
             &[[0, 0, 0, 0], [255, 0, 0, 255]],
             &[vec![0xAA]],
         );
-        assert!(collision_cache.get(0xDEAD_BEEF, &[&r_a], DitherMode::None).is_some());
         assert!(
-            collision_cache.get(0xDEAD_BEEF, &[&r_b], DitherMode::None).is_none(),
+            collision_cache
+                .get(0xDEAD_BEEF, &[&r_a], DitherMode::None)
+                .is_some()
+        );
+        assert!(
+            collision_cache
+                .get(0xDEAD_BEEF, &[&r_b], DitherMode::None)
+                .is_none(),
             "hash collision with different pixel bytes must never return a cache hit"
         );
     }
@@ -2327,5 +2404,86 @@ mod tests {
             assert_eq!(frame.compositions[0].rgba[3], expected_alpha);
         }
         assert!(parser.render_at_index(30).is_none());
+    }
+
+    #[test]
+    fn compute_fade_steps_handles_tiny_fps_without_overflow_or_hang() {
+        let fade = FadeSpec {
+            fade_in_ms: 500,
+            fade_out_ms: 500,
+        };
+        let steps = compute_fade_steps(2000, fade, 1e-20);
+        assert_eq!(steps, vec![(500, 1.0)]);
+
+        let steps_min = compute_fade_steps(2000, fade, f32::MIN_POSITIVE as f64);
+        assert_eq!(steps_min, vec![(500, 1.0)]);
+
+        let mut opts = PgsEncodeOptions::new(1920, 1080);
+        opts.palette_fade_fps = Some(1e-20);
+        let mut cue = EncodeCue::new(
+            1000,
+            3000,
+            vec![EncodeRegion::from_rgba(
+                100,
+                900,
+                16,
+                16,
+                make_solid_rgba(16, 16, [255, 255, 255, 255]),
+            )],
+        );
+        cue.fade = Some(fade);
+        let sup = encode_pgs(&[cue], opts).expect("tiny fade fps must encode cleanly");
+        assert!(!sup.is_empty());
+    }
+
+    #[test]
+    fn strict_bluray_enforces_coded_object_buffer_across_all_objects_in_display_set() {
+        let w = 1000u16;
+        let h = 600u16;
+        let pal: Vec<[u8; 4]> = (0..256u32)
+            .map(|i| {
+                if i == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    [
+                        ((i * 73) & 0xFF) as u8,
+                        ((i * 151) & 0xFF) as u8,
+                        ((i * 211) & 0xFF) as u8,
+                        255,
+                    ]
+                }
+            })
+            .collect();
+        let make_noisy_indices = |seed: u32| -> Vec<u8> {
+            let mut s = seed;
+            let mut out = Vec::with_capacity(w as usize * h as usize);
+            for _ in 0..(w as usize * h as usize) {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                out.push(1 + ((s >> 24) as u8 % 254));
+            }
+            out
+        };
+
+        let r0 = EncodeRegion::from_indexed(0, 0, w, h, make_noisy_indices(1), pal.clone());
+        let r1 = EncodeRegion::from_indexed(0, 620, w, h, make_noisy_indices(2), pal);
+        let cue = EncodeCue::new(1000, 3000, vec![r0, r1]);
+
+        let mut strict_opts = PgsEncodeOptions::new(1920, 1400);
+        strict_opts.strict_bluray = true;
+        let err = encode_pgs(std::slice::from_ref(&cue), strict_opts).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EncodeError::PayloadTooLarge {
+                    limit: BDROM_MAX_CODED_OBJECT_BYTES,
+                    ..
+                }
+            ),
+            "expected BD-ROM coded object buffer PayloadTooLarge, got {err:?}"
+        );
+
+        let mut relaxed_opts = PgsEncodeOptions::new(1920, 1400);
+        relaxed_opts.strict_bluray = false;
+        assert!(encode_pgs(&[cue], relaxed_opts).is_ok());
     }
 }

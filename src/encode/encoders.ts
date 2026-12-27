@@ -1369,12 +1369,15 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
         startTime = meta.startTime
         endTime = meta.endTime
       }
-      if (!(endTime > startTime)) continue
+      if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || startTime < 0) continue
+      const startMs = Math.round(startTime)
+      const endMs = Math.round(endTime)
+      if (!(endMs > startMs)) continue
       const data = source.renderAtIndex(i)
       if (!data || data.compositionData.length === 0) continue
       cues.push({
-        startMs: Math.round(startTime),
-        endMs: Math.round(endTime),
+        startMs,
+        endMs,
         subtitleData: data
       })
     }
@@ -1392,22 +1395,26 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
       const o = options as TranscodeOptionsByTarget['vobsub'] | undefined
       return (await encodeVobSub(cues, {
         ...baseDims,
-        language: o?.language ?? (source.metadata.language || undefined),
-        ...o
+        ...o,
+        language: o?.language ?? (source.metadata.language || undefined)
       })) as TranscodeResultByTarget[T]
     }
     if (target === 'mks') {
       const o = options as TranscodeOptionsByTarget['mks'] | undefined
       return (await encodeVobSubMks(cues, {
         ...baseDims,
-        language: o?.language ?? (source.metadata.language || undefined),
-        ...o
+        ...o,
+        language: o?.language ?? (source.metadata.language || undefined)
       })) as TranscodeResultByTarget[T]
     }
     return (await encodeDvb(cues, {
       ...baseDims,
       ...(options as TranscodeOptionsByTarget['dvb'])
     })) as TranscodeResultByTarget[T]
+  }
+
+  if (source.format === target) {
+    throw new Error(`Source and target format are both "${target}"`)
   }
 
   const overrideWidth = (options as { screenWidth?: number } | undefined)?.screenWidth ?? 0
@@ -1418,7 +1425,7 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
       ? { format: 'vobsub' as const, idxContent: source.idxContent, subData: toUint8Array(source.subData) }
       : { format: source.format, data: toUint8Array(source.data) }
 
-  if (options?.useWorker && isEncodeWorkerAvailable() && source.format !== target) {
+  if (options?.useWorker && isEncodeWorkerAvailable()) {
     if (target === 'pgs') {
       return (await getSharedEncodeWorker().run<Uint8Array>(
         {
@@ -1528,8 +1535,6 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
         overrideWidth,
         overrideHeight
       )
-    } else {
-      throw new Error('Source and target format are both "pgs"')
     }
   } else if (target === 'vobsub') {
     const o = options as TranscodeOptionsByTarget['vobsub'] | undefined
@@ -1583,8 +1588,6 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
           overrideHeight
         )
       )
-    } else {
-      throw new Error('Source and target format are both "vobsub"')
     }
   } else if (target === 'mks') {
     const o = options as TranscodeOptionsByTarget['mks'] | undefined
@@ -1653,8 +1656,6 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
         overrideWidth,
         overrideHeight
       )
-    } else {
-      throw new Error('Source and target format are both "mks"')
     }
   } else {
     const d = resolveDvbOptions(options as TranscodeOptionsByTarget['dvb'])
@@ -1701,9 +1702,11 @@ export async function transcodeSubtitles<T extends TranscodeTarget>(
         overrideWidth,
         overrideHeight
       )
-    } else {
-      throw new Error('Source and target format are both "dvb"')
     }
+  }
+
+  if (result === undefined) {
+    throw new Error(`Unsupported subtitle transcode from "${source.format}" to "${target}"`)
   }
 
   emitProgress(options?.onProgress, 'finalize', 2, 2)

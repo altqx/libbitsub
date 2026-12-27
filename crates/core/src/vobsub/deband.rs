@@ -3,7 +3,7 @@ use super::VobSubPalette;
 const FULL_BLEND_MAX_DIF_RATIO: f32 = 0.49;
 
 #[inline]
-fn threshold_requires_reference_fallback(threshold: f32) -> bool {
+fn threshold_is_noop(threshold: f32) -> bool {
     threshold.is_nan() || threshold <= 0.0
 }
 
@@ -42,10 +42,7 @@ pub(crate) fn palette_needs_deband(
     palette: &VobSubPalette,
     threshold: f32,
 ) -> bool {
-    if threshold_requires_reference_fallback(threshold) {
-        return true;
-    }
-    if opaque_mask == 0 {
+    if threshold_is_noop(threshold) || opaque_mask == 0 {
         return false;
     }
     let thresh_ceil: i32 = if threshold >= 256.0 {
@@ -91,7 +88,7 @@ pub(crate) fn palette_needs_deband(
 /// Pure function: takes immutable input, returns new buffer.
 /// Bit-exact with the reference neo_f3kdb-style cross-sampling formula.
 pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandConfig) -> Vec<u8> {
-    if !config.enabled || width == 0 || height == 0 {
+    if !config.enabled || threshold_is_noop(config.threshold) || width == 0 || height == 0 {
         return rgba.to_vec();
     }
 
@@ -106,9 +103,6 @@ pub fn apply_deband(rgba: &[u8], width: usize, height: usize, config: &DebandCon
     }
 
     let threshold = config.threshold;
-    if threshold_requires_reference_fallback(threshold) {
-        return apply_deband_reference(rgba, width, height, config);
-    }
 
     let rgba = &rgba[..expected_len];
     let mut output = rgba.to_vec();
@@ -270,13 +264,14 @@ fn read_u32_le(rgba: &[u8], idx: usize) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+#[cfg(test)]
 pub(crate) fn apply_deband_reference(
     rgba: &[u8],
     width: usize,
     height: usize,
     config: &DebandConfig,
 ) -> Vec<u8> {
-    if !config.enabled || width == 0 || height == 0 {
+    if !config.enabled || threshold_is_noop(config.threshold) || width == 0 || height == 0 {
         return rgba.to_vec();
     }
 
@@ -322,7 +317,13 @@ pub fn apply_deband_cropped(
     outside_color: [u8; 4],
     config: &DebandConfig,
 ) -> Vec<u8> {
-    if !config.enabled || crop_w == 0 || crop_h == 0 || full_w == 0 || full_h == 0 {
+    if !config.enabled
+        || threshold_is_noop(config.threshold)
+        || crop_w == 0
+        || crop_h == 0
+        || full_w == 0
+        || full_h == 0
+    {
         return rgba.to_vec();
     }
 
@@ -337,19 +338,6 @@ pub fn apply_deband_cropped(
     }
 
     let threshold = config.threshold;
-    if threshold_requires_reference_fallback(threshold) {
-        return apply_deband_cropped_reference(
-            rgba,
-            crop_w,
-            crop_h,
-            full_w,
-            full_h,
-            crop_x,
-            crop_y,
-            outside_color,
-            config,
-        );
-    }
 
     let rgba = &rgba[..expected_len];
     let mut output = rgba.to_vec();
@@ -510,75 +498,19 @@ pub fn apply_deband_cropped(
     output
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_deband_cropped_reference(
-    rgba: &[u8],
-    crop_w: usize,
-    crop_h: usize,
-    full_w: usize,
-    full_h: usize,
-    crop_x: usize,
-    crop_y: usize,
-    outside_color: [u8; 4],
-    config: &DebandConfig,
-) -> Vec<u8> {
-    let mut output = vec![0u8; rgba.len()];
-    let range = config.range as i32;
-    let max_fx = full_w as i32 - 1;
-    let max_fy = full_h as i32 - 1;
-    let crop_x_end = crop_x + crop_w;
-    let crop_y_end = crop_y + crop_h;
-
-    let sample_at = |orig_x: usize, orig_y: usize, dx: i32, dy: i32| -> [u8; 4] {
-        let nx = (orig_x as i32 + dx).clamp(0, max_fx) as usize;
-        let ny = (orig_y as i32 + dy).clamp(0, max_fy) as usize;
-        if nx >= crop_x && nx < crop_x_end && ny >= crop_y && ny < crop_y_end {
-            let idx = ((ny - crop_y) * crop_w + (nx - crop_x)) * 4;
-            read_pixel(rgba, idx)
-        } else {
-            outside_color
-        }
-    };
-
-    for cy in 0..crop_h {
-        let orig_y = crop_y + cy;
-        let row_base = cy * crop_w;
-        for cx in 0..crop_w {
-            let idx = (row_base + cx) * 4;
-            let src = read_pixel(rgba, idx);
-
-            if src[3] == 0 {
-                write_pixel(&mut output, idx, src);
-                continue;
-            }
-
-            let orig_x = crop_x + cx;
-            let (ox, oy) = sample_offset(config.seed, orig_x as u32, orig_y as u32, range);
-
-            let refs = [
-                sample_at(orig_x, orig_y, 0, -oy),
-                sample_at(orig_x, orig_y, 0, oy),
-                sample_at(orig_x, orig_y, -ox, 0),
-                sample_at(orig_x, orig_y, ox, 0),
-            ];
-
-            let blended = blend_deband(src, refs, config.threshold);
-            write_pixel(&mut output, idx, blended);
-        }
-    }
-
-    output
-}
+#[cfg(test)]
 #[inline]
 fn read_pixel(rgba: &[u8], idx: usize) -> [u8; 4] {
     [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
 }
 
+#[cfg(test)]
 #[inline]
 fn write_pixel(output: &mut [u8], idx: usize, pixel: [u8; 4]) {
     output[idx..idx + 4].copy_from_slice(&pixel);
 }
 
+#[cfg(test)]
 fn sample_offset(seed: u32, x: u32, y: u32, range: i32) -> (i32, i32) {
     let hash = seed
         .wrapping_mul(0x9E37_79B9)
@@ -591,6 +523,7 @@ fn sample_offset(seed: u32, x: u32, y: u32, range: i32) -> (i32, i32) {
     (ox.max(1), oy.max(1))
 }
 
+#[cfg(test)]
 fn sample_cross(
     rgba: &[u8],
     width: usize,
@@ -615,6 +548,7 @@ fn sample_cross(
     ]
 }
 
+#[cfg(test)]
 fn blend_deband(src: [u8; 4], refs: [[u8; 4]; 4], threshold: f32) -> [u8; 4] {
     let mut result = [0u8; 4];
 
@@ -642,8 +576,12 @@ fn blend_deband(src: [u8; 4], refs: [[u8; 4]; 4], threshold: f32) -> [u8; 4] {
     result
 }
 
+#[cfg(test)]
 #[inline]
 fn compute_factor(avg_dif: f32, max_dif: f32, mid_v: f32, mid_h: f32, thresh: f32) -> f32 {
+    if threshold_is_noop(thresh) {
+        return 0.0;
+    }
     let saturate = |x: f32| x.clamp(0.0, 1.0);
 
     let t1 = thresh;
@@ -781,6 +719,30 @@ mod tests {
         assert!(!palette_needs_deband(0b0110, 0b0111, &pal, 64.0));
         assert!(palette_needs_deband(0b1110, 0b1111, &pal, 64.0));
         assert!(palette_needs_deband(0b0100, 0b1100, &pal, 64.0));
-        assert!(palette_needs_deband(0b0110, 0b0111, &pal, 0.0));
+        assert!(!palette_needs_deband(0b0110, 0b0111, &pal, 0.0));
+        assert!(!palette_needs_deband(0b1110, 0b1111, &pal, 0.0));
+        assert!(!palette_needs_deband(0b1110, 0b1111, &pal, -10.0));
+        assert!(!palette_needs_deband(0b1110, 0b1111, &pal, f32::NAN));
+    }
+
+    #[test]
+    fn non_positive_and_nan_thresholds_are_noop_preserving_opaque_pixels() {
+        let rgba = [
+            200u8, 150, 100, 255, 200, 150, 100, 255, 50, 220, 180, 255, 255, 255, 255, 255,
+        ];
+        for threshold in [0.0f32, -0.0, -1.0, -64.0, f32::NEG_INFINITY, f32::NAN] {
+            let cfg = DebandConfig {
+                enabled: true,
+                threshold,
+                range: 15,
+                seed: 0x1337,
+            };
+            assert_eq!(apply_deband(&rgba, 2, 2, &cfg), rgba);
+            assert_eq!(
+                apply_deband_cropped(&rgba, 2, 2, 4, 4, 1, 1, [0, 0, 0, 0], &cfg),
+                rgba
+            );
+            assert_eq!(apply_deband_reference(&rgba, 2, 2, &cfg), rgba);
+        }
     }
 }

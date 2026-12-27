@@ -190,13 +190,23 @@ export class WebGPURenderer {
   private _canvas: HTMLCanvasElement | null = null
   private _initPromise: Promise<void> | null = null
   private _initialized = false
+  private _lifecycleGeneration = 0
+  private _pendingInitDevice: GPUDevice | null = null
+  private _pendingInitUniformBuffer: GPUBuffer | null = null
   private _lastCanvasWidth = 0
   private _lastCanvasHeight = 0
 
   async init(): Promise<void> {
     if (this._initPromise) return this._initPromise
-    this._initPromise = this._initDevice()
-    return this._initPromise
+    const generation = this._lifecycleGeneration
+    const initPromise = this._initDevice(generation).catch((error) => {
+      if (this._initPromise === initPromise) {
+        this._initPromise = null
+      }
+      throw error
+    })
+    this._initPromise = initPromise
+    return initPromise
   }
 
   private async assertShaderModuleValid(module: GPUShaderModule, label: string): Promise<void> {
@@ -215,7 +225,7 @@ export class WebGPURenderer {
     throw new Error(`WebGPU ${label} shader compilation failed:\n${formatted}`)
   }
 
-  private async _initDevice(): Promise<void> {
+  private async _initDevice(generation: number): Promise<void> {
     if (!navigator.gpu) {
       throw new Error('WebGPU not supported')
     }
@@ -223,111 +233,160 @@ export class WebGPURenderer {
     const adapter = await navigator.gpu.requestAdapter({
       powerPreference: 'high-performance'
     })
+    if (generation !== this._lifecycleGeneration) {
+      throw new Error('WebGPU renderer was destroyed during initialization')
+    }
 
     if (!adapter) {
       throw new Error('No WebGPU adapter found')
     }
 
     const device = await adapter.requestDevice()
-    this.device = device
-    this.format = navigator.gpu.getPreferredCanvasFormat()
-    this._copyExternalImageSupported = typeof device.queue?.copyExternalImageToTexture === 'function'
-    const maxDim = device.limits?.maxTextureDimension2D
-    this._maxTextureDimension2D =
-      typeof maxDim === 'number' && Number.isFinite(maxDim) && maxDim > 0 ? maxDim : Number.POSITIVE_INFINITY
+    if (!device) {
+      throw new Error('Failed to acquire WebGPU device')
+    }
+    if (generation !== this._lifecycleGeneration) {
+      device.destroy()
+      throw new Error('WebGPU renderer was destroyed during initialization')
+    }
 
+    this._pendingInitDevice = device
+
+    let deviceLost = false
     if (device.lost && typeof device.lost.then === 'function') {
       void device.lost.then(() => {
+        deviceLost = true
         if (this.device !== device) return
         this._resetDeviceResources()
       })
     }
 
-    const vertexModule = this.device.createShaderModule({
-      code: VERTEX_SHADER
-    })
+    let uniformBuffer: GPUBuffer | null = null
+    try {
+      const format = navigator.gpu.getPreferredCanvasFormat()
+      const copyExternalImageSupported = typeof device.queue?.copyExternalImageToTexture === 'function'
+      const maxDim = device.limits?.maxTextureDimension2D
+      const maxTextureDimension2D =
+        typeof maxDim === 'number' && Number.isFinite(maxDim) && maxDim > 0 ? maxDim : Number.POSITIVE_INFINITY
 
-    const fragmentModule = this.device.createShaderModule({
-      code: FRAGMENT_SHADER
-    })
+      const vertexModule = device.createShaderModule({
+        code: VERTEX_SHADER
+      })
 
-    await this.assertShaderModuleValid(vertexModule, 'vertex')
-    await this.assertShaderModuleValid(fragmentModule, 'fragment')
+      const fragmentModule = device.createShaderModule({
+        code: FRAGMENT_SHADER
+      })
 
-    this.sampler = this.device.createSampler({
-      magFilter: 'linear',
-      minFilter: 'linear',
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge'
-    })
+      await this.assertShaderModuleValid(vertexModule, 'vertex')
+      if (generation !== this._lifecycleGeneration || deviceLost) {
+        throw new Error('WebGPU device lost or renderer destroyed during initialization')
+      }
 
-    this.uniformBuffer = this.device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-    })
+      await this.assertShaderModuleValid(fragmentModule, 'fragment')
+      if (generation !== this._lifecycleGeneration || deviceLost) {
+        throw new Error('WebGPU device lost or renderer destroyed during initialization')
+      }
 
-    this.bindGroupLayout = this.device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform' }
-        },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'read-only-storage' }
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.FRAGMENT,
-          sampler: { type: 'filtering' }
-        },
-        {
-          binding: 3,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float' }
-        }
-      ]
-    })
+      const sampler = device.createSampler({
+        magFilter: 'linear',
+        minFilter: 'linear',
+        addressModeU: 'clamp-to-edge',
+        addressModeV: 'clamp-to-edge'
+      })
 
-    const pipelineLayout = this.device.createPipelineLayout({
-      bindGroupLayouts: [this.bindGroupLayout]
-    })
+      uniformBuffer = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
+      })
+      this._pendingInitUniformBuffer = uniformBuffer
 
-    this.pipeline = await this.device.createRenderPipelineAsync({
-      layout: pipelineLayout,
-      vertex: {
-        module: vertexModule,
-        entryPoint: 'vertexMain'
-      },
-      fragment: {
-        module: fragmentModule,
-        entryPoint: 'fragmentMain',
-        targets: [
+      const bindGroupLayout = device.createBindGroupLayout({
+        entries: [
           {
-            format: this.format,
-            blend: {
-              color: {
-                srcFactor: 'one',
-                dstFactor: 'one-minus-src-alpha',
-                operation: 'add'
-              },
-              alpha: {
-                srcFactor: 'one',
-                dstFactor: 'one-minus-src-alpha',
-                operation: 'add'
-              }
-            }
+            binding: 0,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: 'uniform' }
+          },
+          {
+            binding: 1,
+            visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+            buffer: { type: 'read-only-storage' }
+          },
+          {
+            binding: 2,
+            visibility: GPUShaderStage.FRAGMENT,
+            sampler: { type: 'filtering' }
+          },
+          {
+            binding: 3,
+            visibility: GPUShaderStage.FRAGMENT,
+            texture: { sampleType: 'float' }
           }
         ]
-      },
-      primitive: {
-        topology: 'triangle-list'
-      }
-    })
+      })
 
-    this._initialized = true
+      const pipelineLayout = device.createPipelineLayout({
+        bindGroupLayouts: [bindGroupLayout]
+      })
+
+      const pipeline = await device.createRenderPipelineAsync({
+        layout: pipelineLayout,
+        vertex: {
+          module: vertexModule,
+          entryPoint: 'vertexMain'
+        },
+        fragment: {
+          module: fragmentModule,
+          entryPoint: 'fragmentMain',
+          targets: [
+            {
+              format,
+              blend: {
+                color: {
+                  srcFactor: 'one',
+                  dstFactor: 'one-minus-src-alpha',
+                  operation: 'add'
+                },
+                alpha: {
+                  srcFactor: 'one',
+                  dstFactor: 'one-minus-src-alpha',
+                  operation: 'add'
+                }
+              }
+            }
+          ]
+        },
+        primitive: {
+          topology: 'triangle-list'
+        }
+      })
+
+      if (generation !== this._lifecycleGeneration || deviceLost) {
+        throw new Error('WebGPU device lost or renderer destroyed during initialization')
+      }
+
+      this._pendingInitDevice = null
+      this._pendingInitUniformBuffer = null
+      this.device = device
+      this.format = format
+      this._copyExternalImageSupported = copyExternalImageSupported
+      this._maxTextureDimension2D = maxTextureDimension2D
+      this.sampler = sampler
+      this.uniformBuffer = uniformBuffer
+      this.bindGroupLayout = bindGroupLayout
+      this.pipeline = pipeline
+      this._initialized = true
+    } catch (error) {
+      if (uniformBuffer && this._pendingInitUniformBuffer === uniformBuffer) {
+        this._pendingInitUniformBuffer = null
+        uniformBuffer.destroy()
+      }
+      if (this._pendingInitDevice === device) {
+        this._pendingInitDevice = null
+        device.destroy()
+      }
+      throw error
+    }
   }
 
   async setCanvas(canvas: HTMLCanvasElement, width: number, height: number): Promise<void> {
@@ -356,6 +415,7 @@ export class WebGPURenderer {
       this.context.configure({
         device: this.device,
         format: this.format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         alphaMode: 'premultiplied'
       })
     }
@@ -714,6 +774,7 @@ export class WebGPURenderer {
   }
 
   private _resetDeviceResources(): void {
+    this._lifecycleGeneration += 1
     this.textures = []
     this.pendingDestroyTextures = []
     this.quadDataBuffers = []
@@ -726,6 +787,8 @@ export class WebGPURenderer {
     this.context = null
     this._initialized = false
     this._initPromise = null
+    this._pendingInitDevice = null
+    this._pendingInitUniformBuffer = null
     this._copyExternalImageSupported = false
     this._maxTextureDimension2D = Number.POSITIVE_INFINITY
   }
@@ -738,15 +801,20 @@ export class WebGPURenderer {
       tex.destroy()
     }
     this.uniformBuffer?.destroy()
+    this._pendingInitUniformBuffer?.destroy()
     for (const buf of this.quadDataBuffers) {
       buf?.destroy()
     }
 
     const device = this.device
+    const pendingDevice = this._pendingInitDevice
     this._resetDeviceResources()
     this._canvas = null
     this._lastCanvasWidth = 0
     this._lastCanvasHeight = 0
     device?.destroy()
+    if (pendingDevice && pendingDevice !== device) {
+      pendingDevice.destroy()
+    }
   }
 }

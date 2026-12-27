@@ -50,7 +50,7 @@ export async function initWasm(): Promise<void> {
   if (wasmModule) return
   if (wasmInitPromise) return wasmInitPromise
 
-  wasmInitPromise = (async () => {
+  const pending = (async () => {
     const mod =
       getWasmVariant() === 'modern'
         ? await import('../../pkg/libbitsub')
@@ -59,7 +59,14 @@ export async function initWasm(): Promise<void> {
     wasmModule = mod
   })()
 
-  return wasmInitPromise
+  wasmInitPromise = pending
+  try {
+    await pending
+  } finally {
+    if (wasmInitPromise === pending) {
+      wasmInitPromise = null
+    }
+  }
 }
 
 /** Check if WASM is initialized. */

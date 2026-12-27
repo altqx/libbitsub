@@ -242,7 +242,7 @@ fn scan_mpeg_pes_spans(
 
         let packet_length = u16::from_be_bytes([data[offset + 4], data[offset + 5]]) as usize;
         let total = 6 + packet_length;
-        if offset + total > data.len() {
+        if data.len() - offset < total {
             break;
         }
 
@@ -255,9 +255,10 @@ fn scan_mpeg_pes_spans(
                     end: offset + payload_end,
                 });
             }
+            offset += total;
+        } else {
+            offset += 1;
         }
-
-        offset += total;
     }
 
     if trailing_noise == TrailingNoiseMode::Discard
@@ -361,15 +362,22 @@ pub fn normalize_es_payload(payload: &[u8]) -> &[u8] {
         data = &data[2..];
     }
 
-    while let Some((last, rest)) = data.split_last() {
-        if *last == STUFFING {
-            data = rest;
-        } else {
+    let mut offset = 0usize;
+    while offset + 6 <= data.len() && data[offset] == SYNC_BYTE {
+        let length = u16::from_be_bytes([data[offset + 4], data[offset + 5]]) as usize;
+        let total = 6 + length;
+        if data.len() - offset < total {
             break;
         }
+        offset += total;
     }
 
-    data
+    let mut end = data.len();
+    while end > offset && data[end - 1] == STUFFING {
+        end -= 1;
+    }
+
+    &data[..end]
 }
 
 /// Iterate segments inside a normalized ES payload until EDS or end.
@@ -553,5 +561,64 @@ mod tests {
         let (spans_d, consumed_d) = scan_timed_stream_spans(b"D", TrailingNoiseMode::Discard);
         assert!(spans_d.is_empty());
         assert_eq!(consumed_d, 0);
+    }
+
+    #[test]
+    fn normalize_es_payload_preserves_trailing_ff_inside_final_segment() {
+        let clut_seg = [
+            SYNC_BYTE,
+            crate::dvb::segment::CLUT_DEFINITION,
+            0x00,
+            0x01,
+            0x00,
+            0x08,
+            0x00,
+            0x00,
+            0x00,
+            0xE1,
+            0x10,
+            0x80,
+            0x80,
+            0xFF,
+        ];
+        assert_eq!(normalize_es_payload(&clut_seg), &clut_seg);
+        assert_eq!(iter_segments(&clut_seg).len(), 1);
+
+        let mut with_prefix_and_stuffing = vec![0x20, 0x00];
+        with_prefix_and_stuffing.extend_from_slice(&clut_seg);
+        with_prefix_and_stuffing.extend_from_slice(&[0xFF, 0xFF]);
+        assert_eq!(normalize_es_payload(&with_prefix_and_stuffing), &clut_seg);
+        assert_eq!(iter_segments(&with_prefix_and_stuffing).len(), 1);
+    }
+
+    #[test]
+    fn scan_mpeg_pes_spans_resynchronizes_after_false_pes_sync() {
+        let payload = [
+            0x20,
+            0x00,
+            SYNC_BYTE,
+            PAGE_COMPOSITION,
+            0x00,
+            0x01,
+            0x00,
+            0x02,
+            0x05,
+            0x10,
+        ];
+        let valid_pes = encode_pes_packet(90_000, &payload);
+
+        let mut overlapping_zero_len = vec![0x00, 0x00, 0x01, 0xBD];
+        overlapping_zero_len.extend_from_slice(&valid_pes);
+        let (units, consumed) = parse_timed_stream(&overlapping_zero_len);
+        assert_eq!(consumed, overlapping_zero_len.len());
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].pts_ms, 1000);
+
+        let mut false_sync_with_len = vec![0x00, 0x00, 0x01, 0xBD, 0x00, 0x10, 0x00, 0x00, 0x00];
+        false_sync_with_len.extend_from_slice(&valid_pes);
+        let (units2, consumed2) = parse_timed_stream(&false_sync_with_len);
+        assert_eq!(consumed2, false_sync_with_len.len());
+        assert_eq!(units2.len(), 1);
+        assert_eq!(units2[0].pts_ms, 1000);
     }
 }

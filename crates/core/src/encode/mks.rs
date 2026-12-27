@@ -5,11 +5,11 @@
 //! (`ContentCompAlgo = 0`), `BlockGroup` + `Block` + `BlockDuration`, and automatic
 //! cluster splitting when relative timestamps exceed `i16::MAX` (32,767 ms).
 
+use std::borrow::Cow;
+
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
-use super::{
-    EncodeCue, EncodeError, RawVobSubTrack, VobSubEncodeOptions, encode_vobsub_raw_track,
-};
+use super::{EncodeCue, EncodeError, RawVobSubTrack, VobSubEncodeOptions, encode_vobsub_raw_track};
 
 const EBML_ID_HEADER: u32 = 0x1A45_DFA3;
 const EBML_ID_VERSION: u32 = 0x4286;
@@ -279,12 +279,16 @@ fn write_tracks_element(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
         write_uint_elem(&mut entry, EBML_ID_TRACK_NUMBER, track_num);
         write_uint_elem(&mut entry, EBML_ID_TRACK_UID, track_uid);
         write_uint_elem(&mut entry, EBML_ID_TRACK_TYPE, MATROSKA_TRACK_TYPE_SUBTITLE);
-        write_uint_elem(&mut entry, EBML_ID_FLAG_DEFAULT, u64::from(track.is_default));
+        write_uint_elem(
+            &mut entry,
+            EBML_ID_FLAG_DEFAULT,
+            u64::from(track.is_default),
+        );
         write_uint_elem(&mut entry, EBML_ID_FLAG_FORCED, u64::from(track.is_forced));
         write_uint_elem(&mut entry, EBML_ID_FLAG_LACING, 0);
 
         let lang3 = iso639_1_to_iso639_2(&track.raw.language);
-        write_str_elem(&mut entry, EBML_ID_LANGUAGE, lang3);
+        write_str_elem(&mut entry, EBML_ID_LANGUAGE, &lang3);
 
         if let Some(bcp47) = track.language_bcp47.as_deref().map(str::trim) {
             if !bcp47.is_empty() {
@@ -298,7 +302,11 @@ fn write_tracks_element(out: &mut Vec<u8>, tracks: &[PreparedTrack]) {
         }
 
         write_str_elem(&mut entry, EBML_ID_CODEC_ID, "S_VOBSUB");
-        write_bin_elem(&mut entry, EBML_ID_CODEC_PRIVATE, track.raw.codec_private.as_bytes());
+        write_bin_elem(
+            &mut entry,
+            EBML_ID_CODEC_PRIVATE,
+            track.raw.codec_private.as_bytes(),
+        );
 
         if track.compression == MksCompression::Zlib {
             let mut comp = Vec::with_capacity(8);
@@ -442,56 +450,117 @@ fn write_f64_elem(out: &mut Vec<u8>, id: u32, value: f64) {
     write_bin_elem(out, id, &value.to_be_bytes());
 }
 
-fn iso639_1_to_iso639_2(lang: &str) -> &str {
+fn iso639_1_to_iso639_2(lang: &str) -> Cow<'static, str> {
     let trimmed = lang.trim();
-    if trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_lowercase()) {
-        return trimmed;
+    let primary = trimmed.split(['-', '_']).next().unwrap_or("");
+    if primary.is_empty() {
+        return Cow::Borrowed("und");
     }
-    match trimmed.to_ascii_lowercase().as_str() {
+    let lower = primary.to_ascii_lowercase();
+    if lower.len() == 3 && lower.bytes().all(|b| b.is_ascii_lowercase()) {
+        return match lower.as_str() {
+            "sqi" => Cow::Borrowed("alb"),
+            "hye" => Cow::Borrowed("arm"),
+            "eus" => Cow::Borrowed("baq"),
+            "mya" => Cow::Borrowed("bur"),
+            "zho" => Cow::Borrowed("chi"),
+            "ces" => Cow::Borrowed("cze"),
+            "nld" => Cow::Borrowed("dut"),
+            "fra" => Cow::Borrowed("fre"),
+            "kat" => Cow::Borrowed("geo"),
+            "deu" => Cow::Borrowed("ger"),
+            "ell" => Cow::Borrowed("gre"),
+            "isl" => Cow::Borrowed("ice"),
+            "mkd" => Cow::Borrowed("mac"),
+            "mri" => Cow::Borrowed("mao"),
+            "msa" => Cow::Borrowed("may"),
+            "fas" => Cow::Borrowed("per"),
+            "ron" => Cow::Borrowed("rum"),
+            "slk" => Cow::Borrowed("slo"),
+            "bod" => Cow::Borrowed("tib"),
+            "cym" => Cow::Borrowed("wel"),
+            _ => Cow::Owned(lower),
+        };
+    }
+    Cow::Borrowed(match lower.as_str() {
         "en" => "eng",
         "ja" => "jpn",
-        "fr" => "fra",
-        "de" => "deu",
+        "fr" => "fre",
+        "de" => "ger",
         "es" => "spa",
         "it" => "ita",
         "pt" => "por",
         "ru" => "rus",
-        "zh" => "zho",
+        "zh" => "chi",
         "ko" => "kor",
         "ar" => "ara",
         "hi" => "hin",
-        "nl" => "nld",
+        "nl" => "dut",
         "pl" => "pol",
         "sv" => "swe",
         "no" | "nb" | "nn" => "nor",
         "da" => "dan",
         "fi" => "fin",
-        "cs" => "ces",
+        "cs" => "cze",
         "tr" => "tur",
-        "el" => "ell",
+        "el" => "gre",
         "he" => "heb",
         "th" => "tha",
         "vi" => "vie",
         "id" => "ind",
-        "ms" => "msa",
+        "ms" => "may",
         "uk" => "ukr",
-        "ro" => "ron",
+        "ro" => "rum",
         "hu" => "hun",
         "bg" => "bul",
         "hr" => "hrv",
         "sr" => "srp",
-        "sk" => "slk",
+        "sk" => "slo",
         "sl" => "slv",
         "ca" => "cat",
-        "eu" => "eus",
-        "fa" => "fas",
+        "eu" => "baq",
+        "fa" => "per",
         "tl" => "tgl",
         "bn" => "ben",
         "ta" => "tam",
         "te" => "tel",
         "ur" => "urd",
+        "sq" => "alb",
+        "hy" => "arm",
+        "my" => "bur",
+        "ka" => "geo",
+        "is" => "ice",
+        "mk" => "mac",
+        "mi" => "mao",
+        "bo" => "tib",
+        "cy" => "wel",
+        "be" => "bel",
+        "bs" => "bos",
+        "et" => "est",
+        "gl" => "glg",
+        "gu" => "guj",
+        "kn" => "kan",
+        "kk" => "kaz",
+        "km" => "khm",
+        "lo" => "lao",
+        "lv" => "lav",
+        "lt" => "lit",
+        "ml" => "mal",
+        "mr" => "mar",
+        "mn" => "mon",
+        "ne" => "nep",
+        "pa" => "pan",
+        "si" => "sin",
+        "sw" => "swa",
+        "af" => "afr",
+        "az" => "aze",
+        "ga" => "gle",
+        "ku" => "kur",
+        "la" => "lat",
+        "mt" => "mlt",
+        "uz" => "uzb",
         _ => "und",
-    }
+    })
 }
 
 #[cfg(test)]
@@ -516,8 +585,16 @@ mod tests {
         let rgba2 = solid_rgba(24, 12, [0, 200, 255, 255]);
 
         let cues = vec![
-            EncodeCue::new(1_000, 3_500, vec![EncodeRegion::from_rgba(80, 360, 32, 16, rgba1.clone())]),
-            EncodeCue::new(45_000, 48_000, vec![EncodeRegion::from_rgba(120, 380, 24, 12, rgba2.clone())]),
+            EncodeCue::new(
+                1_000,
+                3_500,
+                vec![EncodeRegion::from_rgba(80, 360, 32, 16, rgba1.clone())],
+            ),
+            EncodeCue::new(
+                45_000,
+                48_000,
+                vec![EncodeRegion::from_rgba(120, 380, 24, 12, rgba2.clone())],
+            ),
         ];
 
         for compression in [MksCompression::Zlib, MksCompression::None] {
@@ -576,9 +653,13 @@ mod tests {
             }
         }
 
-        let cue = EncodeCue::new(500, 2500, vec![EncodeRegion::from_rgba(32, 64, w, h, rgba.clone())]);
-        let mks = encode_vobsub_mks(&[cue], VobSubEncodeOptions::default())
-            .expect("encode_vobsub_mks");
+        let cue = EncodeCue::new(
+            500,
+            2500,
+            vec![EncodeRegion::from_rgba(32, 64, w, h, rgba.clone())],
+        );
+        let mks =
+            encode_vobsub_mks(&[cue], VobSubEncodeOptions::default()).expect("encode_vobsub_mks");
 
         let mut parser = VobSubParser::new();
         parser.load_from_mks(&mks).expect("load_from_mks");
@@ -601,12 +682,24 @@ mod tests {
                 EncodeCue::new(
                     1_000,
                     3_000,
-                    vec![EncodeRegion::from_rgba(100, 380, 40, 16, solid_rgba(40, 16, [255, 255, 255, 255]))],
+                    vec![EncodeRegion::from_rgba(
+                        100,
+                        380,
+                        40,
+                        16,
+                        solid_rgba(40, 16, [255, 255, 255, 255]),
+                    )],
                 ),
                 EncodeCue::new(
                     40_000,
                     43_000,
-                    vec![EncodeRegion::from_rgba(100, 380, 40, 16, solid_rgba(40, 16, [255, 255, 0, 255]))],
+                    vec![EncodeRegion::from_rgba(
+                        100,
+                        380,
+                        40,
+                        16,
+                        solid_rgba(40, 16, [255, 255, 0, 255]),
+                    )],
                 ),
             ],
             options: VobSubEncodeOptions {
@@ -621,13 +714,17 @@ mod tests {
         };
 
         let track_ja = MksTrackInput {
-            cues: vec![
-                EncodeCue::new(
-                    2_000,
-                    4_500,
-                    vec![EncodeRegion::from_rgba(120, 400, 32, 16, solid_rgba(32, 16, [0, 255, 128, 255]))],
-                ),
-            ],
+            cues: vec![EncodeCue::new(
+                2_000,
+                4_500,
+                vec![EncodeRegion::from_rgba(
+                    120,
+                    400,
+                    32,
+                    16,
+                    solid_rgba(32, 16, [0, 255, 128, 255]),
+                )],
+            )],
             options: VobSubEncodeOptions {
                 language: "ja".to_string(),
                 track_index: 1,
@@ -649,10 +746,8 @@ mod tests {
         assert_eq!(parser.language(), "en");
         assert_eq!(parser.track_id(), "English");
 
-        let tmp_path = std::env::temp_dir().join(format!(
-            "libbitsub_test_multi_{}.mks",
-            std::process::id()
-        ));
+        let tmp_path =
+            std::env::temp_dir().join(format!("libbitsub_test_multi_{}.mks", std::process::id()));
         std::fs::write(&tmp_path, &mks).expect("write temp mks");
 
         if let Ok(output) = Command::new("mkvinfo").arg(&tmp_path).output() {
@@ -663,9 +758,18 @@ mod tests {
                 stdout,
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(stdout.contains("S_VOBSUB"), "mkvinfo missing S_VOBSUB:\n{stdout}");
-            assert!(stdout.contains("English"), "mkvinfo missing English track:\n{stdout}");
-            assert!(stdout.contains("Japanese"), "mkvinfo missing Japanese track:\n{stdout}");
+            assert!(
+                stdout.contains("S_VOBSUB"),
+                "mkvinfo missing S_VOBSUB:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("English"),
+                "mkvinfo missing English track:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("Japanese"),
+                "mkvinfo missing Japanese track:\n{stdout}"
+            );
         }
 
         if let Ok(output) = Command::new("ffprobe")
@@ -719,8 +823,16 @@ mod tests {
     fn external_ffmpeg_verifies_idx_sub_pair() {
         let rgba = solid_rgba(40, 16, [255, 255, 255, 255]);
         let cues = vec![
-            EncodeCue::new(1000, 3000, vec![EncodeRegion::from_rgba(100, 380, 40, 16, rgba.clone())]),
-            EncodeCue::new(4000, 6000, vec![EncodeRegion::from_rgba(120, 400, 40, 16, rgba)]),
+            EncodeCue::new(
+                1000,
+                3000,
+                vec![EncodeRegion::from_rgba(100, 380, 40, 16, rgba.clone())],
+            ),
+            EncodeCue::new(
+                4000,
+                6000,
+                vec![EncodeRegion::from_rgba(120, 400, 40, 16, rgba)],
+            ),
         ];
         let encoded = super::super::encode_vobsub(&cues, VobSubEncodeOptions::default())
             .expect("encode_vobsub");
@@ -838,5 +950,66 @@ mod tests {
         assert_eq!(parser.get_cue_start_time(0), 2500.0);
         let frame = parser.render_at_index(0).expect("render");
         assert_eq!(frame.rgba, rgba);
+    }
+
+    #[test]
+    fn iso639_emits_rfc9559_bibliographic_codes_and_preserves_3letter_codes() {
+        let bibliographic_pairs = [
+            ("fr", "fre"),
+            ("de", "ger"),
+            ("zh", "chi"),
+            ("nl", "dut"),
+            ("cs", "cze"),
+            ("el", "gre"),
+            ("ms", "may"),
+            ("ro", "rum"),
+            ("sk", "slo"),
+            ("eu", "baq"),
+            ("fa", "per"),
+        ];
+        for (input, expected) in bibliographic_pairs {
+            assert_eq!(iso639_1_to_iso639_2(input).as_ref(), expected);
+        }
+
+        assert_eq!(iso639_1_to_iso639_2("ENG").as_ref(), "eng");
+        assert_eq!(iso639_1_to_iso639_2("Fre").as_ref(), "fre");
+        assert_eq!(iso639_1_to_iso639_2("FRA").as_ref(), "fre");
+        assert_eq!(iso639_1_to_iso639_2("slk").as_ref(), "slo");
+        assert_eq!(iso639_1_to_iso639_2("bul").as_ref(), "bul");
+        assert_eq!(iso639_1_to_iso639_2("ben").as_ref(), "ben");
+        assert_eq!(iso639_1_to_iso639_2("fil").as_ref(), "fil");
+
+        let rgba = solid_rgba(16, 8, [255, 255, 255, 255]);
+        let cue = EncodeCue::new(
+            1000,
+            2000,
+            vec![EncodeRegion::from_rgba(16, 16, 16, 8, rgba)],
+        );
+        for (lang_opt, expected_mks_lang) in [
+            ("fr", "fre"),
+            ("slk", "slo"),
+            ("bul", "bul"),
+            ("ben", "ben"),
+            ("rum", "rum"),
+            ("arm", "arm"),
+            ("ind", "ind"),
+            ("fil", "fil"),
+        ] {
+            let mks = encode_vobsub_mks(
+                std::slice::from_ref(&cue),
+                VobSubEncodeOptions {
+                    language: lang_opt.to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("encode_vobsub_mks");
+            let mut parser = VobSubParser::new();
+            parser.load_from_mks(&mks).expect("load_from_mks");
+            assert_eq!(
+                parser.language(),
+                expected_mks_lang,
+                "unexpected MKS language for input {lang_opt:?}"
+            );
+        }
     }
 }

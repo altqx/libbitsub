@@ -197,10 +197,7 @@ impl RgbaColorMap {
         RgbaPaletteLut(self)
     }
 
-    fn into_mapped_palette_lut(
-        mut self,
-        mut map_key: impl FnMut(u32) -> u8,
-    ) -> RgbaPaletteLut {
+    fn into_mapped_palette_lut(mut self, mut map_key: impl FnMut(u32) -> u8) -> RgbaPaletteLut {
         for (&k, v) in self.keys.iter().zip(self.vals.iter_mut()) {
             if k != Self::EMPTY_SLOT_KEY {
                 *v = map_key(k) as u32;
@@ -398,20 +395,20 @@ struct PremulEntry {
 struct KdNode {
     min: [i16; 4],
     max: [i16; 4],
-    entry_count: u8,
+    entry_count: u16,
     right_child_or_start: u16,
 }
 
 impl KdNode {
-    const INTERNAL_NODE_MARKER: u8 = 0;
+    const INTERNAL_NODE_MARKER: u16 = 0;
 
     #[inline]
     fn leaf(min: [i16; 4], max: [i16; 4], start: usize, count: usize) -> Self {
-        debug_assert!(count > 0 && count <= u8::MAX as usize);
+        debug_assert!(count > 0 && count <= u16::MAX as usize);
         Self {
             min,
             max,
-            entry_count: count as u8,
+            entry_count: count as u16,
             right_child_or_start: start as u16,
         }
     }
@@ -549,7 +546,14 @@ impl PaletteMatcher {
         }
 
         if best_range == 0 {
-            nodes.push(KdNode::leaf(min_v, max_v, start, count));
+            let min_pos = entries[start..end]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.idx)
+                .map(|(offset, _)| start + offset)
+                .unwrap();
+            entries.swap(start, min_pos);
+            nodes.push(KdNode::leaf(min_v, max_v, start, 1));
             return node_idx;
         }
 
@@ -713,14 +717,30 @@ fn make_rgba_box(items: &[WeightedRgba], start: usize, end: usize, id: u32) -> (
     let mut total_w = 0u64;
 
     for c in slice {
-        if c.r < min_r { min_r = c.r; }
-        if c.r > max_r { max_r = c.r; }
-        if c.g < min_g { min_g = c.g; }
-        if c.g > max_g { max_g = c.g; }
-        if c.b < min_b { min_b = c.b; }
-        if c.b > max_b { max_b = c.b; }
-        if c.a < min_a { min_a = c.a; }
-        if c.a > max_a { max_a = c.a; }
+        if c.r < min_r {
+            min_r = c.r;
+        }
+        if c.r > max_r {
+            max_r = c.r;
+        }
+        if c.g < min_g {
+            min_g = c.g;
+        }
+        if c.g > max_g {
+            max_g = c.g;
+        }
+        if c.b < min_b {
+            min_b = c.b;
+        }
+        if c.b > max_b {
+            max_b = c.b;
+        }
+        if c.a < min_a {
+            min_a = c.a;
+        }
+        if c.a > max_a {
+            max_a = c.a;
+        }
         total_w = total_w.saturating_add(c.weight);
     }
 
@@ -872,10 +892,26 @@ fn median_cut_rgba(mut items: Vec<WeightedRgba>, target: usize) -> Vec<[u8; 4]> 
                 swa += wa;
                 sw += w;
             }
-            let r = if swa > 0 { ((sr + swa / 2) / swa).min(255) as u8 } else { 0 };
-            let g = if swa > 0 { ((sg + swa / 2) / swa).min(255) as u8 } else { 0 };
-            let b = if swa > 0 { ((sb + swa / 2) / swa).min(255) as u8 } else { 0 };
-            let a = if sw > 0 { ((sa + sw / 2) / sw).clamp(1, 255) as u8 } else { 255 };
+            let r = if swa > 0 {
+                ((sr + swa / 2) / swa).min(255) as u8
+            } else {
+                0
+            };
+            let g = if swa > 0 {
+                ((sg + swa / 2) / swa).min(255) as u8
+            } else {
+                0
+            };
+            let b = if swa > 0 {
+                ((sb + swa / 2) / swa).min(255) as u8
+            } else {
+                0
+            };
+            let a = if sw > 0 {
+                ((sa + sw / 2) / sw).clamp(1, 255) as u8
+            } else {
+                255
+            };
             [r, g, b, a]
         })
         .collect();
@@ -894,12 +930,24 @@ fn make_rgb_box(items: &[WeightedRgb], start: usize, end: usize, id: u32) -> (Cu
     let mut total_w = 0u64;
 
     for c in slice {
-        if c.r < min_r { min_r = c.r; }
-        if c.r > max_r { max_r = c.r; }
-        if c.g < min_g { min_g = c.g; }
-        if c.g > max_g { max_g = c.g; }
-        if c.b < min_b { min_b = c.b; }
-        if c.b > max_b { max_b = c.b; }
+        if c.r < min_r {
+            min_r = c.r;
+        }
+        if c.r > max_r {
+            max_r = c.r;
+        }
+        if c.g < min_g {
+            min_g = c.g;
+        }
+        if c.g > max_g {
+            max_g = c.g;
+        }
+        if c.b < min_b {
+            min_b = c.b;
+        }
+        if c.b > max_b {
+            max_b = c.b;
+        }
         total_w = total_w.saturating_add(c.weight);
     }
 
@@ -1166,7 +1214,10 @@ fn map_rgba_direct_cached(rgba: &[u8], pixel_count: usize, matcher: &PaletteMatc
     let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
     let mut last_idx = 0u8;
 
-    for (dst, chunk) in indices.iter_mut().zip(rgba.chunks_exact(4).take(pixel_count)) {
+    for (dst, chunk) in indices
+        .iter_mut()
+        .zip(rgba.chunks_exact(4).take(pixel_count))
+    {
         if chunk[3] == 0 {
             *dst = 0;
             continue;
@@ -1194,16 +1245,15 @@ fn map_rgba_direct_cached(rgba: &[u8], pixel_count: usize, matcher: &PaletteMatc
     indices
 }
 
-fn map_rgba_with_lookup_table(
-    rgba: &[u8],
-    pixel_count: usize,
-    lut: &RgbaPaletteLut,
-) -> Vec<u8> {
+fn map_rgba_with_lookup_table(rgba: &[u8], pixel_count: usize, lut: &RgbaPaletteLut) -> Vec<u8> {
     let mut indices = vec![0u8; pixel_count];
     let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
     let mut last_idx = 0u8;
 
-    for (dst, chunk) in indices.iter_mut().zip(rgba.chunks_exact(4).take(pixel_count)) {
+    for (dst, chunk) in indices
+        .iter_mut()
+        .zip(rgba.chunks_exact(4).take(pixel_count))
+    {
         if chunk[3] == 0 {
             *dst = 0;
             continue;
@@ -1243,7 +1293,10 @@ pub fn map_rgba_to_palette(
             if palette.len() <= 4 {
                 let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
                 let mut last_idx = 0u8;
-                for (dst, chunk) in indices.iter_mut().zip(rgba.chunks_exact(4).take(pixel_count)) {
+                for (dst, chunk) in indices
+                    .iter_mut()
+                    .zip(rgba.chunks_exact(4).take(pixel_count))
+                {
                     if chunk[3] == 0 {
                         *dst = 0;
                         continue;
@@ -1263,7 +1316,10 @@ pub fn map_rgba_to_palette(
                 let mut cache = RgbaPaletteLut::with_capacity_hint(pixel_count.min(2048));
                 let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
                 let mut last_idx = 0u8;
-                for (dst, chunk) in indices.iter_mut().zip(rgba.chunks_exact(4).take(pixel_count)) {
+                for (dst, chunk) in indices
+                    .iter_mut()
+                    .zip(rgba.chunks_exact(4).take(pixel_count))
+                {
                     if chunk[3] == 0 {
                         *dst = 0;
                         continue;
@@ -1273,8 +1329,9 @@ pub fn map_rgba_to_palette(
                     if key == last_key {
                         *dst = last_idx;
                     } else {
-                        let idx = cache
-                            .get_or_insert_palette_index(key, || matcher.nearest_with_hint(px, last_idx));
+                        let idx = cache.get_or_insert_palette_index(key, || {
+                            matcher.nearest_with_hint(px, last_idx)
+                        });
                         last_key = key;
                         last_idx = idx;
                         *dst = idx;
@@ -2007,7 +2064,7 @@ fn try_horizontal_colcon_split(
     start_row: usize,
     end_row: usize,
     global_palette: &[[u8; 3]; 16],
-    _dither: DitherMode,
+    dither: DitherMode,
     base_colors: [u8; 4],
     base_alphas: [u8; 4],
     total_hist: &[u64; 256],
@@ -2070,47 +2127,76 @@ fn try_horizontal_colcon_split(
         return None;
     }
 
-    let l_matcher = PaletteMatcher::new(&l_pal);
-    let r_matcher = PaletteMatcher::new(&r_pal);
     let mut split_indices = vec![0u8; w * h];
 
-    for row in start_row..=end_row {
-        let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
-        let mut last_idx = 0u8;
-        let row_dst = &mut split_indices[row * w..(row + 1) * w];
-        let row_src = &rgba[row * w * 4..(row + 1) * w * 4];
+    match dither {
+        DitherMode::None => {
+            let l_matcher = PaletteMatcher::new(&l_pal);
+            let r_matcher = PaletteMatcher::new(&r_pal);
+            for row in start_row..=end_row {
+                let mut last_key = RgbaColorMap::EMPTY_SLOT_KEY;
+                let mut last_idx = 0u8;
+                let row_dst = &mut split_indices[row * w..(row + 1) * w];
+                let row_src = &rgba[row * w * 4..(row + 1) * w * 4];
 
-        for (dst, px) in row_dst[..mid].iter_mut().zip(row_src[..mid * 4].chunks_exact(4)) {
-            if px[3] == 0 {
-                *dst = 0;
-                continue;
-            }
-            let rgba_px = [px[0], px[1], px[2], px[3]];
-            let key = RgbaColorMap::pack_visible_key(rgba_px);
-            if key == last_key {
-                *dst = last_idx;
-            } else {
-                let idx = l_matcher.nearest(rgba_px);
-                last_key = key;
-                last_idx = idx;
-                *dst = idx;
+                for (dst, px) in row_dst[..mid]
+                    .iter_mut()
+                    .zip(row_src[..mid * 4].chunks_exact(4))
+                {
+                    if px[3] == 0 {
+                        *dst = 0;
+                        continue;
+                    }
+                    let rgba_px = [px[0], px[1], px[2], px[3]];
+                    let key = RgbaColorMap::pack_visible_key(rgba_px);
+                    if key == last_key {
+                        *dst = last_idx;
+                    } else {
+                        let idx = l_matcher.nearest(rgba_px);
+                        last_key = key;
+                        last_idx = idx;
+                        *dst = idx;
+                    }
+                }
+                last_key = RgbaColorMap::EMPTY_SLOT_KEY;
+                for (dst, px) in row_dst[mid..]
+                    .iter_mut()
+                    .zip(row_src[mid * 4..].chunks_exact(4))
+                {
+                    if px[3] == 0 {
+                        *dst = 0;
+                        continue;
+                    }
+                    let rgba_px = [px[0], px[1], px[2], px[3]];
+                    let key = RgbaColorMap::pack_visible_key(rgba_px);
+                    if key == last_key {
+                        *dst = last_idx;
+                    } else {
+                        let idx = r_matcher.nearest(rgba_px);
+                        last_key = key;
+                        last_idx = idx;
+                        *dst = idx;
+                    }
+                }
             }
         }
-        last_key = RgbaColorMap::EMPTY_SLOT_KEY;
-        for (dst, px) in row_dst[mid..].iter_mut().zip(row_src[mid * 4..].chunks_exact(4)) {
-            if px[3] == 0 {
-                *dst = 0;
-                continue;
+        DitherMode::FloydSteinberg => {
+            let band_h = end_row - start_row + 1;
+            let right_w = w - mid;
+            let mut left_rgba = Vec::with_capacity(mid * band_h * 4);
+            let mut right_rgba = Vec::with_capacity(right_w * band_h * 4);
+            for row in start_row..=end_row {
+                let row_src = &rgba[row * w * 4..(row + 1) * w * 4];
+                left_rgba.extend_from_slice(&row_src[..mid * 4]);
+                right_rgba.extend_from_slice(&row_src[mid * 4..]);
             }
-            let rgba_px = [px[0], px[1], px[2], px[3]];
-            let key = RgbaColorMap::pack_visible_key(rgba_px);
-            if key == last_key {
-                *dst = last_idx;
-            } else {
-                let idx = r_matcher.nearest(rgba_px);
-                last_key = key;
-                last_idx = idx;
-                *dst = idx;
+            let left_idx = map_rgba_floyd_steinberg(&left_rgba, mid, band_h, &l_pal);
+            let right_idx = map_rgba_floyd_steinberg(&right_rgba, right_w, band_h, &r_pal);
+            for (rel_row, row) in (start_row..=end_row).enumerate() {
+                let row_dst = &mut split_indices[row * w..(row + 1) * w];
+                row_dst[..mid].copy_from_slice(&left_idx[rel_row * mid..(rel_row + 1) * mid]);
+                row_dst[mid..]
+                    .copy_from_slice(&right_idx[rel_row * right_w..(rel_row + 1) * right_w]);
             }
         }
     }
@@ -2145,12 +2231,7 @@ mod tests {
 
     #[test]
     fn exact_fast_path_preserves_colors_and_transparent_zero() {
-        let rgba = vec![
-            0, 0, 0, 0,
-            255, 0, 0, 255,
-            0, 255, 0, 128,
-            255, 0, 0, 255,
-        ];
+        let rgba = vec![0, 0, 0, 0, 255, 0, 0, 255, 0, 255, 0, 128, 255, 0, 0, 255];
         let q = quantize_rgba(&rgba, 2, 2, 255, DitherMode::None);
         assert_eq!(q.palette[0], [0, 0, 0, 0]);
         assert_eq!(q.indices[0], 0);
@@ -2176,8 +2257,18 @@ mod tests {
     #[test]
     fn vobsub_colcon_plans_vertical_bands_for_multi_color_cue() {
         let mut rgba = Vec::new();
-        let top_colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255]];
-        let bot_colors = [[255, 255, 0, 255], [0, 255, 255, 255], [255, 0, 255, 255], [255, 255, 0, 255]];
+        let top_colors = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 0, 0, 255],
+        ];
+        let bot_colors = [
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+            [255, 0, 255, 255],
+            [255, 255, 0, 255],
+        ];
         for _ in 0..2 {
             for c in top_colors {
                 rgba.extend_from_slice(&c);
@@ -2188,10 +2279,17 @@ mod tests {
                 rgba.extend_from_slice(&c);
             }
         }
-        let cue = EncodeCue::new(1000, 3000, vec![EncodeRegion::from_rgba(0, 0, 4, 4, rgba.clone())]);
+        let cue = EncodeCue::new(
+            1000,
+            3000,
+            vec![EncodeRegion::from_rgba(0, 0, 4, 4, rgba.clone())],
+        );
         let global = build_global_vobsub_palette(&[cue]);
         let q = quantize_vobsub_cue(&rgba, 4, 4, &global, DitherMode::None, true);
-        assert!(!q.colcon_bands.is_empty(), "expected CHG_COLCON bands for 6-color vertical cue");
+        assert!(
+            !q.colcon_bands.is_empty(),
+            "expected CHG_COLCON bands for 6-color vertical cue"
+        );
     }
 
     #[test]
@@ -2243,7 +2341,11 @@ mod tests {
         let mut rgba = Vec::with_capacity(64 * 32 * 4);
         for y in 0..32u8 {
             for x in 0..64u8 {
-                let a = if !(4..60).contains(&x) { 0 } else { 32 + ((x + y * 3) % 224) };
+                let a = if !(4..60).contains(&x) {
+                    0
+                } else {
+                    32 + ((x + y * 3) % 224)
+                };
                 rgba.extend_from_slice(&[x * 4, y * 8, (x ^ y) * 3, a]);
             }
         }
@@ -2275,11 +2377,18 @@ mod tests {
                 v_rgba[off..off + 4].copy_from_slice(&pal[(x / 8) % 3]);
             }
         }
-        let v_cue = EncodeCue::new(1000, 3000, vec![EncodeRegion::from_rgba(0, 0, w, h, v_rgba.clone())]);
+        let v_cue = EncodeCue::new(
+            1000,
+            3000,
+            vec![EncodeRegion::from_rgba(0, 0, w, h, v_rgba.clone())],
+        );
         let v_global = build_global_vobsub_palette(&[v_cue]);
         let v1 = quantize_vobsub_cue(&v_rgba, w, h, &v_global, DitherMode::None, true);
         let v2 = quantize_vobsub_cue(&v_rgba, w, h, &v_global, DitherMode::None, true);
-        assert_eq!(v1, v2, "CHG_COLCON vertical quantization must be deterministic");
+        assert_eq!(
+            v1, v2,
+            "CHG_COLCON vertical quantization must be deterministic"
+        );
         assert!(!v1.colcon_bands.is_empty());
         let v_off = quantize_vobsub_cue(&v_rgba, w, h, &v_global, DitherMode::None, false);
         assert!(v_off.colcon_bands.is_empty());
@@ -2296,7 +2405,11 @@ mod tests {
                 h_rgba[off..off + 4].copy_from_slice(&c);
             }
         }
-        let h_cue = EncodeCue::new(1000, 3000, vec![EncodeRegion::from_rgba(0, 0, w, h, h_rgba.clone())]);
+        let h_cue = EncodeCue::new(
+            1000,
+            3000,
+            vec![EncodeRegion::from_rgba(0, 0, w, h, h_rgba.clone())],
+        );
         let h_global = build_global_vobsub_palette(&[h_cue]);
         let h1 = quantize_vobsub_cue(&h_rgba, w, h, &h_global, DitherMode::None, true);
         let h2 = quantize_vobsub_cue(&h_rgba, w, h, &h_global, DitherMode::None, true);
@@ -2316,9 +2429,80 @@ mod tests {
                 });
             }
         }
-        let p_cue = EncodeCue::new(1000, 3000, vec![EncodeRegion::from_rgba(0, 0, w, h, p_rgba.clone())]);
+        let p_cue = EncodeCue::new(
+            1000,
+            3000,
+            vec![EncodeRegion::from_rgba(0, 0, w, h, p_rgba.clone())],
+        );
         let p_global = build_global_vobsub_palette(&[p_cue]);
         let p_res = quantize_vobsub_cue(&p_rgba, w, h, &p_global, DitherMode::None, true);
         assert!(p_res.colcon_bands.is_empty());
+    }
+
+    #[test]
+    fn map_rgba_to_palette_handles_degenerate_256_entry_palettes() {
+        let rgba = [
+            200u8, 100, 50, 255, 0, 0, 0, 0, 10, 20, 30, 128, 255, 255, 255, 255,
+        ];
+
+        let all_zero = [[0u8, 0, 0, 0]; 256];
+        let all_same = [[120u8, 180, 240, 255]; 256];
+
+        for pal in [&all_zero[..], &all_same[..]] {
+            for mode in [DitherMode::None, DitherMode::FloydSteinberg] {
+                let out = map_rgba_to_palette(&rgba, 2, 2, pal, mode);
+                assert_eq!(out, vec![0, 0, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_colcon_split_honors_floyd_steinberg_dither() {
+        let (w, h) = (32u16, 12u16);
+        let global: [[u8; 3]; 16] = [
+            [0, 0, 0],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 0],
+            [0, 255, 255],
+            [255, 0, 255],
+            [255, 255, 255],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+        ];
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        for _y in 0..h as usize {
+            for x in 0..w as usize {
+                let px = match x {
+                    0..=3 => [255, 0, 0, 255],
+                    4..=7 => [140, 115, 0, 255],
+                    8..=11 => [0, 255, 0, 255],
+                    12..=15 => [0, 0, 255, 255],
+                    16..=19 => [255, 255, 0, 255],
+                    20..=23 => [140, 255, 115, 255],
+                    24..=27 => [0, 255, 255, 255],
+                    _ => [255, 0, 255, 255],
+                };
+                rgba.extend_from_slice(&px);
+            }
+        }
+
+        let none = quantize_vobsub_cue(&rgba, w, h, &global, DitherMode::None, true);
+        let fs = quantize_vobsub_cue(&rgba, w, h, &global, DitherMode::FloydSteinberg, true);
+
+        assert_eq!(none.colcon_bands.len(), 1);
+        assert_eq!(none.colcon_bands[0].segments.len(), 2);
+        assert_eq!(fs.colcon_bands, none.colcon_bands);
+        assert_ne!(
+            fs.indices, none.indices,
+            "Floyd-Steinberg dithering must affect horizontal CHG_COLCON split output"
+        );
     }
 }

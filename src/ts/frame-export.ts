@@ -71,17 +71,12 @@ function getEmptyFrameSize(
   frame: SubtitleData | SubtitleRenderedFrameData,
   crop: SubtitleFrameCropMode
 ): { width: number; height: number } {
-  if ('imageData' in frame) {
-    return {
-      width: Math.max(1, frame.imageData.width),
-      height: Math.max(1, frame.imageData.height)
-    }
-  }
-
   if (crop === 'screen') {
+    const width = 'imageData' in frame ? frame.screenWidth : frame.width
+    const height = 'imageData' in frame ? frame.screenHeight : frame.height
     return {
-      width: Math.max(1, frame.width),
-      height: Math.max(1, frame.height)
+      width: Math.max(1, width),
+      height: Math.max(1, height)
     }
   }
 
@@ -129,6 +124,76 @@ function isHtmlCanvas(canvas: HTMLCanvasElement | OffscreenCanvas): canvas is HT
   return 'toBlob' in canvas
 }
 
+function cropRenderedFrameToBounds(
+  frame: SubtitleRenderedFrameData,
+  options: SubtitleFrameRenderOptions
+): SubtitleRenderedFrameData | null {
+  const bounds = frame.bounds
+  if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+    return null
+  }
+
+  const targetWidth = bounds.width
+  const targetHeight = bounds.height
+  const maxPixels = options.maxPixels ?? DEFAULT_MAX_EXPORT_PIXELS
+  if (
+    !Number.isSafeInteger(targetWidth) ||
+    !Number.isSafeInteger(targetHeight) ||
+    targetWidth * targetHeight > maxPixels
+  ) {
+    throw new RangeError(`Subtitle frame export of ${targetWidth}x${targetHeight} exceeds the ${maxPixels} pixel limit`)
+  }
+
+  const src = frame.imageData.data
+  const srcWidth = frame.imageData.width
+  const srcHeight = frame.imageData.height
+  const output = new Uint8ClampedArray(targetWidth * targetHeight * 4)
+
+  if (srcWidth > 0 && srcHeight > 0) {
+    const dstX = frame.offsetX - bounds.x
+    const dstY = frame.offsetY - bounds.y
+    const startX = Math.max(0, dstX)
+    const startY = Math.max(0, dstY)
+    const endX = Math.min(targetWidth, dstX + srcWidth)
+    const endY = Math.min(targetHeight, dstY + srcHeight)
+
+    if (startX < endX && startY < endY) {
+      const expectedSrcBytes = srcWidth * srcHeight * 4
+      if (
+        IS_LITTLE_ENDIAN &&
+        (output.byteOffset & 3) === 0 &&
+        (src.byteOffset & 3) === 0 &&
+        src.byteLength >= expectedSrcBytes
+      ) {
+        const output32 = new Uint32Array(output.buffer, output.byteOffset, targetWidth * targetHeight)
+        const src32 = new Uint32Array(src.buffer, src.byteOffset, srcWidth * srcHeight)
+        copyNonOverlappingU32(output32, targetWidth, src32, srcWidth, dstX, dstY, startX, startY, endX, endY)
+      } else {
+        for (let y = startY; y < endY; y += 1) {
+          const srcY = y - dstY
+          for (let x = startX; x < endX; x += 1) {
+            const srcX = x - dstX
+            const srcIndex = (srcY * srcWidth + srcX) * 4
+            const dstIndex = (y * targetWidth + x) * 4
+            blendSourceOver(output, dstIndex, src, srcIndex)
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    imageData: new ImageData(output, targetWidth, targetHeight),
+    bounds: { ...bounds },
+    offsetX: bounds.x,
+    offsetY: bounds.y,
+    screenWidth: frame.screenWidth,
+    screenHeight: frame.screenHeight,
+    crop: 'bounds',
+    compositionCount: frame.compositionCount
+  }
+}
+
 function normalizeRenderedFrame(
   frame: SubtitleData | SubtitleRenderedFrameData,
   options?: SubtitleFrameRenderOptions
@@ -138,7 +203,11 @@ function normalizeRenderedFrame(
       return frame
     }
 
-    return renderFrameData(
+    if (options.crop === 'bounds') {
+      return cropRenderedFrameToBounds(frame, options)
+    }
+
+    const rendered = renderFrameData(
       {
         width: frame.screenWidth,
         height: frame.screenHeight,
@@ -152,6 +221,12 @@ function normalizeRenderedFrame(
       },
       options
     )
+    if (!rendered) return null
+    return {
+      ...rendered,
+      bounds: frame.bounds ? { ...frame.bounds } : null,
+      compositionCount: frame.compositionCount
+    }
   }
 
   return renderFrameData(frame, options)

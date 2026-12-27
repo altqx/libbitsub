@@ -16,10 +16,23 @@ export function setCompiledEncodeWasmModule(module: WebAssembly.Module): void {
   compiledEncodeWasmModule = module
 }
 
+function getRuntimeLocation(): { href?: string; origin?: string } | undefined {
+  if (typeof globalThis.location === 'object' && globalThis.location !== null) {
+    return globalThis.location
+  }
+  if (typeof window !== 'undefined' && typeof window.location === 'object' && window.location !== null) {
+    return window.location
+  }
+  return undefined
+}
+
 function getPublicFallbackUrl(fileName: string): string {
   const path = `/libbitsub/encode/${fileName}`
-  if (typeof window !== 'undefined') {
-    return new URL(path, window.location.origin).href
+  const origin = getRuntimeLocation()?.origin
+  if (typeof origin === 'string' && origin !== 'null') {
+    try {
+      return new URL(path, origin).href
+    } catch {}
   }
   return path
 }
@@ -61,15 +74,48 @@ async function readLocalFileBytes(url: URL): Promise<Uint8Array<ArrayBuffer>> {
   return copy
 }
 
-async function compileWasmFromUrl(url: URL): Promise<WebAssembly.Module> {
-  if (url.protocol === 'file:') {
+function resolveWasmUrl(wasmSource: string | URL | undefined): URL | string {
+  if (wasmSource instanceof URL) {
+    return wasmSource
+  }
+  if (typeof wasmSource === 'string') {
+    try {
+      return new URL(wasmSource)
+    } catch {}
+    const loc = getRuntimeLocation()
+    if (typeof loc?.href === 'string') {
+      try {
+        return new URL(wasmSource, loc.href)
+      } catch {}
+    }
+    if (typeof loc?.origin === 'string' && loc.origin !== 'null') {
+      try {
+        return new URL(wasmSource, loc.origin)
+      } catch {}
+    }
+    try {
+      return new URL(wasmSource, import.meta.url)
+    } catch {}
+    return wasmSource
+  }
+  const defaultUrl = getEncodeWasmUrl()
+  try {
+    return new URL(defaultUrl)
+  } catch {
+    return defaultUrl
+  }
+}
+
+async function compileWasmFromUrl(url: URL | string): Promise<WebAssembly.Module> {
+  if (url instanceof URL && url.protocol === 'file:') {
     const bytes = await readLocalFileBytes(url)
     return await WebAssembly.compile(bytes)
   }
 
   const response = await fetch(url)
   if (!response.ok) {
-    throw new Error(`Failed to fetch encode WASM (${response.status} ${response.statusText}): ${url.href}`)
+    const label = url instanceof URL ? url.href : url
+    throw new Error(`Failed to fetch encode WASM (${response.status} ${response.statusText}): ${label}`)
   }
 
   if (typeof WebAssembly.compileStreaming === 'function') {
@@ -103,45 +149,35 @@ export async function initEncodeWasm(
     const mod = await import('../../pkg-encode/libbitsub_encode')
 
     if (wasmSource instanceof WebAssembly.Module) {
-      compiledEncodeWasmModule = wasmSource
       await mod.default({ module_or_path: wasmSource })
+      compiledEncodeWasmModule = wasmSource
       encodeWasmModule = mod
       return
     }
 
     if (wasmSource instanceof Uint8Array || wasmSource instanceof ArrayBuffer) {
-      const bytes =
+      const bytes: BufferSource =
         wasmSource instanceof ArrayBuffer
           ? wasmSource
-          : wasmSource.byteOffset === 0 && wasmSource.byteLength === wasmSource.buffer.byteLength
-            ? (wasmSource.buffer as ArrayBuffer)
-            : wasmSource.slice().buffer
+          : wasmSource.buffer instanceof ArrayBuffer
+            ? (wasmSource as Uint8Array<ArrayBuffer>)
+            : wasmSource.slice()
       const compiled = await WebAssembly.compile(bytes)
-      compiledEncodeWasmModule = compiled
       await mod.default({ module_or_path: compiled })
+      compiledEncodeWasmModule = compiled
       encodeWasmModule = mod
       return
     }
 
-    const resolvedUrl =
-      wasmSource instanceof URL
-        ? wasmSource
-        : typeof wasmSource === 'string'
-          ? new URL(wasmSource, import.meta.url)
-          : new URL('../../pkg-encode/libbitsub_encode_bg.wasm', import.meta.url)
-
     const compiled =
       !wasmSource && compiledEncodeWasmModule
         ? compiledEncodeWasmModule
-        : await compileWasmFromUrl(resolvedUrl)
-
-    if (!wasmSource) {
-      compiledEncodeWasmModule = compiled
-    } else if (!compiledEncodeWasmModule) {
-      compiledEncodeWasmModule = compiled
-    }
+        : await compileWasmFromUrl(resolveWasmUrl(wasmSource))
 
     await mod.default({ module_or_path: compiled })
+    if (!wasmSource || !compiledEncodeWasmModule) {
+      compiledEncodeWasmModule = compiled
+    }
     encodeWasmModule = mod
   })()
 

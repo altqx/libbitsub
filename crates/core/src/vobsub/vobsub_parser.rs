@@ -539,7 +539,11 @@ impl VobSubParser {
     /// Find the subtitle index for a given timestamp in milliseconds.
     /// Returns -1 if no subtitle should be displayed at this time.
     pub fn find_index_at_timestamp(&mut self, time_ms: f64) -> i32 {
-        if self.timestamps_ms.is_empty() {
+        if self.timestamps_ms.is_empty()
+            || !time_ms.is_finite()
+            || time_ms < 0.0
+            || time_ms > u32::MAX as f64
+        {
             return -1;
         }
 
@@ -608,7 +612,7 @@ impl VobSubParser {
                     Some(dur)
                 } else if let Some(cached) = self
                     .packet_cache
-                    .get(&(cue.range.start as u64))
+                    .get(&(index as u64))
                     .and_then(|p| p.as_ref())
                 {
                     (cached.duration_ms > 0 && cached.duration_ms != 5000)
@@ -817,7 +821,7 @@ impl VobSubParser {
 
     fn cache_key(&self, index: usize) -> Option<u64> {
         if let Some(mks) = self.mks_source.as_ref() {
-            return mks.cues.get(index).map(|cue| cue.range.start as u64);
+            return (index < mks.cues.len()).then_some(index as u64);
         }
         self.idx_data
             .as_ref()?
@@ -831,7 +835,7 @@ impl VobSubParser {
             let Some(cue) = mks.cues.get(index) else {
                 return PacketLookup::NoData;
             };
-            let key = cue.range.start as u64;
+            let key = index as u64;
             if self.packet_cache.contains_key(&key) {
                 return PacketLookup::Ready;
             }
@@ -1222,7 +1226,11 @@ impl VobSubParser {
 
     /// Set the deband threshold (0.0-255.0, default: 64.0).
     pub fn set_deband_threshold(&mut self, threshold: f32) {
-        self.deband_config.threshold = threshold.clamp(0.0, 255.0);
+        self.deband_config.threshold = if threshold.is_nan() {
+            0.0
+        } else {
+            threshold.clamp(0.0, 255.0)
+        };
     }
 
     /// Set the deband sample range in pixels (default: 15).
@@ -2122,17 +2130,31 @@ timestamp: 00:00:05:500, filepos: 00001000
 
         parser.set_deband_threshold(0.0);
         let debanded_zero = parser.render_packet(&packet, &[], &palette, &metadata);
-        let ref_zero = apply_deband_reference(
-            &raw.rgba,
-            width as usize,
-            height as usize,
-            &DebandConfig {
-                enabled: true,
-                threshold: 0.0,
-                ..Default::default()
-            },
-        );
-        assert_eq!(debanded_zero.rgba, ref_zero);
+        assert_eq!(debanded_zero.rgba, raw.rgba);
+
+        parser.set_deband_threshold(f32::NAN);
+        let debanded_nan = parser.render_packet(&packet, &[], &palette, &metadata);
+        assert_eq!(debanded_nan.rgba, raw.rgba);
+    }
+
+    #[test]
+    fn find_index_at_timestamp_rejects_negative_nan_and_out_of_range_timestamps() {
+        let idx = "\
+size: 720x480
+timestamp: 00:00:00:000, filepos: 00000000
+timestamp: 00:00:05:000, filepos: 00001000
+";
+        let mut parser = VobSubParser::new();
+        parser.load_from_idx(idx);
+
+        assert_eq!(parser.find_index_at_timestamp(0.0), 0);
+        assert_eq!(parser.find_index_at_timestamp(1000.0), 0);
+        assert_eq!(parser.find_index_at_timestamp(-0.001), -1);
+        assert_eq!(parser.find_index_at_timestamp(-500.0), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::NAN), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::INFINITY), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::NEG_INFINITY), -1);
+        assert_eq!(parser.find_index_at_timestamp(u32::MAX as f64 + 1.0), -1);
     }
 
     #[test]

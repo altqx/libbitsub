@@ -38,6 +38,18 @@ function freeWasm(handle) {
     }
 }
 
+function createAndRegisterParser(map, sessionId, ParserCtor, loadFn) {
+    const parser = new ParserCtor();
+    try {
+        const result = loadFn(parser);
+        map.set(sessionId, parser);
+        return { parser, result };
+    } catch (error) {
+        freeWasm(parser);
+        throw error;
+    }
+}
+
 function checkAndUpdateEpoch(sessionId, epoch) {
     if (epoch === undefined) return true;
     const current = sessionEpochs.get(sessionId) || 0;
@@ -445,7 +457,7 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
             return presentCachedEntryToOffscreen(surface, emptyEntry, canvasWidth, canvasHeight, settings);
         }
 
-        if (totalBytes <= OFFSCREEN_CACHE_MAX_BYTES) {
+        if (!renderIssue && totalBytes <= OFFSCREEN_CACHE_MAX_BYTES) {
             const cachedComps = [];
             let allUploaded = true;
             for (const m of compMeta) {
@@ -460,6 +472,8 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
                 const compCanvas = new OffscreenCanvas(m.width, m.height);
                 const compCtx = compCanvas.getContext('2d', { alpha: true });
                 if (!compCtx) {
+                    compCanvas.width = 0;
+                    compCanvas.height = 0;
                     allUploaded = false;
                     break;
                 }
@@ -481,9 +495,7 @@ function presentWasmFrameToOffscreen(surface, cacheKey, rendered, isVobSub, rend
                     bounds: getCompositionBounds(cachedComps),
                     bytes: totalBytes
                 };
-                if (!renderIssue) {
-                    setOffscreenCachedFrame(surface, cacheKey, entry);
-                }
+                setOffscreenCachedFrame(surface, cacheKey, entry);
                 return presentCachedEntryToOffscreen(surface, entry, canvasWidth, canvasHeight, settings);
             }
             for (const comp of cachedComps) {
@@ -634,13 +646,15 @@ self.onmessage = async function(event) {
             }
             case 'loadPgs': {
                 disposeSession(request.sessionId);
-                const parser = new wasmModule.PgsParser();
-                const count = parser.parse(new Uint8Array(request.data));
-                const timestamps = parser.getTimestamps();
-                pgsParsers.set(request.sessionId, parser);
+                const { result } = createAndRegisterParser(pgsParsers, request.sessionId, wasmModule.PgsParser, (parser) => {
+                    const count = parser.parse(new Uint8Array(request.data));
+                    const timestamps = parser.getTimestamps();
+                    const metadata = buildPgsMetadata(parser);
+                    return { count, timestamps, metadata };
+                });
                 postResponse(
-                    { type: 'pgsLoaded', count, byteLength: request.data.byteLength, metadata: buildPgsMetadata(parser), timestamps },
-                    [timestamps.buffer],
+                    { type: 'pgsLoaded', count: result.count, byteLength: request.data.byteLength, metadata: result.metadata, timestamps: result.timestamps },
+                    [result.timestamps.buffer],
                     _id
                 );
                 break;
@@ -710,14 +724,16 @@ self.onmessage = async function(event) {
             }
             case 'loadDvb': {
                 disposeSession(request.sessionId);
-                const parser = new wasmModule.DvbParser();
-                const count = parser.parse(new Uint8Array(request.data));
-                const timestamps = parser.getTimestamps();
-                const endTimestamps = parser.getEndTimestamps();
-                dvbParsers.set(request.sessionId, parser);
+                const { result } = createAndRegisterParser(dvbParsers, request.sessionId, wasmModule.DvbParser, (parser) => {
+                    const count = parser.parse(new Uint8Array(request.data));
+                    const timestamps = parser.getTimestamps();
+                    const endTimestamps = parser.getEndTimestamps();
+                    const metadata = buildDvbMetadata(parser);
+                    return { count, timestamps, endTimestamps, metadata };
+                });
                 postResponse(
-                    { type: 'dvbLoaded', count, byteLength: request.data.byteLength, metadata: buildDvbMetadata(parser), timestamps, endTimestamps },
-                    [timestamps.buffer, endTimestamps.buffer],
+                    { type: 'dvbLoaded', count: result.count, byteLength: request.data.byteLength, metadata: result.metadata, timestamps: result.timestamps, endTimestamps: result.endTimestamps },
+                    [result.timestamps.buffer, result.endTimestamps.buffer],
                     _id
                 );
                 break;
@@ -795,35 +811,39 @@ self.onmessage = async function(event) {
             }
             case 'loadVobSub': {
                 disposeSession(request.sessionId);
-                const parser = new wasmModule.VobSubParser();
-                parser.loadFromData(request.idxContent, new Uint8Array(request.subData));
-                const timestamps = parser.getTimestamps();
-                vobSubParsers.set(request.sessionId, parser);
+                const { parser, result } = createAndRegisterParser(vobSubParsers, request.sessionId, wasmModule.VobSubParser, (p) => {
+                    p.loadFromData(request.idxContent, new Uint8Array(request.subData));
+                    const timestamps = p.getTimestamps();
+                    const metadata = buildVobSubMetadata(p);
+                    return { timestamps, metadata };
+                });
                 postResponse(
-                    { type: 'vobSubLoaded', count: parser.count, metadata: buildVobSubMetadata(parser), timestamps },
-                    [timestamps.buffer],
+                    { type: 'vobSubLoaded', count: parser.count, metadata: result.metadata, timestamps: result.timestamps },
+                    [result.timestamps.buffer],
                     _id
                 );
                 break;
             }
             case 'loadVobSubIdx': {
                 disposeSession(request.sessionId);
-                const parser = new wasmModule.VobSubParser();
-                parser.loadFromIdx(request.idxContent);
-                const timestamps = parser.getTimestamps();
-                const filePositions = parser.getCueFilePositions();
-                vobSubParsers.set(request.sessionId, parser);
+                const { parser, result } = createAndRegisterParser(vobSubParsers, request.sessionId, wasmModule.VobSubParser, (p) => {
+                    p.loadFromIdx(request.idxContent);
+                    const timestamps = p.getTimestamps();
+                    const filePositions = p.getCueFilePositions();
+                    const metadata = buildVobSubMetadata(p);
+                    return { timestamps, filePositions, metadata };
+                });
                 postResponse(
                     {
                         type: 'vobSubProgress',
                         count: parser.count,
                         partial: true,
                         hasSubData: !!parser.hasSubData,
-                        metadata: buildVobSubMetadata(parser),
-                        timestamps,
-                        filePositions
+                        metadata: result.metadata,
+                        timestamps: result.timestamps,
+                        filePositions: result.filePositions
                     },
-                    [timestamps.buffer, filePositions.buffer],
+                    [result.timestamps.buffer, result.filePositions.buffer],
                     _id
                 );
                 break;
@@ -906,26 +926,30 @@ self.onmessage = async function(event) {
             }
             case 'loadVobSubMks': {
                 disposeSession(request.sessionId);
-                const parser = new wasmModule.VobSubParser();
-                parser.loadFromMks(new Uint8Array(request.subData));
-                const timestamps = parser.getTimestamps();
-                vobSubParsers.set(request.sessionId, parser);
+                const { parser, result } = createAndRegisterParser(vobSubParsers, request.sessionId, wasmModule.VobSubParser, (p) => {
+                    p.loadFromMks(new Uint8Array(request.subData));
+                    const timestamps = p.getTimestamps();
+                    const metadata = buildVobSubMetadata(p);
+                    return { timestamps, metadata };
+                });
                 postResponse(
-                    { type: 'vobSubLoaded', count: parser.count, metadata: buildVobSubMetadata(parser), timestamps },
-                    [timestamps.buffer],
+                    { type: 'vobSubLoaded', count: parser.count, metadata: result.metadata, timestamps: result.timestamps },
+                    [result.timestamps.buffer],
                     _id
                 );
                 break;
             }
             case 'loadVobSubOnly': {
                 disposeSession(request.sessionId);
-                const parser = new wasmModule.VobSubParser();
-                parser.loadFromSubOnly(new Uint8Array(request.subData));
-                const timestamps = parser.getTimestamps();
-                vobSubParsers.set(request.sessionId, parser);
+                const { parser, result } = createAndRegisterParser(vobSubParsers, request.sessionId, wasmModule.VobSubParser, (p) => {
+                    p.loadFromSubOnly(new Uint8Array(request.subData));
+                    const timestamps = p.getTimestamps();
+                    const metadata = buildVobSubMetadata(p);
+                    return { timestamps, metadata };
+                });
                 postResponse(
-                    { type: 'vobSubLoaded', count: parser.count, metadata: buildVobSubMetadata(parser), timestamps },
-                    [timestamps.buffer],
+                    { type: 'vobSubLoaded', count: parser.count, metadata: result.metadata, timestamps: result.timestamps },
+                    [result.timestamps.buffer],
                     _id
                 );
                 break;

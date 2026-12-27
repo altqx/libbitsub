@@ -54,20 +54,39 @@ function assertVideo(video: HTMLVideoElement | null | undefined): HTMLVideoEleme
   return video
 }
 
+function mergeDisplaySettings(
+  base: Partial<SubtitleDisplaySettings> | undefined,
+  patch: Partial<SubtitleDisplaySettings>
+): Partial<SubtitleDisplaySettings> {
+  const merged: Partial<SubtitleDisplaySettings> = base ? { ...base } : {}
+  if (patch.scale !== undefined) merged.scale = patch.scale
+  if (patch.aspectMode !== undefined) merged.aspectMode = patch.aspectMode
+  if (patch.verticalOffset !== undefined) merged.verticalOffset = patch.verticalOffset
+  if (patch.horizontalOffset !== undefined) merged.horizontalOffset = patch.horizontalOffset
+  if (patch.horizontalAlign !== undefined) merged.horizontalAlign = patch.horizontalAlign
+  if (patch.bottomPadding !== undefined) merged.bottomPadding = patch.bottomPadding
+  if (patch.safeArea !== undefined) merged.safeArea = patch.safeArea
+  if (patch.opacity !== undefined) merged.opacity = patch.opacity
+  return merged
+}
+
 /**
  * Attach a disposable controller to a video element, or pass `null` to defer binding until {@link BitSubController.setVideo}.
  * Call {@link BitSubController.load} to start a track, or pass source fields to auto-load once a video is bound.
  */
-export function attachBitSub(
-  video: HTMLVideoElement | null,
-  options: AttachBitSubOptions = {}
-): BitSubController {
+export function attachBitSub(video: HTMLVideoElement | null, options: AttachBitSubOptions = {}): BitSubController {
   const { autoLoad = true, ...initialSource } = options
   let disposed = false
   let boundVideo: HTMLVideoElement | null = video
   let renderer: BitSubRenderer | null = null
   let activeSource: BitSubSourceOptions | null =
-    autoLoad && hasSubtitleSource(initialSource) ? { ...initialSource } : null
+    autoLoad && hasSubtitleSource(initialSource)
+      ? initialSource.displaySettings
+        ? { ...initialSource, displaySettings: { ...initialSource.displaySettings } }
+        : { ...initialSource }
+      : null
+  let pendingDisplaySettings: Partial<SubtitleDisplaySettings> | undefined =
+    activeSource === null && initialSource.displaySettings ? { ...initialSource.displaySettings } : undefined
 
   const clearRenderer = (): void => {
     if (!renderer) return
@@ -103,7 +122,16 @@ export function attachBitSub(
         throw new Error('BitSubController.load requires subUrl, subContent, or a detectable fileName')
       }
 
-      activeSource = { ...source }
+      const nextDisplaySettings = source.displaySettings
+        ? pendingDisplaySettings
+          ? mergeDisplaySettings(pendingDisplaySettings, source.displaySettings)
+          : { ...source.displaySettings }
+        : pendingDisplaySettings
+          ? { ...pendingDisplaySettings }
+          : undefined
+      pendingDisplaySettings = undefined
+      activeSource =
+        nextDisplaySettings !== undefined ? { ...source, displaySettings: nextDisplaySettings } : { ...source }
       return materializeRenderer(activeVideo, activeSource)
     },
     clear(): void {
@@ -116,16 +144,41 @@ export function attachBitSub(
       disposed = true
       clearRenderer()
       activeSource = null
+      pendingDisplaySettings = undefined
       boundVideo = null
     },
     getDisplaySettings(): SubtitleDisplaySettings | null {
       return renderer?.getDisplaySettings() ?? null
     },
     setDisplaySettings(settings: Partial<SubtitleDisplaySettings>): void {
-      renderer?.setDisplaySettings(settings)
+      if (disposed) return
+      if (renderer) {
+        renderer.setDisplaySettings(settings)
+        if (activeSource) {
+          activeSource = {
+            ...activeSource,
+            displaySettings: { ...renderer.getDisplaySettings() }
+          }
+        }
+        return
+      }
+      if (activeSource) {
+        activeSource = {
+          ...activeSource,
+          displaySettings: mergeDisplaySettings(activeSource.displaySettings, settings)
+        }
+        return
+      }
+      pendingDisplaySettings = mergeDisplaySettings(pendingDisplaySettings, settings)
     },
     resetDisplaySettings(): void {
+      if (disposed) return
       renderer?.resetDisplaySettings()
+      if (activeSource) {
+        const { displaySettings: _discarded, ...rest } = activeSource
+        activeSource = rest
+      }
+      pendingDisplaySettings = undefined
     },
     getStats(): SubtitleRendererStats | null {
       return renderer?.getStats() ?? null

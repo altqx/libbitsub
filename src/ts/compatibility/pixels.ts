@@ -34,6 +34,21 @@ export function fingerprintRgba(data: ArrayLike<number>): string {
 }
 
 export function diffPixels(actual: RgbaPixels, expected: RgbaPixels): PixelDiffStats {
+  if (
+    !Number.isInteger(actual.width) ||
+    !Number.isInteger(actual.height) ||
+    actual.width < 0 ||
+    actual.height < 0 ||
+    !Number.isInteger(expected.width) ||
+    !Number.isInteger(expected.height) ||
+    expected.width < 0 ||
+    expected.height < 0
+  ) {
+    throw new Error(
+      `invalid dimensions: actual ${actual.width}x${actual.height}, expected ${expected.width}x${expected.height}`
+    )
+  }
+
   if (actual.width !== expected.width || actual.height !== expected.height) {
     throw new Error(
       `size mismatch: actual ${actual.width}x${actual.height} vs expected ${expected.width}x${expected.height}`
@@ -41,11 +56,23 @@ export function diffPixels(actual: RgbaPixels, expected: RgbaPixels): PixelDiffS
   }
 
   const totalPixels = actual.width * actual.height
+  const expectedBytes = totalPixels * 4
+  if (actual.data.length < expectedBytes) {
+    throw new Error(
+      `actual pixel buffer too short: got ${actual.data.length} bytes, expected at least ${expectedBytes} for ${actual.width}x${actual.height}`
+    )
+  }
+  if (expected.data.length < expectedBytes) {
+    throw new Error(
+      `expected pixel buffer too short: got ${expected.data.length} bytes, expected at least ${expectedBytes} for ${expected.width}x${expected.height}`
+    )
+  }
+
   let maxChannelDelta = 0
   let sumChannelDelta = 0
   let mismatchedPixels = 0
 
-  for (let i = 0; i < totalPixels * 4; i += 4) {
+  for (let i = 0; i < expectedBytes; i += 4) {
     let pixelDelta = 0
     for (let c = 0; c < 4; c += 1) {
       const delta = Math.abs(actual.data[i + c]! - expected.data[i + c]!)
@@ -58,7 +85,7 @@ export function diffPixels(actual: RgbaPixels, expected: RgbaPixels): PixelDiffS
 
   return {
     maxChannelDelta,
-    meanChannelDelta: totalPixels === 0 ? 0 : sumChannelDelta / (totalPixels * 4),
+    meanChannelDelta: totalPixels === 0 ? 0 : sumChannelDelta / expectedBytes,
     mismatchedPixels,
     totalPixels
   }
@@ -71,7 +98,7 @@ export function assertPixelsMatch(
 ): void {
   const maxAllowed = options.maxChannelDelta ?? 0
   const stats = diffPixels(actual, expected)
-  if (stats.maxChannelDelta > maxAllowed) {
+  if (!(stats.maxChannelDelta <= maxAllowed)) {
     const label = options.label ? `${options.label}: ` : ''
     throw new Error(
       `${label}pixel mismatch maxDelta=${stats.maxChannelDelta} (allowed ${maxAllowed}), ` +
@@ -82,10 +109,5 @@ export function assertPixelsMatch(
 
 export function samplePixel(pixels: RgbaPixels, x: number, y: number): [number, number, number, number] {
   const index = (y * pixels.width + x) * 4
-  return [
-    pixels.data[index]!,
-    pixels.data[index + 1]!,
-    pixels.data[index + 2]!,
-    pixels.data[index + 3]!
-  ]
+  return [pixels.data[index]!, pixels.data[index + 1]!, pixels.data[index + 2]!, pixels.data[index + 3]!]
 }

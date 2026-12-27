@@ -6,6 +6,7 @@ import { renderFrameData } from './frame-export'
 import { PgsRenderer } from './renderers'
 import type { SubtitleCompositionData, SubtitleData } from './types'
 import { trimTransparentImageData } from './utils'
+import { initWasm } from './wasm'
 import { WebGL2Renderer } from './webgl2-renderer'
 import { WebGPURenderer } from './webgpu-renderer'
 
@@ -1038,6 +1039,7 @@ describe('React useBitSub in-place updates and subContent identity', () => {
   }
 
   test('updates displaySettings, timeOffset, cacheLimit, prefetchWindow, and debug in-place without recreating or refetching, and reloads when subContent reference changes', async () => {
+    await initWasm()
     installImageData()
     const ctx2d = { clearRect() {}, save() {}, restore() {}, putImageData() {}, drawImage() {}, globalAlpha: 1 }
     ;(globalThis as any).Worker = undefined
@@ -1061,9 +1063,13 @@ describe('React useBitSub in-place updates and subContent identity', () => {
     const bufB = new Uint8Array([0x50, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0]).buffer
 
     let fetchCount = 0
-    ;(globalThis as any).fetch = async () => {
-      fetchCount++
-      return new Response(bufA.slice(0), { status: 200 })
+    ;(globalThis as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === 'https://example.com/test.sup') {
+        fetchCount++
+        return new Response(bufA.slice(0), { status: 200 })
+      }
+      return savedGlobals.fetch(input, init)
     }
 
     const video = {

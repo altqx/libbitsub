@@ -124,11 +124,7 @@ const DVB_FRAME_MAGIC_V = 0x56
 const DVB_FRAME_HEADER_BYTES = 10
 
 function hasDvFrameHeader(binary: Uint8Array): boolean {
-  return (
-    binary.length >= DVB_FRAME_HEADER_BYTES &&
-    binary[0] === DVB_FRAME_MAGIC_D &&
-    binary[1] === DVB_FRAME_MAGIC_V
-  )
+  return binary.length >= DVB_FRAME_HEADER_BYTES && binary[0] === DVB_FRAME_MAGIC_D && binary[1] === DVB_FRAME_MAGIC_V
 }
 
 function looksLikeDvbBinary(binary: Uint8Array): boolean {
@@ -324,7 +320,7 @@ function looksLikeMksBinary(binary: Uint8Array): boolean {
 }
 
 function looksLikeVobSubBinary(binary: Uint8Array): boolean {
-  const limit = Math.min(binary.length - 3, 65536)
+  const limit = Math.min(binary.length - 4, 65536)
 
   for (let index = 0; index <= limit; index++) {
     if (binary[index] !== 0x00 || binary[index + 1] !== 0x00 || binary[index + 2] !== 0x01) {

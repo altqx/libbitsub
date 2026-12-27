@@ -58,7 +58,7 @@ pub fn parse_srt(input: &str) -> Result<ParsedTextDocument, EncodeError> {
                 i += 1;
                 break;
             }
-            if !payload_lines.is_empty() && is_next_cue_start(&lines, i) {
+            if is_next_cue_start(&lines, i) {
                 break;
             }
             payload_lines.push(line);
@@ -321,7 +321,8 @@ fn parse_srt_payload(lines: &[&str]) -> (Option<u8>, Vec<StyledSpan>) {
                     }
 
                     if !no_more_gt {
-                        if let Some((tag_end, action)) = parse_html_tag(line, pos, &mut no_more_gt) {
+                        if let Some((tag_end, action)) = parse_html_tag(line, pos, &mut no_more_gt)
+                        {
                             flush_text(&mut text_buf, &state, &mut spans);
                             match action {
                                 HtmlTagAction::Bold(v) => state.bold = v,
@@ -416,7 +417,11 @@ enum HtmlTagAction {
     LineBreak,
 }
 
-fn parse_html_tag(line: &str, start: usize, no_more_gt: &mut bool) -> Option<(usize, HtmlTagAction)> {
+fn parse_html_tag(
+    line: &str,
+    start: usize,
+    no_more_gt: &mut bool,
+) -> Option<(usize, HtmlTagAction)> {
     let rest = &line[start + 1..];
     let mut quote: Option<u8> = None;
     let mut close_rel = None;
@@ -516,11 +521,15 @@ fn parse_font_attributes(attrs: &str) -> FontFrame {
         while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
             i += 1;
         }
-        let key = &attrs[key_start..i];
-        if key.is_empty() {
-            i += 1;
+        if i == key_start {
+            if let Some(ch) = attrs[i..].chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
             continue;
         }
+        let key = &attrs[key_start..i];
 
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -649,31 +658,36 @@ fn parse_brace_tag(line: &str, start: usize, close_abs: usize) -> Option<(usize,
 }
 
 fn extract_ass_alignment_from_block(inner: &str) -> Option<u8> {
-    let mut found = None;
     for part in inner.split('\\').skip(1) {
-        if part.len() >= 2 && part[..2].eq_ignore_ascii_case("an") {
+        if part
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"an"))
+        {
             let rest = &part[2..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(n) = digits.parse::<u8>() {
-                if (1..=9).contains(&n) && found.is_none() {
-                    found = Some(n);
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if let Ok(n) = rest[..digits_len].parse::<u8>() {
+                if (1..=9).contains(&n) {
+                    return Some(n);
                 }
             }
-        } else if part.starts_with('a') || part.starts_with('A') {
+        } else if part.starts_with(['a', 'A']) {
             let rest = &part[1..];
-            if !(rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("lpha")) {
-                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(ssa) = digits.parse::<u8>() {
+            if !rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"lpha"))
+            {
+                let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if let Ok(ssa) = rest[..digits_len].parse::<u8>() {
                     if let Some(numpad) = ssa_to_ass_alignment(ssa) {
-                        if found.is_none() {
-                            found = Some(numpad);
-                        }
+                        return Some(numpad);
                     }
                 }
             }
         }
     }
-    found
+    None
 }
 
 fn ssa_to_ass_alignment(ssa: u8) -> Option<u8> {
@@ -756,6 +770,9 @@ fn parse_html_color(raw: &str) -> Option<[u8; 3]> {
 }
 
 fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
@@ -980,9 +997,11 @@ Lower index
         );
 
         assert_eq!(spans[3].content, SpanContent::Text("D".into()));
-        assert!(spans[3]
-            .overrides
-            .contains(&OverrideOp::PrimaryColor([255, 255, 0])));
+        assert!(
+            spans[3]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([255, 255, 0]))
+        );
 
         assert_eq!(spans[4].content, SpanContent::Text("E".into()));
         assert!(spans[4].overrides.is_empty());
@@ -1107,11 +1126,91 @@ Lower index
         let trailing_brace = format!("{}}}", "{x ".repeat(10_000));
         let srt2 = format!("1\n00:00:01,000 --> 00:00:02,000\n{trailing_brace}\n");
         let doc2 = parse_srt(&srt2).unwrap();
-        assert_eq!(doc2.events[0].spans[0].content, SpanContent::Text(trailing_brace));
+        assert_eq!(
+            doc2.events[0].spans[0].content,
+            SpanContent::Text(trailing_brace)
+        );
 
         let quoted_lt = "<\"".repeat(15_000);
         let srt3 = format!("1\n00:00:01,000 --> 00:00:02,000\n{quoted_lt}\n");
         let doc3 = parse_srt(&srt3).unwrap();
-        assert_eq!(doc3.events[0].spans[0].content, SpanContent::Text(quoted_lt));
+        assert_eq!(
+            doc3.events[0].spans[0].content,
+            SpanContent::Text(quoted_lt)
+        );
+    }
+
+    #[test]
+    fn handles_non_ascii_in_ass_blocks_font_attrs_and_hex_colors() {
+        let srt = "\
+1
+00:00:01,000 --> 00:00:02,000
+{\\€}{\\aé}{\\日本語}{\\a12€\\an8}<font color=\"red\"\u{00A0}size=\"20\">A</font><font é>B</font><font color=\"#€\">C</font><font color=\"#中文\">D</font>
+";
+        let doc = parse_srt(srt).unwrap();
+        assert_eq!(doc.events.len(), 1);
+        assert_eq!(doc.events[0].alignment_override, Some(8));
+        assert_eq!(
+            doc.events[0].spans[0].content,
+            SpanContent::Text("A".into())
+        );
+        assert!(
+            doc.events[0].spans[0]
+                .overrides
+                .contains(&OverrideOp::PrimaryColor([255, 0, 0]))
+        );
+        assert!(
+            doc.events[0].spans[0]
+                .overrides
+                .contains(&OverrideOp::FontSize(20.0))
+        );
+    }
+
+    #[test]
+    fn empty_cue_without_blank_line_does_not_swallow_next_cue() {
+        let unnumbered = "\
+00:00:01,000 --> 00:00:02,000
+00:00:03,000 --> 00:00:04,000
+Hello
+";
+        let doc1 = parse_srt(unnumbered).unwrap();
+        assert_eq!(doc1.events.len(), 1);
+        assert_eq!(doc1.events[0].start_ms, 3000);
+        assert_eq!(doc1.events[0].end_ms, 4000);
+        assert_eq!(
+            doc1.events[0].spans[0].content,
+            SpanContent::Text("Hello".into())
+        );
+
+        let numbered = "\
+1
+00:00:01,000 --> 00:00:02,000
+2
+00:00:03,000 --> 00:00:04,000
+World
+";
+        let doc2 = parse_srt(numbered).unwrap();
+        assert_eq!(doc2.events.len(), 1);
+        assert_eq!(doc2.events[0].start_ms, 3000);
+        assert_eq!(
+            doc2.events[0].spans[0].content,
+            SpanContent::Text("World".into())
+        );
+
+        let numeric_dialogue = "\
+1
+00:00:01,000 --> 00:00:02,000
+42
+
+2
+00:00:03,000 --> 00:00:04,000
+Answer
+";
+        let doc3 = parse_srt(numeric_dialogue).unwrap();
+        assert_eq!(doc3.events.len(), 2);
+        assert_eq!(
+            doc3.events[0].spans[0].content,
+            SpanContent::Text("42".into())
+        );
     }
 }

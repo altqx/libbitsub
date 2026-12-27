@@ -117,6 +117,12 @@ function resolveCoalesceBytes(options: AssetFetchOptions): number {
   return value !== undefined && Number.isFinite(value) && value >= 0 ? Math.floor(value) : DEFAULT_COALESCE_CHUNK_BYTES
 }
 
+function resolveRangeConcurrency(options: AssetFetchOptions): number {
+  const value = options.rangeConcurrency
+  if (value === undefined || !Number.isFinite(value)) return DEFAULT_RANGE_CONCURRENCY
+  return Math.max(1, Math.min(8, Math.floor(value)))
+}
+
 function resolveAdaptiveRangeChunkSize(size: number, explicit?: number): number {
   if (explicit !== undefined && Number.isFinite(explicit) && explicit >= 1) {
     return Math.max(1, Math.floor(explicit))
@@ -339,9 +345,7 @@ export async function probeRangeSupport(url: string, options: AssetFetchOptions 
     })
 
     if (response.status === 206) {
-      const size =
-        parseContentRangeTotal(response.headers.get('content-range')) ??
-        parseContentLength(response.headers.get('content-length'))
+      const size = parseContentRangeTotal(response.headers.get('content-range'))
       try {
         await response.body?.cancel()
       } catch {}
@@ -539,12 +543,14 @@ async function fetchStreamingWithResume(
   let lastStrategy: AssetFetchStrategy = 'stream'
   let retriesUsed = 0
   let maxReportedLoaded = -1
+  let lastReportedTotal: number | null = null
 
   const emitProgressOnce = (progress: AssetFetchProgress, force = false): void => {
     if (!options.onProgress) return
     if (progress.loaded < maxReportedLoaded) return
     if (!force && progress.loaded === maxReportedLoaded) return
     maxReportedLoaded = progress.loaded
+    lastReportedTotal = progress.total
     options.onProgress(progress)
   }
 
@@ -562,7 +568,7 @@ async function fetchStreamingWithResume(
       }
     }
     loaded = 0
-    expectedTotal = knownSize
+    expectedTotal = null
     initialEtag = null
     initialLastModified = null
     accumulator = null
@@ -733,7 +739,7 @@ async function fetchStreamingWithResume(
         skipBytes = loaded
       }
       if (headerTotal != null) {
-        expectedTotal = expectedTotal ?? headerTotal
+        expectedTotal = headerTotal
       }
     }
 
@@ -792,13 +798,20 @@ async function fetchStreamingWithResume(
         }
         emitProgressOnce(progress)
       }
+      if (!hasEncoding && expectedTotal != null && loaded < expectedTotal) {
+        if (retriesUsed < maxRetries) {
+          retriesUsed += 1
+          await sleepWithSignal(retryDelayMs(retriesUsed, retryBaseDelayMs), options.signal)
+          continue
+        }
+        throw new Error(`Truncated subtitle stream (${loaded}/${expectedTotal} bytes)`)
+      }
       break
     }
 
     lastStrategy = 'stream'
     const reader = response.body.getReader()
     let streamError: unknown = null
-    let receivedThisAttempt = 0
 
     try {
       while (true) {
@@ -825,7 +838,6 @@ async function fetchStreamingWithResume(
 
         accumulator?.append(chunk)
         loaded += chunk.byteLength
-        receivedThisAttempt += chunk.byteLength
 
         const progress = makeProgress(loaded, expectedTotal, rangeSupported, 'stream')
         if (coalescer) {
@@ -864,11 +876,12 @@ async function fetchStreamingWithResume(
     }
 
     if (!hasEncoding && expectedTotal != null && loaded < expectedTotal) {
-      if (retriesUsed < maxRetries && (receivedThisAttempt > 0 || loaded > 0)) {
+      if (retriesUsed < maxRetries) {
         retriesUsed += 1
         await sleepWithSignal(retryDelayMs(retriesUsed, retryBaseDelayMs), options.signal)
         continue
       }
+      throw new Error(`Truncated subtitle stream (${loaded}/${expectedTotal} bytes)`)
     }
 
     break
@@ -884,7 +897,7 @@ async function fetchStreamingWithResume(
       throw error
     }
   }
-  emitProgressOnce(finalProgress, maxReportedLoaded !== loaded)
+  emitProgressOnce(finalProgress, maxReportedLoaded !== loaded || lastReportedTotal !== finalProgress.total)
 
   const data = assemble && accumulator ? accumulator.toUint8Array() : new Uint8Array(0)
   return {
@@ -983,7 +996,7 @@ async function fetchByRangeChunks(
 
   const assemble = options.assemble !== false
   const chunkSize = resolveAdaptiveRangeChunkSize(size, options.rangeChunkSize)
-  const concurrency = Math.max(1, Math.min(8, Math.floor(options.rangeConcurrency ?? DEFAULT_RANGE_CONCURRENCY)))
+  const concurrency = resolveRangeConcurrency(options)
   const maxRetries = resolveMaxRetries(options)
   const retryBaseDelayMs = resolveRetryBaseDelayMs(options)
   const chunkCount = Math.ceil(size / chunkSize)

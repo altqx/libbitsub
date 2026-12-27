@@ -22,7 +22,11 @@ pub use vobsub::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
     /// Canvas width or height is zero or exceeds the format limit.
-    InvalidDimensions { width: u16, height: u16, reason: String },
+    InvalidDimensions {
+        width: u16,
+        height: u16,
+        reason: String,
+    },
     /// A region or cue has invalid geometry or mismatched pixel buffer length.
     InvalidRegion(String),
     /// Cue start/end timestamps are invalid or reversed.
@@ -565,7 +569,13 @@ pub(crate) fn composite_region_refs_to_rgba(
                 PixelBuffer::Rgba(_) => trimmed,
                 PixelBuffer::Indexed { .. } => {
                     let rgba = trimmed.pixels.to_rgba();
-                    EncodeRegion::from_rgba(trimmed.x, trimmed.y, trimmed.width, trimmed.height, rgba)
+                    EncodeRegion::from_rgba(
+                        trimmed.x,
+                        trimmed.y,
+                        trimmed.width,
+                        trimmed.height,
+                        rgba,
+                    )
                 }
             });
         }
@@ -656,12 +666,8 @@ pub(crate) fn composite_region_refs_to_rgba(
                                     src_rgba[s_off + 2],
                                     sa,
                                 ];
-                                let mut dst = [
-                                    out[d_off],
-                                    out[d_off + 1],
-                                    out[d_off + 2],
-                                    out[d_off + 3],
-                                ];
+                                let mut dst =
+                                    [out[d_off], out[d_off + 1], out[d_off + 2], out[d_off + 3]];
                                 blend_rgba_pixel(&mut dst, src);
                                 out[d_off..d_off + 4].copy_from_slice(&dst);
                             }
@@ -715,12 +721,8 @@ pub(crate) fn composite_region_refs_to_rgba(
                             if src[3] == 255 || out[d_off + 3] == 0 {
                                 out[d_off..d_off + 4].copy_from_slice(&src);
                             } else {
-                                let mut dst = [
-                                    out[d_off],
-                                    out[d_off + 1],
-                                    out[d_off + 2],
-                                    out[d_off + 3],
-                                ];
+                                let mut dst =
+                                    [out[d_off], out[d_off + 1], out[d_off + 2], out[d_off + 3]];
                                 blend_rgba_pixel(&mut dst, src);
                                 out[d_off..d_off + 4].copy_from_slice(&dst);
                             }
@@ -963,7 +965,10 @@ pub(crate) fn flatten_timeline_owned(
     }
 
     if !has_overlap {
-        let already_sorted = sorted_indices.iter().enumerate().all(|(pos, &idx)| pos == idx);
+        let already_sorted = sorted_indices
+            .iter()
+            .enumerate()
+            .all(|(pos, &idx)| pos == idx);
         if already_sorted {
             cues.retain(|c| !c.regions.is_empty());
             return Ok(cues);
@@ -989,19 +994,19 @@ fn flatten_overlapping_cues(
     screen_width: u16,
     screen_height: u16,
 ) -> Vec<EncodeCue> {
-    let mut points = Vec::with_capacity(cues.len() * 2);
-    for cue in cues {
-        points.push(cue.start_ms);
-        points.push(cue.end_ms);
-    }
-    points.sort_unstable();
-    points.dedup();
-
     let non_empty: Vec<&EncodeCue> = sorted_indices
         .iter()
         .map(|&i| &cues[i])
         .filter(|c| !c.regions.is_empty())
         .collect();
+
+    let mut points = Vec::with_capacity(non_empty.len() * 2);
+    for cue in &non_empty {
+        points.push(cue.start_ms);
+        points.push(cue.end_ms);
+    }
+    points.sort_unstable();
+    points.dedup();
 
     let mut out = Vec::with_capacity(points.len());
     let mut next_cue = 0usize;
@@ -1218,9 +1223,18 @@ mod tests {
 
         let flat = flatten_timeline(&cues, 1920, 1080, TimelineMode::FlattenOverlaps).unwrap();
         assert_eq!(flat.len(), 3);
-        assert_eq!((flat[0].start_ms, flat[0].end_ms, flat[0].regions.len()), (1000, 3000, 1));
-        assert_eq!((flat[1].start_ms, flat[1].end_ms, flat[1].regions.len()), (3000, 5000, 2));
-        assert_eq!((flat[2].start_ms, flat[2].end_ms, flat[2].regions.len()), (5000, 6000, 1));
+        assert_eq!(
+            (flat[0].start_ms, flat[0].end_ms, flat[0].regions.len()),
+            (1000, 3000, 1)
+        );
+        assert_eq!(
+            (flat[1].start_ms, flat[1].end_ms, flat[1].regions.len()),
+            (3000, 5000, 2)
+        );
+        assert_eq!(
+            (flat[2].start_ms, flat[2].end_ms, flat[2].regions.len()),
+            (5000, 6000, 1)
+        );
     }
 
     #[test]
@@ -1246,7 +1260,10 @@ mod tests {
         assert!(y_full >= 1);
         assert_eq!(t_full, 0);
 
-        assert_eq!(rgba_to_dvb_ycrcbt(255, 255, 255, 0, ColorMatrix::Auto), (0, 0, 0, 0));
+        assert_eq!(
+            rgba_to_dvb_ycrcbt(255, 255, 255, 0, ColorMatrix::Auto),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
@@ -1258,9 +1275,8 @@ mod tests {
             EncodeCue::new(1000, 3000, vec![r1.clone()]),
         ];
         let expected = flatten_timeline(&cues, 1920, 1080, TimelineMode::FlattenOverlaps).unwrap();
-        let owned =
-            flatten_timeline_owned(cues.clone(), 1920, 1080, TimelineMode::FlattenOverlaps)
-                .unwrap();
+        let owned = flatten_timeline_owned(cues.clone(), 1920, 1080, TimelineMode::FlattenOverlaps)
+            .unwrap();
         let cow = flatten_timeline_cow(&cues, 1920, 1080, TimelineMode::FlattenOverlaps).unwrap();
         assert_eq!(owned, expected);
         assert_eq!(
@@ -1334,7 +1350,10 @@ mod tests {
         let (_, _, vob_cues_idx) = cues_from_vobsub(&mut vob_parser);
         assert_eq!(vob_cues_idx.len(), 1);
         assert!(
-            matches!(vob_cues_idx[0].regions[0].pixels, PixelBuffer::Indexed { .. }),
+            matches!(
+                vob_cues_idx[0].regions[0].pixels,
+                PixelBuffer::Indexed { .. }
+            ),
             "cues_from_vobsub should return PixelBuffer::Indexed when deband is off"
         );
         vob_parser.set_deband_enabled(true);
@@ -1354,7 +1373,12 @@ mod tests {
                 for rx in 0..r.width as usize {
                     let s_off = (ry * r.width as usize + rx) * 4;
                     let d_off = ((r.y as usize + ry) * w as usize + (r.x as usize + rx)) * 4;
-                    let src = [rgba[s_off], rgba[s_off + 1], rgba[s_off + 2], rgba[s_off + 3]];
+                    let src = [
+                        rgba[s_off],
+                        rgba[s_off + 1],
+                        rgba[s_off + 2],
+                        rgba[s_off + 3],
+                    ];
                     let mut dst = [
                         canvas[d_off],
                         canvas[d_off + 1],
@@ -1485,13 +1509,23 @@ mod tests {
             } else {
                 None
             };
-            let all_regions: Vec<EncodeRegion> =
-                active.iter().flat_map(|c| c.regions.iter().cloned()).collect();
-            expected_intervals.push((s, e, forced, fade, render_regions_to_canvas(&all_regions, 128, 128)));
+            let all_regions: Vec<EncodeRegion> = active
+                .iter()
+                .flat_map(|c| c.regions.iter().cloned())
+                .collect();
+            expected_intervals.push((
+                s,
+                e,
+                forced,
+                fade,
+                render_regions_to_canvas(&all_regions, 128, 128),
+            ));
         }
 
         assert_eq!(flat.len(), expected_intervals.len());
-        for (actual, (es, ee, eforced, efade, ecanvas)) in flat.iter().zip(expected_intervals.iter()) {
+        for (actual, (es, ee, eforced, efade, ecanvas)) in
+            flat.iter().zip(expected_intervals.iter())
+        {
             assert_eq!((actual.start_ms, actual.end_ms), (*es, *ee));
             assert_eq!(actual.forced, *eforced);
             assert_eq!(actual.fade, *efade);
@@ -1500,7 +1534,37 @@ mod tests {
                     assert!(!a.overlaps(b), "emitted regions must be pairwise disjoint");
                 }
             }
-            assert_eq!(render_regions_to_canvas(&actual.regions, 128, 128), *ecanvas);
+            assert_eq!(
+                render_regions_to_canvas(&actual.regions, 128, 128),
+                *ecanvas
+            );
         }
+    }
+
+    #[test]
+    fn empty_overlapping_cue_does_not_split_or_strip_fade() {
+        let fade = Some(FadeSpec {
+            fade_in_ms: 250,
+            fade_out_ms: 250,
+        });
+        let mut visible = EncodeCue::new(
+            1000,
+            5000,
+            vec![EncodeRegion::from_rgba(10, 10, 8, 8, vec![255; 8 * 8 * 4])],
+        );
+        visible.fade = fade;
+        let empty_overlap = EncodeCue::new(2000, 3000, Vec::new());
+
+        let cues = vec![visible, empty_overlap];
+        let flat = flatten_timeline(&cues, 128, 128, TimelineMode::FlattenOverlaps).unwrap();
+        assert_eq!(flat.len(), 1);
+        assert_eq!((flat[0].start_ms, flat[0].end_ms), (1000, 5000));
+        assert_eq!(flat[0].fade, fade);
+
+        let flat_owned =
+            flatten_timeline_owned(cues, 128, 128, TimelineMode::FlattenOverlaps).unwrap();
+        assert_eq!(flat_owned.len(), 1);
+        assert_eq!((flat_owned[0].start_ms, flat_owned[0].end_ms), (1000, 5000));
+        assert_eq!(flat_owned[0].fade, fade);
     }
 }

@@ -2,15 +2,26 @@ import { cp, mkdir, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+function parsePinnedVersion(spec: unknown): string | undefined {
+  if (typeof spec !== 'string') return undefined
+  const versionSpec = spec.includes('@') ? spec.slice(spec.lastIndexOf('@') + 1) : spec
+  return /^\d+\.\d+\.\d+(?:[-+][^\s]+)?$/.test(versionSpec) ? versionSpec : undefined
+}
+
 const demoRoot = resolve(fileURLToPath(new URL('.', import.meta.url)))
 const repoRoot = resolve(join(demoRoot, '..'))
 const outputRoot = join(demoRoot, 'dist')
 const registryPackage = join(repoRoot, 'node_modules', 'libbitsub-registry')
-const registryVersion = '1.12.0'
+const rootMetadata = JSON.parse(await Bun.file(join(repoRoot, 'package.json')).text())
+const expectedRegistryVersion = parsePinnedVersion(rootMetadata.devDependencies?.['libbitsub-registry'])
 const registryMetadata = JSON.parse(await Bun.file(join(registryPackage, 'package.json')).text())
+const registryVersion = registryMetadata.version
 
-if (registryMetadata.version !== registryVersion) {
-  throw new Error(`Expected registry libbitsub ${registryVersion}, found ${registryMetadata.version}`)
+if (typeof registryVersion !== 'string' || !registryVersion) {
+  throw new Error('Missing version in installed libbitsub-registry package.json')
+}
+if (expectedRegistryVersion && registryVersion !== expectedRegistryVersion) {
+  throw new Error(`Expected registry libbitsub ${expectedRegistryVersion}, found ${registryVersion}`)
 }
 
 const wasmPackage = join(registryPackage, 'pkg')

@@ -5,12 +5,17 @@ import type { WorkerRequest, WorkerResponse } from './types'
 
 type RendererModule = typeof import('./renderers')
 
-const originalWorker = globalThis.Worker
-const originalWindow = globalThis.window
-const originalDocument = globalThis.document
-const originalResizeObserver = globalThis.ResizeObserver
-const originalRequestAnimationFrame = globalThis.requestAnimationFrame
-const originalCancelAnimationFrame = globalThis.cancelAnimationFrame
+const GLOBAL_KEYS = [
+  'Worker',
+  'window',
+  'document',
+  'ResizeObserver',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'ImageData'
+] as const
+
+let originalGlobals: Array<readonly [(typeof GLOBAL_KEYS)[number], PropertyDescriptor | undefined]> | undefined
 
 let renderers: RendererModule
 
@@ -156,6 +161,7 @@ function dvbClearCue(pts90k: number): Uint8Array {
 }
 
 beforeAll(async () => {
+  originalGlobals = GLOBAL_KEYS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   Reflect.deleteProperty(globalThis, 'Worker')
   Object.assign(globalThis, {
     window: {
@@ -205,14 +211,14 @@ beforeAll(async () => {
 })
 
 afterAll(() => {
-  Object.assign(globalThis, {
-    Worker: originalWorker,
-    window: originalWindow,
-    document: originalDocument,
-    ResizeObserver: originalResizeObserver,
-    requestAnimationFrame: originalRequestAnimationFrame,
-    cancelAnimationFrame: originalCancelAnimationFrame
-  })
+  if (!originalGlobals) return
+  for (const [key, descriptor] of originalGlobals) {
+    if (descriptor) {
+      Object.defineProperty(globalThis, key, descriptor)
+    } else {
+      Reflect.deleteProperty(globalThis, key)
+    }
+  }
 })
 
 describe('live PGS/DVB renderers', () => {
@@ -237,31 +243,37 @@ describe('live PGS/DVB renderers', () => {
     } as unknown as ShadowRoot
     const video = createVideo()
     video.getBoundingClientRect = () => ({ x: 60, y: 70, left: 60, top: 70, width: 1920, height: 1080 }) as DOMRect
+    const prevDpr = window.devicePixelRatio
+    let renderer: InstanceType<RendererModule['PgsRenderer']> | undefined
     window.devicePixelRatio = 3
+    try {
+      const backends: string[] = []
+      renderer = new renderers.PgsRenderer({
+        video,
+        container: shadowRoot,
+        devicePixelRatioCap: 1.5,
+        backend: 'canvas2d',
+        onEvent: (event) => {
+          if (event.type === 'renderer-change') backends.push(event.renderer)
+        }
+      })
+      await renderer.flush()
 
-    const backends: string[] = []
-    const renderer = new renderers.PgsRenderer({
-      video,
-      container: shadowRoot,
-      devicePixelRatioCap: 1.5,
-      backend: 'canvas2d',
-      onEvent: (event) => {
-        if (event.type === 'renderer-change') backends.push(event.renderer)
-      }
-    })
-    await renderer.flush()
+      expect(children).toHaveLength(1)
+      expect(children[0].width).toBe(2880)
+      expect(children[0].height).toBe(1620)
+      expect(children[0].style.left).toBe('40px')
+      expect(children[0].style.top).toBe('40px')
+      expect(host.style.position).toBe('relative')
+      expect(backends).toEqual(['canvas2d'])
 
-    expect(children).toHaveLength(1)
-    expect(children[0].width).toBe(2880)
-    expect(children[0].height).toBe(1620)
-    expect(children[0].style.left).toBe('40px')
-    expect(children[0].style.top).toBe('40px')
-    expect(host.style.position).toBe('relative')
-    expect(backends).toEqual(['canvas2d'])
-
-    renderer.dispose()
-    expect(children).toHaveLength(0)
-    window.devicePixelRatio = 1
+      renderer.dispose()
+      renderer = undefined
+      expect(children).toHaveLength(0)
+    } finally {
+      renderer?.dispose()
+      window.devicePixelRatio = prevDpr
+    }
   })
 
   test('reuses and preserves a caller-provided canvas in its current container', async () => {

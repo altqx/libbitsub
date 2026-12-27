@@ -417,6 +417,21 @@ pub fn apply_palette_cropped_rgba_bytes(
     if crop_w == 0 || crop_h == 0 || stride == 0 {
         return Vec::new();
     }
+    let Some(crop_x_end) = crop_x.checked_add(crop_w) else {
+        return Vec::new();
+    };
+    if crop_x_end > stride {
+        return Vec::new();
+    }
+    let Some(crop_y_end) = crop_y.checked_add(crop_h) else {
+        return Vec::new();
+    };
+    let Some(required_len) = crop_y_end.checked_mul(stride) else {
+        return Vec::new();
+    };
+    if required_len > indexed.len() {
+        return Vec::new();
+    }
     let Some(pixel_count) = crop_w.checked_mul(crop_h) else {
         return Vec::new();
     };
@@ -924,5 +939,24 @@ mod tests {
         let count = decode_rle_to_indexed(&data, &mut target);
         assert_eq!(count, 2);
         assert_eq!(&target[..2], &[1, 2]);
+    }
+
+    #[test]
+    fn apply_palette_cropped_rgba_bytes_rejects_out_of_bounds_crop() {
+        let indexed = [1u8; 12];
+        let palette = [0u32, 0xFFFF_FFFF];
+
+        assert!(apply_palette_cropped_rgba_bytes(&indexed, 4, &palette, 3, 0, 2, 1).is_empty());
+        assert!(apply_palette_cropped_rgba_bytes(&indexed, 4, &palette, 0, 2, 2, 2).is_empty());
+        assert!(
+            apply_palette_cropped_rgba_bytes(&indexed, 4, &palette, usize::MAX, 0, 1, 1).is_empty()
+        );
+        assert!(
+            apply_palette_cropped_rgba_bytes(&indexed, 4, &palette, 0, usize::MAX, 1, 1).is_empty()
+        );
+        assert_eq!(
+            apply_palette_cropped_rgba_bytes(&indexed, 4, &palette, 1, 1, 2, 2).len(),
+            16
+        );
     }
 }

@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test'
 
 import { getOrCreateWorker, isWorkerReady, ready, resetWorkerForTests, sendToWorker, warmup } from '../worker'
 
@@ -42,20 +42,53 @@ class SlowMockWorker {
   }
 }
 
-const originalWorker = globalThis.Worker
-globalThis.Worker = SlowMockWorker as unknown as typeof Worker
+let originalWorkerDescriptor: PropertyDescriptor | undefined
+let originalWindowDescriptor: PropertyDescriptor | undefined
 
-const hadWindow = typeof globalThis.window !== 'undefined'
-if (!hadWindow) {
-  ;(globalThis as typeof globalThis & { window: typeof globalThis }).window = globalThis
+function restoreGlobal(name: 'Worker' | 'window', descriptor: PropertyDescriptor | undefined): void {
+  if (descriptor) {
+    Object.defineProperty(globalThis, name, descriptor)
+  } else {
+    Reflect.deleteProperty(globalThis, name)
+  }
 }
 
 function beginSlowCase(): void {
   resetWorkerForTests()
+  SlowMockWorker.initDelayMs = 150
   SlowMockWorker.instances = []
   SlowMockWorker.initStartedAt = []
   SlowMockWorker.response = { type: 'initComplete', success: true }
 }
+
+beforeAll(() => {
+  originalWorkerDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
+  originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'Worker', {
+    configurable: true,
+    writable: true,
+    enumerable: true,
+    value: SlowMockWorker
+  })
+  if (typeof globalThis.window === 'undefined') {
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      enumerable: true,
+      value: globalThis
+    })
+  }
+})
+
+beforeEach(() => {
+  beginSlowCase()
+})
+
+afterAll(() => {
+  resetWorkerForTests()
+  restoreGlobal('Worker', originalWorkerDescriptor)
+  restoreGlobal('window', originalWindowDescriptor)
+})
 
 test('slow worker startup: concurrent warmup/ready share one init', async () => {
   beginSlowCase()
@@ -101,10 +134,4 @@ test('slow worker startup: init failure does not publish ready worker', async ()
   SlowMockWorker.initDelayMs = 10
   await warmup()
   expect(isWorkerReady()).toBe(true)
-
-  resetWorkerForTests()
-  globalThis.Worker = originalWorker
-  if (!hadWindow) {
-    Reflect.deleteProperty(globalThis, 'window')
-  }
 })

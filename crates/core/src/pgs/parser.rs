@@ -279,11 +279,15 @@ impl PgsParser {
 
     /// Find the display set index for a given timestamp in milliseconds.
     pub fn find_index_at_timestamp(&self, time_ms: f64) -> i32 {
-        if self.timestamps_ms.is_empty() {
+        if self.timestamps_ms.is_empty() || !time_ms.is_finite() || time_ms < 0.0 {
             return -1;
         }
 
-        let time_ms_u32 = time_ms as u32;
+        let time_ms_u32 = if time_ms >= u32::MAX as f64 {
+            u32::MAX
+        } else {
+            time_ms as u32
+        };
         let index = binary_search_timestamp(&self.timestamps_ms, time_ms_u32);
         let start_time = self.timestamps_ms[index];
 
@@ -414,23 +418,39 @@ impl PgsParser {
                 }
             };
 
+            let Some((crop_x, crop_y, crop_w, crop_h)) =
+                Self::clamped_object_crop(comp_obj, obj.width, obj.height)
+            else {
+                continue;
+            };
+            let is_cropped =
+                crop_x != 0 || crop_y != 0 || crop_w != obj.width || crop_h != obj.height;
+
             let rgba_len = match pixel_count.checked_mul(4) {
                 Some(rgba_len) => rgba_len,
                 None => continue,
             };
 
             let cache_key = (obj.source_ds_index, obj.id, obj.version);
-            let mut rgba = vec![0u8; rgba_len];
-            let obj_width: u16;
-            let obj_height: u16;
-
-            if let Some(decoded) = indexed_cache
+            let rgba = if let Some(decoded) = indexed_cache
                 .get(&cache_key)
                 .filter(|d| d.width == obj.width && d.height == obj.height)
             {
-                apply_palette_rgba_bytes(&decoded.indexed, &palette.rgba, &mut rgba);
-                obj_width = decoded.width;
-                obj_height = decoded.height;
+                if is_cropped {
+                    apply_palette_cropped_rgba_bytes(
+                        &decoded.indexed,
+                        decoded.width as usize,
+                        &palette.rgba,
+                        crop_x as usize,
+                        crop_y as usize,
+                        crop_w as usize,
+                        crop_h as usize,
+                    )
+                } else {
+                    let mut rgba = vec![0u8; rgba_len];
+                    apply_palette_rgba_bytes(&decoded.indexed, &palette.rgba, &mut rgba);
+                    rgba
+                }
             } else {
                 let rle_data = obj.data_slice(display_sets, owned_buffer);
                 let should_cache = composition.is_palette_update_only()
@@ -439,7 +459,21 @@ impl PgsParser {
                 if should_cache {
                     let mut indexed = vec![0u8; pixel_count];
                     decode_rle_to_indexed(rle_data, &mut indexed);
-                    apply_palette_rgba_bytes(&indexed, &palette.rgba, &mut rgba);
+                    let rgba = if is_cropped {
+                        apply_palette_cropped_rgba_bytes(
+                            &indexed,
+                            obj.width as usize,
+                            &palette.rgba,
+                            crop_x as usize,
+                            crop_y as usize,
+                            crop_w as usize,
+                            crop_h as usize,
+                        )
+                    } else {
+                        let mut rgba = vec![0u8; rgba_len];
+                        apply_palette_rgba_bytes(&indexed, &palette.rgba, &mut rgba);
+                        rgba
+                    };
 
                     if *indexed_cache_bytes + pixel_count > MAX_INDEXED_CACHE_BYTES {
                         indexed_cache.clear();
@@ -456,25 +490,35 @@ impl PgsParser {
                             },
                         );
                     }
-                    obj_width = obj.width;
-                    obj_height = obj.height;
+                    rgba
+                } else if is_cropped {
+                    decode_rle_cropped_to_rgba(
+                        rle_data,
+                        obj.width,
+                        obj.height,
+                        &palette.rgba,
+                        crop_x,
+                        crop_y,
+                        crop_w,
+                        crop_h,
+                    )
                 } else {
+                    let mut rgba = vec![0u8; rgba_len];
                     decode_rle_to_rgba_bytes_inner(
                         rle_data,
                         &palette.rgba,
                         &mut rgba,
                         TargetBufferState::PreZeroed,
                     );
-                    obj_width = obj.width;
-                    obj_height = obj.height;
+                    rgba
                 }
-            }
+            };
 
             compositions.push(SubtitleComposition {
                 x: comp_obj.x,
                 y: comp_obj.y,
-                width: obj_width,
-                height: obj_height,
+                width: crop_w,
+                height: crop_h,
                 rgba,
             });
         }
@@ -707,12 +751,31 @@ impl PgsParser {
                 _ => break,
             };
 
+            let Some((crop_x, crop_y, crop_w, crop_h)) =
+                Self::clamped_object_crop(comp_obj, obj.width, obj.height)
+            else {
+                continue;
+            };
+            let is_cropped =
+                crop_x != 0 || crop_y != 0 || crop_w != obj.width || crop_h != obj.height;
+
             let cache_key = (obj.source_ds_index, obj.id, obj.version);
-            let (width, height, indices) = if let Some(decoded) = indexed_cache
+            let indices = if let Some(decoded) = indexed_cache
                 .get(&cache_key)
                 .filter(|d| d.width == obj.width && d.height == obj.height)
             {
-                (decoded.width, decoded.height, decoded.indexed.clone())
+                if is_cropped {
+                    Self::crop_indexed_rect(
+                        &decoded.indexed,
+                        decoded.width as usize,
+                        crop_x as usize,
+                        crop_y as usize,
+                        crop_w as usize,
+                        crop_h as usize,
+                    )
+                } else {
+                    decoded.indexed.clone()
+                }
             } else {
                 let rle_data = obj.data_slice(display_sets, owned_buffer);
                 let mut indexed = vec![0u8; pixel_count];
@@ -735,27 +798,34 @@ impl PgsParser {
                         },
                     );
                 }
-                (obj.width, obj.height, indexed)
+                if is_cropped {
+                    Self::crop_indexed_rect(
+                        &indexed,
+                        obj.width as usize,
+                        crop_x as usize,
+                        crop_y as usize,
+                        crop_w as usize,
+                        crop_h as usize,
+                    )
+                } else {
+                    indexed
+                }
             };
 
-            if width == 0 || height == 0 || indices.is_empty() {
+            if crop_w == 0 || crop_h == 0 || indices.is_empty() {
                 continue;
             }
             out.push(crate::encode::EncodeRegion::from_indexed(
                 comp_obj.x,
                 comp_obj.y,
-                width,
-                height,
+                crop_w,
+                crop_h,
                 indices,
                 palette_rgba.clone(),
             ));
         }
 
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
+        if out.is_empty() { None } else { Some(out) }
     }
 
     /// Get the last non-fatal render issue for diagnostics.
@@ -775,6 +845,43 @@ impl PgsParser {
     fn clear_indexed_cache(&mut self) {
         self.indexed_cache.clear();
         self.indexed_cache_bytes = 0;
+    }
+
+    fn clamped_object_crop(
+        comp_obj: &super::CompositionObject,
+        obj_width: u16,
+        obj_height: u16,
+    ) -> Option<(u16, u16, u16, u16)> {
+        if !comp_obj.has_cropping() {
+            return Some((0, 0, obj_width, obj_height));
+        }
+        if comp_obj.crop_x >= obj_width
+            || comp_obj.crop_y >= obj_height
+            || comp_obj.crop_width == 0
+            || comp_obj.crop_height == 0
+        {
+            return None;
+        }
+        let crop_w = comp_obj.crop_width.min(obj_width - comp_obj.crop_x);
+        let crop_h = comp_obj.crop_height.min(obj_height - comp_obj.crop_y);
+        Some((comp_obj.crop_x, comp_obj.crop_y, crop_w, crop_h))
+    }
+
+    #[cfg(feature = "encode")]
+    fn crop_indexed_rect(
+        indexed: &[u8],
+        stride: usize,
+        crop_x: usize,
+        crop_y: usize,
+        crop_w: usize,
+        crop_h: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(crop_w * crop_h);
+        for row in 0..crop_h {
+            let start = (crop_y + row) * stride + crop_x;
+            out.extend_from_slice(&indexed[start..start + crop_w]);
+        }
+        out
     }
 
     fn is_object_reused_in_epoch(
@@ -1171,6 +1278,19 @@ mod tests {
     }
 
     #[test]
+    fn find_index_at_timestamp_rejects_negative_and_non_finite_for_pts_zero() {
+        let mut parser = PgsParser::new();
+        parser.timestamps_ms = vec![0, 2400];
+
+        assert_eq!(parser.find_index_at_timestamp(0.0), 0);
+        assert_eq!(parser.find_index_at_timestamp(-0.1), -1);
+        assert_eq!(parser.find_index_at_timestamp(-100.0), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::NAN), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::NEG_INFINITY), -1);
+        assert_eq!(parser.find_index_at_timestamp(f64::INFINITY), -1);
+    }
+
+    #[test]
     fn test_render_at_index_skips_oversized_objects() {
         let mut parser = PgsParser::new();
         parser.push_display_set(IndexedDisplaySet {
@@ -1399,10 +1519,7 @@ mod tests {
 
     fn build_pds_payload(alpha: u8) -> Vec<u8> {
         vec![
-            0, 0,
-            0, 16, 128, 128, 0,
-            1, 235, 128, 128, alpha,
-            2, 81, 90, 240, alpha,
+            0, 0, 0, 16, 128, 128, 0, 1, 235, 128, 128, alpha, 2, 81, 90, 240, alpha,
         ]
     }
 
@@ -1629,7 +1746,10 @@ mod tests {
             }
             let mut parser_full = parser_with(vec![make_ds(), palette_followup]);
             let full = parser_full.render_at_index(0).expect("full frame");
-            assert!(parser_full.indexed_cache_bytes > 0, "{label}: cache populated");
+            assert!(
+                parser_full.indexed_cache_bytes > 0,
+                "{label}: cache populated"
+            );
             let cropped_cached = parser_full
                 .render_cropped_at_index(0)
                 .expect("cached cropped frame");
@@ -1731,6 +1851,34 @@ mod tests {
         let c = &frame.compositions[0];
         assert_eq!((c.x, c.y, c.width, c.height), (55, 42, 10, 6));
         assert!(c.rgba.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
+
+        let full = parser.render_at_index(0).expect("full frame");
+        assert_eq!(full.compositions.len(), 1);
+        let fc = &full.compositions[0];
+        assert_eq!((fc.x, fc.y, fc.width, fc.height), (50, 40, 20, 12));
+        assert_eq!(
+            composite_to_screen(&full),
+            composite_to_screen(&frame),
+            "render_at_index must match render_cropped_at_index under PCS cropping"
+        );
+
+        #[cfg(feature = "encode")]
+        {
+            let indexed_regions = parser.render_indexed_at_index(0).expect("indexed regions");
+            assert_eq!(indexed_regions.len(), 1);
+            let r = &indexed_regions[0];
+            assert_eq!((r.x, r.y, r.width, r.height), (50, 40, 20, 12));
+            let mut expected_indices = vec![0u8; 20 * 12];
+            for y in 2..8 {
+                for x in 5..15 {
+                    expected_indices[y * 20 + x] = 1;
+                }
+            }
+            assert!(matches!(
+                &r.pixels,
+                crate::encode::PixelBuffer::Indexed { indices, .. } if indices == &expected_indices
+            ));
+        }
     }
 
     #[test]
