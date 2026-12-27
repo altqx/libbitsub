@@ -151,36 +151,31 @@ function runBrowser(executable, url) {
   ]
 
   const child = spawn(executable, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'ignore', 'pipe'],
     env: {
       ...process.env,
       CHROME_LOG_FILE: process.env.CHROME_LOG_FILE || '/dev/null'
     }
   })
 
-  let stdout = ''
   let stderr = ''
-  child.stdout.on('data', (chunk) => {
-    stdout += chunk
-  })
   child.stderr.on('data', (chunk) => {
     stderr += chunk
   })
 
   const exit = new Promise((resolveExit) => {
     child.once('error', (error) => {
-      resolveExit({ code: null, error, stdout, stderr })
+      resolveExit({ code: null, error, stderr })
     })
     child.once('close', (code, signal) => {
-      resolveExit({ code, signal, stdout, stderr })
+      resolveExit({ code, signal, stderr })
     })
   })
 
   return {
     child,
     exit,
-    getStderr: () => stderr,
-    getStdout: () => stdout
+    getStderr: () => stderr
   }
 }
 
@@ -191,14 +186,38 @@ function evaluatePayload(payload) {
     return 1
   }
 
-  for (const name of ['software', 'canvas2d']) {
-    if (payload.results?.[name]?.status !== 'ok') {
-      console.error(`Required backend failed: ${name}`)
+  const results = payload.results || {}
+  for (const [name, result] of Object.entries(results)) {
+    if (result?.status === 'fail') {
+      console.error(`Backend failed: ${name} (${result.reason || 'pixel mismatch'})`)
       return 1
     }
   }
 
-  console.log('Visual regression passed (software + Canvas2D required; GPU backends best-effort)')
+  const passedLibbitsub = Object.entries(results)
+    .filter(([, result]) => result?.libbitsub === true && result?.status === 'ok')
+    .map(([name]) => name)
+  if (passedLibbitsub.length === 0) {
+    console.error('Zero libbitsub backends ran')
+    return 1
+  }
+
+  for (const name of ['software', 'canvas2d']) {
+    if (results[name]?.status !== 'ok' || results[name]?.libbitsub !== true) {
+      console.error(`Required libbitsub backend did not pass: ${name}`)
+      return 1
+    }
+  }
+
+  const passedGpu = ['webgl2', 'webgpu'].filter(
+    (name) => results[name]?.status === 'ok' && results[name]?.libbitsub === true
+  )
+  if (passedGpu.length === 0) {
+    console.error('No libbitsub GPU backend ran (both webgl2 and webgpu were skipped or failed)')
+    return 1
+  }
+
+  console.log(`Visual regression passed (libbitsub backends: ${passedLibbitsub.join(', ')})`)
   return 0
 }
 

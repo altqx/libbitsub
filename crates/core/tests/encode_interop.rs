@@ -158,6 +158,58 @@ fn has_yellow_pixel(rgba: &[u8]) -> bool {
     })
 }
 
+fn summarize_compositions<'a>(
+    comps: impl IntoIterator<Item = (u16, &'a [u8])>,
+    start_ms: f64,
+    end_ms: f64,
+) -> Option<DecodedCueSummary> {
+    let mut vis = 0usize;
+    let mut min_y = u16::MAX;
+    let mut yellow = false;
+    for (y, rgba) in comps {
+        let v = visible_pixel_count(rgba);
+        if v > 0 {
+            vis += v;
+            min_y = min_y.min(y);
+            yellow |= has_yellow_pixel(rgba);
+        }
+    }
+    (vis > 0).then_some(DecodedCueSummary {
+        start_ms,
+        end_ms,
+        min_y,
+        visible_pixels: vis,
+        has_yellow: yellow,
+    })
+}
+
+fn summarize_vobsub_parser(
+    parser: &mut VobSubParser,
+    label: &str,
+) -> (u16, u16, Vec<DecodedCueSummary>) {
+    parser.set_deband_enabled(false);
+    let sw = parser.screen_width();
+    let sh = parser.screen_height();
+    let mut cues = Vec::new();
+    for i in 0..parser.count() {
+        let frame = parser.render_at_index(i).unwrap_or_else(|| {
+            panic!(
+                "{label} failed to render cue {i}: {}",
+                parser.last_render_issue()
+            )
+        });
+        let vis = visible_pixel_count(&frame.rgba);
+        cues.push(DecodedCueSummary {
+            start_ms: parser.get_cue_start_time(i),
+            end_ms: parser.get_cue_end_time(i),
+            min_y: frame.y,
+            visible_pixels: vis,
+            has_yellow: has_yellow_pixel(&frame.rgba),
+        });
+    }
+    (sw, sh, cues)
+}
+
 fn decode_pgs_visible_cues(sup: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     let mut parser = PgsParser::new();
     let total = parser.parse(sup);
@@ -169,25 +221,12 @@ fn decode_pgs_visible_cues(sup: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
         let Some(frame) = parser.render_at_index(i) else {
             continue;
         };
-        let mut vis = 0usize;
-        let mut min_y = u16::MAX;
-        let mut yellow = false;
-        for c in &frame.compositions {
-            let v = visible_pixel_count(&c.rgba);
-            if v > 0 {
-                vis += v;
-                min_y = min_y.min(c.y);
-                yellow |= has_yellow_pixel(&c.rgba);
-            }
-        }
-        if vis > 0 {
-            cues.push(DecodedCueSummary {
-                start_ms: parser.get_cue_start_time(i),
-                end_ms: parser.get_cue_end_time(i),
-                min_y,
-                visible_pixels: vis,
-                has_yellow: yellow,
-            });
+        if let Some(summary) = summarize_compositions(
+            frame.compositions.iter().map(|c| (c.y, c.rgba.as_slice())),
+            parser.get_cue_start_time(i),
+            parser.get_cue_end_time(i),
+        ) {
+            cues.push(summary);
         }
     }
     (sw, sh, cues)
@@ -196,24 +235,7 @@ fn decode_pgs_visible_cues(sup: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
 fn decode_vobsub_cues(idx: &str, sub: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     let mut parser = VobSubParser::new();
     parser.load_from_data(idx, sub.to_vec());
-    parser.set_deband_enabled(false);
-    let sw = parser.screen_width();
-    let sh = parser.screen_height();
-    let mut cues = Vec::new();
-    for i in 0..parser.count() {
-        let frame = parser
-            .render_at_index(i)
-            .unwrap_or_else(|| panic!("VobSubParser failed to render cue {i}: {}", parser.last_render_issue()));
-        let vis = visible_pixel_count(&frame.rgba);
-        cues.push(DecodedCueSummary {
-            start_ms: parser.get_cue_start_time(i),
-            end_ms: parser.get_cue_end_time(i),
-            min_y: frame.y,
-            visible_pixels: vis,
-            has_yellow: has_yellow_pixel(&frame.rgba),
-        });
-    }
-    (sw, sh, cues)
+    summarize_vobsub_parser(&mut parser, "VobSubParser")
 }
 
 fn decode_mks_cues(mks: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
@@ -221,24 +243,7 @@ fn decode_mks_cues(mks: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
     parser
         .load_from_mks(mks)
         .expect("VobSubParser::load_from_mks failed");
-    parser.set_deband_enabled(false);
-    let sw = parser.screen_width();
-    let sh = parser.screen_height();
-    let mut cues = Vec::new();
-    for i in 0..parser.count() {
-        let frame = parser
-            .render_at_index(i)
-            .unwrap_or_else(|| panic!("MKS VobSubParser failed to render cue {i}"));
-        let vis = visible_pixel_count(&frame.rgba);
-        cues.push(DecodedCueSummary {
-            start_ms: parser.get_cue_start_time(i),
-            end_ms: parser.get_cue_end_time(i),
-            min_y: frame.y,
-            visible_pixels: vis,
-            has_yellow: has_yellow_pixel(&frame.rgba),
-        });
-    }
-    (sw, sh, cues)
+    summarize_vobsub_parser(&mut parser, "MKS VobSubParser")
 }
 
 fn decode_dvb_visible_cues(dvb: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
@@ -252,25 +257,12 @@ fn decode_dvb_visible_cues(dvb: &[u8]) -> (u16, u16, Vec<DecodedCueSummary>) {
         let Some(frame) = parser.render_at_index(i) else {
             continue;
         };
-        let mut vis = 0usize;
-        let mut min_y = u16::MAX;
-        let mut yellow = false;
-        for c in &frame.compositions {
-            let v = visible_pixel_count(&c.rgba);
-            if v > 0 {
-                vis += v;
-                min_y = min_y.min(c.y);
-                yellow |= has_yellow_pixel(&c.rgba);
-            }
-        }
-        if vis > 0 {
-            cues.push(DecodedCueSummary {
-                start_ms: parser.get_cue_start_time(i),
-                end_ms: parser.get_cue_end_time(i),
-                min_y,
-                visible_pixels: vis,
-                has_yellow: yellow,
-            });
+        if let Some(summary) = summarize_compositions(
+            frame.compositions.iter().map(|c| (c.y, c.rgba.as_slice())),
+            parser.get_cue_start_time(i),
+            parser.get_cue_end_time(i),
+        ) {
+            cues.push(summary);
         }
     }
     (sw, sh, cues)
@@ -282,7 +274,11 @@ fn inspect_pgs_segments(sup: &[u8]) -> (usize, usize, usize) {
     let mut ods_count = 0usize;
     let mut off = 0usize;
     while off + 13 <= sup.len() {
-        assert_eq!(&sup[off..off + 2], b"PG", "invalid PGS magic at offset {off}");
+        assert_eq!(
+            &sup[off..off + 2],
+            b"PG",
+            "invalid PGS magic at offset {off}"
+        );
         let seg_type = sup[off + 10];
         let seg_len = u16::from_be_bytes([sup[off + 11], sup[off + 12]]) as usize;
         let payload = &sup[off + 13..off + 13 + seg_len];
@@ -342,13 +338,36 @@ fn wrap_dvb_pes_in_mpegts(pes_stream: &[u8], page_id: u16, is_hd: bool) -> Vec<u
     }
 
     let mut ts = Vec::new();
-    let pat = [0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00];
+    let pat = [
+        0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00,
+    ];
     push_psi(&mut ts, 0x0000, &pat);
 
     let subtitling_type = if is_hd { 0x14u8 } else { 0x10u8 };
     let mut pmt = vec![
-        0x02, 0xB0, 0x1C, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00, 0x06, 0xE1, 0x01,
-        0xF0, 0x0A, 0x59, 0x08, b'e', b'n', b'g', subtitling_type,
+        0x02,
+        0xB0,
+        0x1C,
+        0x00,
+        0x01,
+        0xC1,
+        0x00,
+        0x00,
+        0xE1,
+        0x01,
+        0xF0,
+        0x00,
+        0x06,
+        0xE1,
+        0x01,
+        0xF0,
+        0x0A,
+        0x59,
+        0x08,
+        b'e',
+        b'n',
+        b'g',
+        subtitling_type,
     ];
     pmt.extend_from_slice(&page_id.to_be_bytes());
     pmt.extend_from_slice(&page_id.to_be_bytes());
@@ -429,7 +448,10 @@ Final cue with <u>underline</u>.
     for (i, &(exp_s, exp_e)) in expected_times.iter().enumerate() {
         assert_close_ms(pgs_cues[i].start_ms, exp_s, 2.0, "PGS SRT start");
         assert_close_ms(pgs_cues[i].end_ms, exp_e, 2.0, "PGS SRT end");
-        assert!(pgs_cues[i].visible_pixels > 200, "PGS SRT cue {i} too sparse");
+        assert!(
+            pgs_cues[i].visible_pixels > 200,
+            "PGS SRT cue {i} too sparse"
+        );
     }
     assert!(
         pgs_cues[1].min_y < pgs_cues[0].min_y,
@@ -437,7 +459,10 @@ Final cue with <u>underline</u>.
         pgs_cues[1].min_y,
         pgs_cues[0].min_y
     );
-    assert!(pgs_cues[1].has_yellow, "PGS yellow <font> color not preserved");
+    assert!(
+        pgs_cues[1].has_yellow,
+        "PGS yellow <font> color not preserved"
+    );
 
     let mut sd_render = TextRenderOptions::default();
     sd_render.default_style.font_size = 28.0;
@@ -458,7 +483,10 @@ Final cue with <u>underline</u>.
         assert!(vob_cues[i].visible_pixels > 100, "VobSub SRT cue {i} empty");
     }
     assert!(vob_cues[1].min_y < vob_cues[0].min_y);
-    assert!(vob_cues[1].has_yellow, "VobSub yellow <font> color not preserved");
+    assert!(
+        vob_cues[1].has_yellow,
+        "VobSub yellow <font> color not preserved"
+    );
 
     let mks_bytes = encode_text_to_mks(
         &mut engine,
@@ -501,7 +529,10 @@ Final cue with <u>underline</u>.
             assert!(dvb_cues[i].visible_pixels > 200, "DVB SRT cue {i} empty");
         }
         assert!(dvb_cues[1].min_y < dvb_cues[0].min_y);
-        assert!(dvb_cues[1].has_yellow, "DVB yellow <font> color not preserved");
+        assert!(
+            dvb_cues[1].has_yellow,
+            "DVB yellow <font> color not preserved"
+        );
     }
 }
 
@@ -559,10 +590,17 @@ One <00:00:05.000>Two <00:00:06.000><c.accent>Three</c>
     .expect("VTT -> PGS failed");
     let (sw, sh, pgs_cues) = decode_pgs_visible_cues(&pgs);
     assert_eq!((sw, sh), (1280, 720));
-    assert_eq!(pgs_cues.len(), 4, "VTT progressive reveal should yield 4 PGS cues");
+    assert_eq!(
+        pgs_cues.len(),
+        4,
+        "VTT progressive reveal should yield 4 PGS cues"
+    );
     assert_close_ms(pgs_cues[0].start_ms, 1000.0, 2.0, "VTT PGS cue0 start");
     assert_close_ms(pgs_cues[0].end_ms, 3000.0, 2.0, "VTT PGS cue0 end");
-    assert!(pgs_cues[0].has_yellow, "VTT <c.yellow> color missing in PGS");
+    assert!(
+        pgs_cues[0].has_yellow,
+        "VTT <c.yellow> color missing in PGS"
+    );
     assert!(
         pgs_cues[0].min_y < pgs_cues[1].min_y,
         "VTT line:15% cue should be above line:85% cue"
@@ -764,7 +802,10 @@ Dialogue: 0,0:00:06.00,0:00:07.50,Default,,0,0,0,,Bottom line two (stacked above
     )
     .expect("Full ASS -> VobSub failed");
     let (_, _, vob_cues) = decode_vobsub_cues(&vob.idx, &vob.sub);
-    assert!(vob_cues.len() >= 10, "expected >=10 VobSub cues for animated ASS");
+    assert!(
+        vob_cues.len() >= 10,
+        "expected >=10 VobSub cues for animated ASS"
+    );
     assert!(vob_cues.iter().all(|c| c.visible_pixels > 0));
 
     let mks = encode_text_to_mks(
@@ -792,7 +833,10 @@ Dialogue: 0,0:00:06.00,0:00:07.50,Default,,0,0,0,,Bottom line two (stacked above
     )
     .expect("Full ASS -> DVB failed");
     let (_, _, dvb_cues) = decode_dvb_visible_cues(&dvb);
-    assert!(dvb_cues.len() >= 10, "expected >=10 DVB cues for animated ASS");
+    assert!(
+        dvb_cues.len() >= 10,
+        "expected >=10 DVB cues for animated ASS"
+    );
     assert!(dvb_cues.iter().all(|c| c.visible_pixels > 0));
 }
 
@@ -821,8 +865,14 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fad(400,400)}Smooth Fade Su
         optimize_simple_fade: true,
         ..Default::default()
     };
-    let fast_cues = engine.render_document(&doc, &opt_pgs).expect("render_document");
-    assert_eq!(fast_cues.len(), 1, "optimize_simple_fade=true should emit 1 cue");
+    let fast_cues = engine
+        .render_document(&doc, &opt_pgs)
+        .expect("render_document");
+    assert_eq!(
+        fast_cues.len(),
+        1,
+        "optimize_simple_fade=true should emit 1 cue"
+    );
     assert_eq!(
         fast_cues[0].fade,
         Some(FadeSpec {
@@ -897,12 +947,10 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\fad(400,400)}Smooth Fade Su
 fn transcode_real_testfile_vobsub_idx_sub_and_mks_to_pgs() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let testfiles = manifest_dir.join("src/testfiles");
-    let idx_str = std::fs::read_to_string(testfiles.join("vobsub.idx"))
-        .expect("read testfiles/vobsub.idx");
-    let sub_bytes = std::fs::read(testfiles.join("vobsub.sub"))
-        .expect("read testfiles/vobsub.sub");
-    let mks_bytes = std::fs::read(testfiles.join("vobsub.mks"))
-        .expect("read testfiles/vobsub.mks");
+    let idx_str =
+        std::fs::read_to_string(testfiles.join("vobsub.idx")).expect("read testfiles/vobsub.idx");
+    let sub_bytes = std::fs::read(testfiles.join("vobsub.sub")).expect("read testfiles/vobsub.sub");
+    let mks_bytes = std::fs::read(testfiles.join("vobsub.mks")).expect("read testfiles/vobsub.mks");
 
     let mut vob_parser = VobSubParser::new();
     vob_parser.load_from_data(&idx_str, sub_bytes);
@@ -1123,25 +1171,45 @@ Segundo subtitulo a los 4 segundos.
     let sup_path = guard.path("text.sup");
     std::fs::write(&sup_path, &sup).expect("write .sup");
 
-    if has_ffprobe {
+    fn run_ffprobe(path: &Path, entries: &str, label: &str) -> String {
         let out = Command::new("ffprobe")
             .args([
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_name:packet=pts_time",
+                entries,
                 "-of",
                 "default=noprint_wrappers=1",
             ])
-            .arg(&sup_path)
+            .arg(path)
             .output()
-            .expect("run ffprobe on .sup");
+            .unwrap_or_else(|e| panic!("run ffprobe on {label}: {e}"));
         assert!(
             out.status.success(),
-            "ffprobe failed on .sup: {}",
+            "ffprobe failed on {label}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn run_ffmpeg_dvdsub(guard: &mut TempFileGuard, in_path: &Path, out_name: &str, label: &str) {
+        let out_path = guard.path(out_name);
+        let out = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-err_detect", "explode", "-i"])
+            .arg(in_path)
+            .args(["-map", "0:s", "-c:s", "dvdsub", "-f", "matroska"])
+            .arg(&out_path)
+            .output()
+            .unwrap_or_else(|e| panic!("run ffmpeg on {label}: {e}"));
+        assert!(
+            out.status.success(),
+            "ffmpeg dvdsub decode failed on {label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    if has_ffprobe {
+        let stdout = run_ffprobe(&sup_path, "stream=codec_name:packet=pts_time", ".sup");
         assert!(
             stdout.contains("codec_name=hdmv_pgs_subtitle"),
             "ffprobe did not detect hdmv_pgs_subtitle:\n{stdout}"
@@ -1198,24 +1266,7 @@ Segundo subtitulo a los 4 segundos.
     std::fs::write(&sub_path, &vob.sub).expect("write .sub");
 
     if has_ffprobe {
-        let out = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_name:packet=pts_time",
-                "-of",
-                "default=noprint_wrappers=1",
-            ])
-            .arg(&idx_path)
-            .output()
-            .expect("run ffprobe on .idx");
-        assert!(
-            out.status.success(),
-            "ffprobe failed on .idx/.sub: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = run_ffprobe(&idx_path, "stream=codec_name:packet=pts_time", ".idx/.sub");
         assert!(
             stdout.contains("codec_name=dvd_subtitle"),
             "ffprobe did not detect dvd_subtitle:\n{stdout}"
@@ -1223,25 +1274,17 @@ Segundo subtitulo a los 4 segundos.
     }
 
     if has_ffmpeg {
-        let reenc_vob = guard.path("reenc_vob.mks");
-        let out = Command::new("ffmpeg")
-            .args(["-y", "-v", "error", "-err_detect", "explode", "-i"])
-            .arg(&idx_path)
-            .args(["-map", "0:s", "-c:s", "dvdsub", "-f", "matroska"])
-            .arg(&reenc_vob)
-            .output()
-            .expect("run ffmpeg on .idx/.sub");
-        assert!(
-            out.status.success(),
-            "ffmpeg dvdsub decode failed on .idx/.sub: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        run_ffmpeg_dvdsub(&mut guard, &idx_path, "reenc_vob.mks", ".idx/.sub");
     }
 
     let doc_en = libbitsub_core::text::parse_srt(srt_en).expect("parse en");
     let doc_es = libbitsub_core::text::parse_srt(srt_es).expect("parse es");
-    let cues_en = engine.render_document(&doc_en, &sd_render).expect("render en");
-    let cues_es = engine.render_document(&doc_es, &sd_render).expect("render es");
+    let cues_en = engine
+        .render_document(&doc_en, &sd_render)
+        .expect("render en");
+    let cues_es = engine
+        .render_document(&doc_es, &sd_render)
+        .expect("render es");
 
     let multi_mks = encode_vobsub_mks_multi(
         &[
@@ -1288,7 +1331,10 @@ Segundo subtitulo a los 4 segundos.
             "mkvinfo failed on multi-track .mks:\n{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(stdout.contains("S_VOBSUB"), "mkvinfo missing S_VOBSUB:\n{stdout}");
+        assert!(
+            stdout.contains("S_VOBSUB"),
+            "mkvinfo missing S_VOBSUB:\n{stdout}"
+        );
         assert!(
             stdout.contains("English SDH") && stdout.contains("Spanish"),
             "mkvinfo missing track names:\n{stdout}"
@@ -1296,24 +1342,11 @@ Segundo subtitulo a los 4 segundos.
     }
 
     if has_ffprobe {
-        let out = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_name:stream_tags=language,title",
-                "-of",
-                "default=noprint_wrappers=1",
-            ])
-            .arg(&mks_path)
-            .output()
-            .expect("run ffprobe on .mks");
-        assert!(
-            out.status.success(),
-            "ffprobe failed on multi-track .mks: {}",
-            String::from_utf8_lossy(&out.stderr)
+        let stdout = run_ffprobe(
+            &mks_path,
+            "stream=codec_name:stream_tags=language,title",
+            "multi-track .mks",
         );
-        let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(
             stdout.matches("codec_name=dvd_subtitle").count(),
             2,
@@ -1322,19 +1355,7 @@ Segundo subtitulo a los 4 segundos.
     }
 
     if has_ffmpeg {
-        let reenc_mks = guard.path("reenc_multi.mks");
-        let out = Command::new("ffmpeg")
-            .args(["-y", "-v", "error", "-err_detect", "explode", "-i"])
-            .arg(&mks_path)
-            .args(["-map", "0:s", "-c:s", "dvdsub", "-f", "matroska"])
-            .arg(&reenc_mks)
-            .output()
-            .expect("run ffmpeg on multi-track .mks");
-        assert!(
-            out.status.success(),
-            "ffmpeg failed to decode multi-track .mks: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        run_ffmpeg_dvdsub(&mut guard, &mks_path, "reenc_multi.mks", "multi-track .mks");
     }
 
     let dvb_pes = encode_text_to_dvb(
@@ -1354,8 +1375,6 @@ Segundo subtitulo a los 4 segundos.
     .expect("generate .dvb PES");
 
     assert!(dvb_pes.starts_with(&[0x00, 0x00, 0x01, 0xBD]));
-    let dvb_path = guard.path("text.dvb");
-    std::fs::write(&dvb_path, &dvb_pes).expect("write .dvb");
     let (_, _, dvb_cues) = decode_dvb_visible_cues(&dvb_pes);
     assert_eq!(dvb_cues.len(), 2);
 
@@ -1364,24 +1383,7 @@ Segundo subtitulo a los 4 segundos.
     std::fs::write(&ts_path, &dvb_ts).expect("write .ts");
 
     if has_ffprobe {
-        let out = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_name:packet=pts_time",
-                "-of",
-                "default=noprint_wrappers=1",
-            ])
-            .arg(&ts_path)
-            .output()
-            .expect("run ffprobe on DVB .ts");
-        assert!(
-            out.status.success(),
-            "ffprobe failed on DVB stream: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = run_ffprobe(&ts_path, "stream=codec_name:packet=pts_time", "DVB .ts");
         assert!(
             stdout.contains("codec_name=dvb_subtitle"),
             "ffprobe did not detect dvb_subtitle:\n{stdout}"

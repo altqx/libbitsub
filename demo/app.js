@@ -27,12 +27,9 @@ const state = {
   detectedFormat: null,
   activeBackend: null,
   sourceKey: 'pgs',
-  mediaKey: 'flower',
   dashPlayer: null,
   warnings: [],
   events: [],
-  lastEvent: null,
-  sourceInfo: null,
   scrubberActive: false,
   loadGeneration: 0
 }
@@ -143,7 +140,6 @@ function pushEvent(type, payload = {}) {
     at: new Date().toLocaleTimeString([], { hour12: false }),
     payload
   }
-  state.lastEvent = item
   state.events.push(item)
   state.events = state.events.slice(-40)
   renderEvents()
@@ -438,7 +434,6 @@ async function loadTrack() {
     const source = await fetchSourceData(key, isCurrent)
     if (!isCurrent() || !source) return
 
-    state.sourceInfo = source
     setText('source-transfer', source.transfer)
 
     const lowLevelSource = {
@@ -519,7 +514,6 @@ function destroySubtitleSession() {
 }
 
 function setMedia(key) {
-  state.mediaKey = key
   state.dashPlayer?.reset?.()
   state.dashPlayer = null
   ttmlRenderingDiv.replaceChildren()

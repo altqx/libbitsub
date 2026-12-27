@@ -157,7 +157,7 @@ impl Clut {
             if depth_flags & 0x40 != 0 && entry_id < 16 {
                 self.clut16[entry_id] = rgba;
             }
-            if depth_flags & 0x20 != 0 && entry_id < 256 {
+            if depth_flags & 0x20 != 0 {
                 self.clut256[entry_id] = rgba;
             }
         }

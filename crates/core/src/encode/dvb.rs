@@ -11,8 +11,8 @@ use crate::dvb::{
 
 use super::{
     ColorMatrix, DitherMode, EncodeCue, EncodeError, EncodeRegion, PixelBuffer, TimelineMode,
-    composite_regions_to_rgba, flatten_timeline_cow, flatten_timeline_owned, quantize_rgba,
-    rgba_to_dvb_ycrcbt,
+    composite_region_refs_to_rgba, encode_pes_pts, flatten_timeline_cow, flatten_timeline_owned,
+    quantize_rgba, rects_overlap, rgba_to_dvb_ycrcbt,
 };
 
 /// Maximum DVB canvas dimension (ETSI EN 300 743 0-indexed `display_width`/`height` <= 4095,
@@ -195,7 +195,6 @@ struct PreparedRegion {
     height: u16,
     indices: Vec<u8>,
     palette: Vec<[u8; 4]>,
-    bg_index: u8,
 }
 
 /// Stateful and incremental ETSI EN 300 743 DVB-SUB encoder.
@@ -267,28 +266,39 @@ impl DvbEncoder {
         self.finish_raw_packets_flattened(flat.iter())
     }
 
-    fn finish_flattened<'a>(
+    fn emit_display_sets<'a>(
         &mut self,
         cues: impl Iterator<Item = &'a EncodeCue>,
-    ) -> Result<Vec<u8>, EncodeError> {
+        mut emit: impl FnMut(&Self, u32, &[Vec<u8>]) -> Result<(), EncodeError>,
+    ) -> Result<(), EncodeError> {
         let scheduled = self.prepare_timeline_iter(cues)?;
-        let mut out = Vec::new();
 
         for i in 0..scheduled.len() {
             let (start_ms, end_ms, ref regions) = scheduled[i];
             let duration_ms = end_ms - start_ms;
             let show_segments = self.build_visible_display_set(regions, duration_ms)?;
-            self.write_framed_display_set(&mut out, start_ms, &show_segments)?;
+            emit(self, start_ms, &show_segments)?;
 
             let next_starts_at_end = scheduled
                 .get(i + 1)
                 .is_some_and(|(next_start, _, _)| *next_start == end_ms);
             if !next_starts_at_end {
                 let clear_segments = self.build_clear_display_set();
-                self.write_framed_display_set(&mut out, end_ms, &clear_segments)?;
+                emit(self, end_ms, &clear_segments)?;
             }
         }
 
+        Ok(())
+    }
+
+    fn finish_flattened<'a>(
+        &mut self,
+        cues: impl Iterator<Item = &'a EncodeCue>,
+    ) -> Result<Vec<u8>, EncodeError> {
+        let mut out = Vec::new();
+        self.emit_display_sets(cues, |enc, pts_ms, segments| {
+            enc.write_framed_display_set(&mut out, pts_ms, segments)
+        })?;
         Ok(out)
     }
 
@@ -296,30 +306,14 @@ impl DvbEncoder {
         &mut self,
         cues: impl Iterator<Item = &'a EncodeCue>,
     ) -> Result<Vec<DvbRawCuePacket>, EncodeError> {
-        let scheduled = self.prepare_timeline_iter(cues)?;
-        let mut packets = Vec::with_capacity(scheduled.len() * 2);
-
-        for i in 0..scheduled.len() {
-            let (start_ms, end_ms, ref regions) = scheduled[i];
-            let duration_ms = end_ms - start_ms;
-            let show_segments = self.build_visible_display_set(regions, duration_ms)?;
+        let mut packets = Vec::new();
+        self.emit_display_sets(cues, |_enc, pts_ms, segments| {
             packets.push(DvbRawCuePacket {
-                pts_ms: start_ms,
-                payload: wrap_pes_data_field(&show_segments),
+                pts_ms,
+                payload: wrap_pes_data_field(segments),
             });
-
-            let next_starts_at_end = scheduled
-                .get(i + 1)
-                .is_some_and(|(next_start, _, _)| *next_start == end_ms);
-            if !next_starts_at_end {
-                let clear_segments = self.build_clear_display_set();
-                packets.push(DvbRawCuePacket {
-                    pts_ms: end_ms,
-                    payload: wrap_pes_data_field(&clear_segments),
-                });
-            }
-        }
-
+            Ok(())
+        })?;
         Ok(packets)
     }
 
@@ -370,9 +364,8 @@ impl DvbEncoder {
             .enumerate()
             .any(|(i, a)| active[i + 1..].iter().any(|b| a.overlaps(b)));
         if any_overlap {
-            let owned: Vec<EncodeRegion> = active.iter().map(|r| (*r).clone()).collect();
-            match composite_regions_to_rgba(
-                &owned,
+            match composite_region_refs_to_rgba(
+                &active,
                 self.options.screen_width,
                 self.options.screen_height,
             ) {
@@ -403,20 +396,20 @@ impl DvbEncoder {
             let mut pad_top = false;
 
             if self.options.even_height && (region.height & 1) == 1 {
-                let overlaps_any = |x: u16, y: u16, w: u16, h: u16| -> bool {
+                let overlaps_any = |rect: (u16, u16, u16, u16)| -> bool {
                     prepared.iter().any(|other| {
-                        rect_overlaps(x, y, w, h, other.x, other.y, other.width, other.height)
+                        rects_overlap(rect, (other.x, other.y, other.width, other.height))
                     }) || active[idx + 1..].iter().any(|other| {
-                        rect_overlaps(x, y, w, h, other.x, other.y, other.width, other.height)
+                        rects_overlap(rect, (other.x, other.y, other.width, other.height))
                     })
                 };
                 let can_pad_bottom = (region.y as u32 + region.height as u32)
                     < self.options.screen_height as u32
-                    && !overlaps_any(region.x, region.y, region.width, region.height + 1);
+                    && !overlaps_any((region.x, region.y, region.width, region.height + 1));
                 if can_pad_bottom {
                     pad_bottom = true;
                 } else if region.y > 0
-                    && !overlaps_any(region.x, region.y - 1, region.width, region.height + 1)
+                    && !overlaps_any((region.x, region.y - 1, region.width, region.height + 1))
                 {
                     pad_top = true;
                 }
@@ -452,10 +445,10 @@ impl DvbEncoder {
         let new_y = if pad_top { region.y - 1 } else { region.y };
         let max_colors = self.options.bit_depth.max_colors();
 
-        let (mut indices, palette, bg_index) = match &region.pixels {
+        let (mut indices, palette) = match &region.pixels {
             PixelBuffer::Rgba(rgba) => {
                 let q = quantize_rgba(rgba, w, orig_h, max_colors, self.options.dither);
-                (q.indices, q.palette, 0u8)
+                (q.indices, q.palette)
             }
             PixelBuffer::Indexed { indices, palette } => {
                 let norm = prepare_indexed_buffer(
@@ -467,7 +460,7 @@ impl DvbEncoder {
                     needs_pad,
                     self.options.dither,
                 )?;
-                (norm.indices, norm.palette, norm.bg_index)
+                (norm.indices, norm.palette)
             }
         };
 
@@ -475,11 +468,11 @@ impl DvbEncoder {
             let row_len = w as usize;
             let mut padded = Vec::with_capacity(row_len * new_h as usize);
             if pad_top {
-                padded.resize(row_len, bg_index);
+                padded.resize(row_len, 0);
                 padded.extend_from_slice(&indices);
             } else {
                 padded.extend_from_slice(&indices);
-                padded.resize(row_len * new_h as usize, bg_index);
+                padded.resize(row_len * new_h as usize, 0);
             }
             indices = padded;
         }
@@ -491,7 +484,6 @@ impl DvbEncoder {
             height: new_h,
             indices,
             palette,
-            bg_index,
         })
     }
 
@@ -515,14 +507,17 @@ impl DvbEncoder {
             ));
         }
 
-        let mut unique_cluts: Vec<Vec<[u8; 4]>> = Vec::new();
+        let mut unique_cluts: Vec<&[[u8; 4]]> = Vec::new();
         let mut region_clut_ids: Vec<u8> = Vec::with_capacity(regions.len());
         for region in regions {
-            if let Some(pos) = unique_cluts.iter().position(|p| p == &region.palette) {
+            if let Some(pos) = unique_cluts
+                .iter()
+                .position(|&p| p == region.palette.as_slice())
+            {
                 region_clut_ids.push(pos as u8);
             } else {
                 let id = unique_cluts.len() as u8;
-                unique_cluts.push(region.palette.clone());
+                unique_cluts.push(&region.palette);
                 region_clut_ids.push(id);
             }
         }
@@ -579,11 +574,9 @@ impl DvbEncoder {
                 page_id,
                 region_id,
                 version,
-                region.width,
-                region.height,
+                region,
                 bit_depth,
                 clut_id,
-                region.bg_index,
                 &object_refs,
             )?);
         }
@@ -598,7 +591,7 @@ impl DvbEncoder {
 
         segments.extend(rcs_segments);
 
-        for (clut_id, palette) in unique_cluts.iter().enumerate() {
+        for (clut_id, &palette) in unique_cluts.iter().enumerate() {
             segments.push(encode_cds_segment(
                 page_id,
                 clut_id as u8,
@@ -700,24 +693,9 @@ pub fn encode_dvb_raw_packets(
     encoder.finish_raw_packets_flattened(flat.iter().map(|c| c.as_ref()))
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn rect_overlaps(ax: u16, ay: u16, aw: u16, ah: u16, bx: u16, by: u16, bw: u16, bh: u16) -> bool {
-    let ax1 = ax as u32;
-    let ay1 = ay as u32;
-    let ax2 = ax1 + aw as u32;
-    let ay2 = ay1 + ah as u32;
-    let bx1 = bx as u32;
-    let by1 = by as u32;
-    let bx2 = bx1 + bw as u32;
-    let by2 = by1 + bh as u32;
-    ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
-}
-
 struct NormalizedIndexed {
     indices: Vec<u8>,
     palette: Vec<[u8; 4]>,
-    bg_index: u8,
 }
 
 fn prepare_indexed_buffer(
@@ -742,7 +720,6 @@ fn prepare_indexed_buffer(
             return Ok(NormalizedIndexed {
                 indices: indices.to_vec(),
                 palette: palette.to_vec(),
-                bg_index: 0,
             });
         }
 
@@ -765,7 +742,6 @@ fn prepare_indexed_buffer(
             return Ok(NormalizedIndexed {
                 indices: new_idx,
                 palette: new_pal,
-                bg_index: 0,
             });
         }
 
@@ -777,7 +753,6 @@ fn prepare_indexed_buffer(
             return Ok(NormalizedIndexed {
                 indices: new_idx,
                 palette: new_pal,
-                bg_index: 0,
             });
         }
 
@@ -785,7 +760,6 @@ fn prepare_indexed_buffer(
             return Ok(NormalizedIndexed {
                 indices: indices.to_vec(),
                 palette: palette.to_vec(),
-                bg_index: 0,
             });
         }
     }
@@ -798,7 +772,6 @@ fn prepare_indexed_buffer(
     Ok(NormalizedIndexed {
         indices: q.indices,
         palette: q.palette,
-        bg_index: 0,
     })
 }
 
@@ -845,28 +818,25 @@ fn encode_pcs_segment(
     wrap_segment(PAGE_COMPOSITION, page_id, &body)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_rcs_segment(
     page_id: u16,
     region_id: u8,
     region_version: u8,
-    width: u16,
-    height: u16,
+    region: &PreparedRegion,
     bit_depth: DvbBitDepth,
     clut_id: u8,
-    bg_index: u8,
     objects: &[(u16, u16, u16)],
 ) -> Result<Vec<u8>, EncodeError> {
     let depth_code = bit_depth.depth_code();
     let mut body = Vec::with_capacity(10 + objects.len() * 6);
     body.push(region_id);
     body.push(((region_version & 0x0F) << 4) | 0x08 | 0x07);
-    body.extend_from_slice(&width.to_be_bytes());
-    body.extend_from_slice(&height.to_be_bytes());
+    body.extend_from_slice(&region.width.to_be_bytes());
+    body.extend_from_slice(&region.height.to_be_bytes());
     body.push((depth_code << 5) | (depth_code << 2) | 0x03);
     body.push(clut_id);
-    body.push(bg_index);
-    body.push(((bg_index & 0x0F) << 4) | ((bg_index & 0x03) << 2) | 0x03);
+    body.push(0x00);
+    body.push(0x03);
 
     for &(object_id, obj_x, obj_y) in objects {
         body.extend_from_slice(&object_id.to_be_bytes());
@@ -913,22 +883,13 @@ fn encode_ods_segment(
     top_field: &[u8],
     bottom_field: &[u8],
 ) -> Result<Vec<u8>, EncodeError> {
-    let top_len = u16::try_from(top_field.len()).map_err(|_| EncodeError::PayloadTooLarge {
-        format: "DVB-SUB ODS top field",
-        size: top_field.len(),
-        limit: u16::MAX as usize,
-    })?;
-    let bot_len = u16::try_from(bottom_field.len()).map_err(|_| EncodeError::PayloadTooLarge {
-        format: "DVB-SUB ODS bottom field",
-        size: bottom_field.len(),
-        limit: u16::MAX as usize,
-    })?;
-
-    let field_sum = top_field.len() + bottom_field.len();
+    let field_sum = top_field.len().saturating_add(bottom_field.len());
     // ETSI Table 19: append 1 `0x00` stuff byte when (top_len + bot_len) is even so
     // `segment_length = 7 + top_len + bot_len + stuff` is ALWAYS even.
     let needs_stuff = (field_sum & 1) == 0;
-    let body_len = 7 + field_sum + usize::from(needs_stuff);
+    let body_len = 7usize
+        .saturating_add(field_sum)
+        .saturating_add(usize::from(needs_stuff));
     if body_len > u16::MAX as usize {
         return Err(EncodeError::PayloadTooLarge {
             format: "DVB-SUB ODS",
@@ -940,8 +901,8 @@ fn encode_ods_segment(
     let mut body = Vec::with_capacity(body_len);
     body.extend_from_slice(&object_id.to_be_bytes());
     body.push((object_version & 0x0F) << 4);
-    body.extend_from_slice(&top_len.to_be_bytes());
-    body.extend_from_slice(&bot_len.to_be_bytes());
+    body.extend_from_slice(&(top_field.len() as u16).to_be_bytes());
+    body.extend_from_slice(&(bottom_field.len() as u16).to_be_bytes());
     body.extend_from_slice(top_field);
     body.extend_from_slice(bottom_field);
     if needs_stuff {
@@ -1087,13 +1048,6 @@ impl<'a> BitWriter<'a> {
         } else {
             (value as u64) & ((1u64 << c) - 1)
         };
-        if self.bits_used + c > 64 {
-            while self.bits_used >= 8 {
-                self.bits_used -= 8;
-                self.out.push((self.acc >> self.bits_used) as u8);
-            }
-            self.acc &= (1u64 << self.bits_used) - 1;
-        }
         self.acc = (self.acc << c) | masked;
         self.bits_used += c;
         if self.bits_used >= 32 {
@@ -1289,18 +1243,6 @@ fn wrap_pes_data_field(segments: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-#[inline]
-fn encode_pes_pts(pts_90k: u64) -> [u8; 5] {
-    let pts = pts_90k & 0x1_FFFF_FFFF;
-    [
-        0x20 | ((((pts >> 30) & 0x07) as u8) << 1) | 0x01,
-        ((pts >> 22) & 0xFF) as u8,
-        ((((pts >> 15) & 0x7F) as u8) << 1) | 0x01,
-        ((pts >> 7) & 0xFF) as u8,
-        (((pts & 0x7F) as u8) << 1) | 0x01,
-    ]
-}
-
 fn write_pes_display_set(
     out: &mut Vec<u8>,
     pts_90k: u64,
@@ -1357,14 +1299,7 @@ fn write_pes_display_set(
 mod tests {
     use super::*;
     use crate::dvb::{DvbParser, iter_segments, looks_like_dvb};
-
-    fn solid_rgba(w: u16, h: u16, color: [u8; 4]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-        for _ in 0..(w as usize * h as usize) {
-            out.extend_from_slice(&color);
-        }
-        out
-    }
+    use crate::encode::solid_rgba;
 
     fn patterned_rgba(w: u16, h: u16, palette: &[[u8; 4]]) -> Vec<u8> {
         let mut out = Vec::with_capacity(w as usize * h as usize * 4);
@@ -2314,15 +2249,19 @@ mod tests {
         assert_eq!(prepared_bottom.len(), 2);
         assert_eq!((prepared_bottom[0].y, prepared_bottom[0].height), (93, 4));
         assert_eq!((prepared_bottom[1].y, prepared_bottom[1].height), (97, 3));
-        assert!(!rect_overlaps(
-            prepared_bottom[0].x,
-            prepared_bottom[0].y,
-            prepared_bottom[0].width,
-            prepared_bottom[0].height,
-            prepared_bottom[1].x,
-            prepared_bottom[1].y,
-            prepared_bottom[1].width,
-            prepared_bottom[1].height,
+        assert!(!rects_overlap(
+            (
+                prepared_bottom[0].x,
+                prepared_bottom[0].y,
+                prepared_bottom[0].width,
+                prepared_bottom[0].height,
+            ),
+            (
+                prepared_bottom[1].x,
+                prepared_bottom[1].y,
+                prepared_bottom[1].width,
+                prepared_bottom[1].height,
+            ),
         ));
 
         let cue_mid = EncodeCue::new(
@@ -2338,8 +2277,9 @@ mod tests {
         assert_eq!(prepared_mid.len(), 3);
         for (i, a) in prepared_mid.iter().enumerate() {
             for b in &prepared_mid[i + 1..] {
-                assert!(!rect_overlaps(
-                    a.x, a.y, a.width, a.height, b.x, b.y, b.width, b.height
+                assert!(!rects_overlap(
+                    (a.x, a.y, a.width, a.height),
+                    (b.x, b.y, b.width, b.height),
                 ));
             }
         }

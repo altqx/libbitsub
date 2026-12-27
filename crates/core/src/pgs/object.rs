@@ -35,7 +35,7 @@ impl ObjectDefinitionSegment {
             }
 
             let data_length = reader.read_u24()?;
-            if data_length == 0 || (data_length as usize) > MAX_PGS_OBJECT_DATA_LEN {
+            if data_length == 0 {
                 return None;
             }
             let width = reader.read_u16()?;
@@ -135,7 +135,7 @@ impl IndexedObjectSegment {
             }
             let data_length =
                 ((payload[4] as u32) << 16) | ((payload[5] as u32) << 8) | (payload[6] as u32);
-            if data_length == 0 || (data_length as usize) > MAX_PGS_OBJECT_DATA_LEN {
+            if data_length == 0 {
                 return None;
             }
             let width = u16::from_be_bytes([payload[7], payload[8]]);

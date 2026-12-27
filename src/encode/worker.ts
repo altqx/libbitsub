@@ -266,6 +266,44 @@ function configureTextEngine(engine, fonts, render) {
   }
 }
 
+function pushCuesWithProgress(id, enc, cues, withFade) {
+  const total = Math.max(cues.length, 1);
+  sendProgress(id, 'prepare', 0, total);
+  for (let i = 0; i < cues.length; i++) {
+    const c = cues[i];
+    if (withFade) {
+      enc.beginCue(c.startMs, c.endMs, c.forced, c.fadeInMs, c.fadeOutMs);
+    } else {
+      enc.beginCue(c.startMs, c.endMs, c.forced);
+    }
+    addCueRegions(enc, c.regions);
+    enc.commitCue();
+    sendProgress(id, 'encode', i + 1, total);
+  }
+  return total;
+}
+
+function runWithTextEngine(id, req, fn) {
+  const engine = new wasm.WasmTextSubtitleEngine();
+  try {
+    sendProgress(id, 'rasterize', 0, 2);
+    configureTextEngine(engine, req.fonts, req.render);
+    const { type, data, transfer } = fn(engine);
+    sendProgress(id, 'finalize', 2, 2);
+    self.postMessage({ _id: id, type, data }, transfer);
+  } finally {
+    engine.free();
+  }
+}
+
+function callTranscode(source, handlers, args, sameFormatError) {
+  const fn = Object.prototype.hasOwnProperty.call(handlers, source.format) ? handlers[source.format] : null;
+  if (!fn) throw new Error(sameFormatError);
+  return source.format === 'vobsub'
+    ? fn(source.idxContent, source.subData, ...args)
+    : fn(source.data, ...args);
+}
+
 self.onmessage = async function(event) {
   const { _id, ...req } = event.data;
   try {
@@ -284,15 +322,7 @@ self.onmessage = async function(event) {
           o.ditherCode, o.timelineCode, o.strictBluray, o.paletteFadeFps
         );
         try {
-          const total = Math.max(req.cues.length, 1);
-          sendProgress(_id, 'prepare', 0, total);
-          for (let i = 0; i < req.cues.length; i++) {
-            const c = req.cues[i];
-            enc.beginCue(c.startMs, c.endMs, c.forced, c.fadeInMs, c.fadeOutMs);
-            addCueRegions(enc, c.regions);
-            enc.commitCue();
-            sendProgress(_id, 'encode', i + 1, total);
-          }
+          const total = pushCuesWithProgress(_id, enc, req.cues, true);
           const data = enc.finish();
           sendProgress(_id, 'finalize', total, total);
           self.postMessage({ _id, type: 'bytes', data }, [data.buffer]);
@@ -310,15 +340,7 @@ self.onmessage = async function(event) {
           o.evenHeight, o.maxSpuBytes
         );
         try {
-          const total = Math.max(req.cues.length, 1);
-          sendProgress(_id, 'prepare', 0, total);
-          for (let i = 0; i < req.cues.length; i++) {
-            const c = req.cues[i];
-            enc.beginCue(c.startMs, c.endMs, c.forced);
-            addCueRegions(enc, c.regions);
-            enc.commitCue();
-            sendProgress(_id, 'encode', i + 1, total);
-          }
+          const total = pushCuesWithProgress(_id, enc, req.cues, false);
           if (req.type === 'encodeVobSub') {
             const data = extractEncodedVobSub(enc.finish());
             sendProgress(_id, 'finalize', total, total);
@@ -375,15 +397,7 @@ self.onmessage = async function(event) {
           o.timelineCode, o.evenHeight
         );
         try {
-          const total = Math.max(req.cues.length, 1);
-          sendProgress(_id, 'prepare', 0, total);
-          for (let i = 0; i < req.cues.length; i++) {
-            const c = req.cues[i];
-            enc.beginCue(c.startMs, c.endMs, c.forced);
-            addCueRegions(enc, c.regions);
-            enc.commitCue();
-            sendProgress(_id, 'encode', i + 1, total);
-          }
+          const total = pushCuesWithProgress(_id, enc, req.cues, false);
           if (req.type === 'encodeDvb') {
             const data = enc.finish();
             sendProgress(_id, 'finalize', total, total);
@@ -403,46 +417,31 @@ self.onmessage = async function(event) {
         break;
       }
       case 'encodeTextToPgs': {
-        const engine = new wasm.WasmTextSubtitleEngine();
-        try {
-          sendProgress(_id, 'rasterize', 0, 2);
-          configureTextEngine(engine, req.fonts, req.render);
+        runWithTextEngine(_id, req, (engine) => {
           const p = req.pgs;
           const data = engine.encodeTextToPgs(
             req.input, req.formatCode, p.screenWidth, p.screenHeight,
             p.fpsCode, p.matrixCode, p.ditherCode, p.timelineCode,
             p.strictBluray, p.paletteFadeFps
           );
-          sendProgress(_id, 'finalize', 2, 2);
-          self.postMessage({ _id, type: 'bytes', data }, [data.buffer]);
-        } finally {
-          engine.free();
-        }
+          return { type: 'bytes', data, transfer: [data.buffer] };
+        });
         break;
       }
       case 'encodeTextToVobSub': {
-        const engine = new wasm.WasmTextSubtitleEngine();
-        try {
-          sendProgress(_id, 'rasterize', 0, 2);
-          configureTextEngine(engine, req.fonts, req.render);
+        runWithTextEngine(_id, req, (engine) => {
           const v = req.vobsub;
           const data = extractEncodedVobSub(engine.encodeTextToVobSub(
             req.input, req.formatCode, v.screenWidth, v.screenHeight,
             v.language, v.trackIndex, v.paletteRgb, v.ditherCode,
             v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes
           ));
-          sendProgress(_id, 'finalize', 2, 2);
-          self.postMessage({ _id, type: 'vobsub', data }, [data.sub.buffer, data.palette.buffer]);
-        } finally {
-          engine.free();
-        }
+          return { type: 'vobsub', data, transfer: [data.sub.buffer, data.palette.buffer] };
+        });
         break;
       }
       case 'encodeTextToMks': {
-        const engine = new wasm.WasmTextSubtitleEngine();
-        try {
-          sendProgress(_id, 'rasterize', 0, 2);
-          configureTextEngine(engine, req.fonts, req.render);
+        runWithTextEngine(_id, req, (engine) => {
           const v = req.vobsub;
           const m = req.mks;
           const data = engine.encodeTextToMks(
@@ -452,29 +451,20 @@ self.onmessage = async function(event) {
             v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight,
             v.maxSpuBytes, m.muxingApp, m.writingApp
           );
-          sendProgress(_id, 'finalize', 2, 2);
-          self.postMessage({ _id, type: 'bytes', data }, [data.buffer]);
-        } finally {
-          engine.free();
-        }
+          return { type: 'bytes', data, transfer: [data.buffer] };
+        });
         break;
       }
       case 'encodeTextToDvb': {
-        const engine = new wasm.WasmTextSubtitleEngine();
-        try {
-          sendProgress(_id, 'rasterize', 0, 2);
-          configureTextEngine(engine, req.fonts, req.render);
+        runWithTextEngine(_id, req, (engine) => {
           const d = req.dvb;
           const data = engine.encodeTextToDvb(
             req.input, req.formatCode, d.screenWidth, d.screenHeight,
             d.bitDepth, d.framingCode, d.pageId, d.emitDdsMode,
             d.matrixCode, d.ditherCode, d.timelineCode, d.evenHeight
           );
-          sendProgress(_id, 'finalize', 2, 2);
-          self.postMessage({ _id, type: 'bytes', data }, [data.buffer]);
-        } finally {
-          engine.free();
-        }
+          return { type: 'bytes', data, transfer: [data.buffer] };
+        });
         break;
       }
       case 'transcode': {
@@ -484,60 +474,44 @@ self.onmessage = async function(event) {
         const oh = req.overrideHeight;
         if (req.target === 'pgs') {
           const p = req.pgs;
-          let data;
-          if (s.format === 'vobsub') {
-            data = wasm.transcodeVobSubToPgs(s.idxContent, s.subData, p.fpsCode, p.matrixCode, p.ditherCode, p.timelineCode, p.strictBluray, p.paletteFadeFps, ow, oh);
-          } else if (s.format === 'mks') {
-            data = wasm.transcodeVobSubMksToPgs(s.data, p.fpsCode, p.matrixCode, p.ditherCode, p.timelineCode, p.strictBluray, p.paletteFadeFps, ow, oh);
-          } else if (s.format === 'dvb') {
-            data = wasm.transcodeDvbToPgs(s.data, p.fpsCode, p.matrixCode, p.ditherCode, p.timelineCode, p.strictBluray, p.paletteFadeFps, ow, oh);
-          } else {
-            throw new Error('Cannot transcode PGS directly to PGS via worker helper');
-          }
+          const data = callTranscode(
+            s,
+            { vobsub: wasm.transcodeVobSubToPgs, mks: wasm.transcodeVobSubMksToPgs, dvb: wasm.transcodeDvbToPgs },
+            [p.fpsCode, p.matrixCode, p.ditherCode, p.timelineCode, p.strictBluray, p.paletteFadeFps, ow, oh],
+            'Cannot transcode PGS directly to PGS via worker helper'
+          );
           sendProgress(_id, 'finalize', 2, 2);
           self.postMessage({ _id, type: 'bytes', data }, [data.buffer]);
         } else if (req.target === 'vobsub') {
           const v = req.vobsub;
-          let res;
-          if (s.format === 'pgs') {
-            res = wasm.transcodePgsToVobSub(s.data, v.language, v.trackIndex, v.paletteRgb, v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes, ow, oh);
-          } else if (s.format === 'mks') {
-            res = wasm.transcodeVobSubMksToVobSub(s.data, v.language, v.trackIndex, v.paletteRgb, v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes, ow, oh);
-          } else if (s.format === 'dvb') {
-            res = wasm.transcodeDvbToVobSub(s.data, v.language, v.trackIndex, v.paletteRgb, v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes, ow, oh);
-          } else {
-            throw new Error('Cannot transcode VobSub directly to VobSub via worker helper');
-          }
+          const res = callTranscode(
+            s,
+            { pgs: wasm.transcodePgsToVobSub, mks: wasm.transcodeVobSubMksToVobSub, dvb: wasm.transcodeDvbToVobSub },
+            [v.language, v.trackIndex, v.paletteRgb, v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes, ow, oh],
+            'Cannot transcode VobSub directly to VobSub via worker helper'
+          );
           const data = extractEncodedVobSub(res);
           sendProgress(_id, 'finalize', 2, 2);
           self.postMessage({ _id, type: 'vobsub', data }, [data.sub.buffer, data.palette.buffer]);
         } else if (req.target === 'mks') {
           const v = req.vobsub;
           const m = req.mks;
-          let data;
-          if (s.format === 'pgs') {
-            data = wasm.transcodePgsToMks(s.data, v.language, m.trackName ?? undefined, m.languageBcp47 ?? undefined, m.isDefault, m.isForced, m.useZlib, v.paletteRgb, v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes, m.muxingApp, m.writingApp, ow, oh);
-          } else if (s.format === 'vobsub') {
-            data = wasm.transcodeVobSubToMks(s.idxContent, s.subData, v.language, m.trackName ?? undefined, m.languageBcp47 ?? undefined, m.isDefault, m.isForced, m.useZlib, v.paletteRgb, v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes, m.muxingApp, m.writingApp, ow, oh);
-          } else if (s.format === 'dvb') {
-            data = wasm.transcodeDvbToMks(s.data, v.language, m.trackName ?? undefined, m.languageBcp47 ?? undefined, m.isDefault, m.isForced, m.useZlib, v.paletteRgb, v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes, m.muxingApp, m.writingApp, ow, oh);
-          } else {
-            throw new Error('Cannot transcode MKS directly to MKS via worker helper');
-          }
+          const data = callTranscode(
+            s,
+            { pgs: wasm.transcodePgsToMks, vobsub: wasm.transcodeVobSubToMks, dvb: wasm.transcodeDvbToMks },
+            [v.language, m.trackName, m.languageBcp47, m.isDefault, m.isForced, m.useZlib, v.paletteRgb, v.ditherCode, v.timelineCode, v.allowChgColcon, v.evenHeight, v.maxSpuBytes, m.muxingApp, m.writingApp, ow, oh],
+            'Cannot transcode MKS directly to MKS via worker helper'
+          );
           sendProgress(_id, 'finalize', 2, 2);
           self.postMessage({ _id, type: 'bytes', data }, [data.buffer]);
         } else if (req.target === 'dvb') {
           const d = req.dvb;
-          let data;
-          if (s.format === 'pgs') {
-            data = wasm.transcodePgsToDvb(s.data, d.bitDepth, d.framingCode, d.pageId, d.emitDdsMode, d.matrixCode, d.ditherCode, d.timelineCode, d.evenHeight, ow, oh);
-          } else if (s.format === 'vobsub') {
-            data = wasm.transcodeVobSubToDvb(s.idxContent, s.subData, d.bitDepth, d.framingCode, d.pageId, d.emitDdsMode, d.matrixCode, d.ditherCode, d.timelineCode, d.evenHeight, ow, oh);
-          } else if (s.format === 'mks') {
-            data = wasm.transcodeVobSubMksToDvb(s.data, d.bitDepth, d.framingCode, d.pageId, d.emitDdsMode, d.matrixCode, d.ditherCode, d.timelineCode, d.evenHeight, ow, oh);
-          } else {
-            throw new Error('Cannot transcode DVB directly to DVB via worker helper');
-          }
+          const data = callTranscode(
+            s,
+            { pgs: wasm.transcodePgsToDvb, vobsub: wasm.transcodeVobSubToDvb, mks: wasm.transcodeVobSubMksToDvb },
+            [d.bitDepth, d.framingCode, d.pageId, d.emitDdsMode, d.matrixCode, d.ditherCode, d.timelineCode, d.evenHeight, ow, oh],
+            'Cannot transcode DVB directly to DVB via worker helper'
+          );
           sendProgress(_id, 'finalize', 2, 2);
           self.postMessage({ _id, type: 'bytes', data }, [data.buffer]);
         }
@@ -742,9 +716,7 @@ export class SubtitleEncoderWorker {
   private terminateWorker(w: Worker): void {
     w.onmessage = null
     w.onerror = null
-    try {
-      w.terminate()
-    } catch {}
+    w.terminate()
   }
 
   private failAndReset(error: Error, targetWorker?: Worker): void {
@@ -792,10 +764,6 @@ export class SubtitleEncoderWorker {
     }
   }
 
-  private abortWorkerAndRejectAllPending(reason: unknown, targetWorker: Worker): void {
-    this.failAndReset(createAbortError(reason), targetWorker)
-  }
-
   private dispatchOnWorker<T>(
     worker: Worker,
     request: EncodeWorkerRequest,
@@ -808,7 +776,7 @@ export class SubtitleEncoderWorker {
 
       const onAbort = () => {
         if (!this.pending.has(id)) return
-        this.abortWorkerAndRejectAllPending(exec?.signal?.reason, worker)
+        this.failAndReset(createAbortError(exec?.signal?.reason), worker)
       }
 
       const cleanup = () => {

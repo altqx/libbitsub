@@ -4,10 +4,8 @@ use std::collections::HashMap;
 
 use super::deband::palette_needs_deband;
 use super::mks_parser::{MksCue, TrackCompression, decode_mks_cue_packet, index_vobsub_mks};
-use super::rle::{RleRun, fill_nonzero_rgba_span_in_zeroed_row, read_rle_code};
-use super::sub_parser::{
-    MAX_CUE_SCAN_BYTES, scan_subtitle_duration, scan_subtitle_packet, scan_subtitle_packet_checked,
-};
+use super::rle::{RleRun, build_vobsub_lut4, fill_nonzero_rgba_span_in_zeroed_row, read_rle_code};
+use super::sub_parser::{MAX_CUE_SCAN_BYTES, scan_subtitle_duration, scan_subtitle_packet_checked};
 use super::{
     DebandConfig, IdxParseResult, MAX_VOBSUB_IMAGE_PIXELS, SubtitlePacket, SubtitlePacketData,
     VobSubColconBand, VobSubPalette, VobSubTimestamp, apply_deband, apply_deband_cropped,
@@ -20,6 +18,7 @@ const MAX_SPARSE_RANGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MERGED_SPARSE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const LAST_CUE_FALLBACK_SPAN_BYTES: u64 = 65_536;
 const MAX_DEBAND_PIXELS: usize = 1920 * 1080;
+const MAX_LAST_DURATION_MS: u32 = 5000;
 
 struct SparseSubChunk {
     start: u64,
@@ -296,11 +295,7 @@ impl VobSubParser {
         let idx = parse_idx(idx_content);
         self.timestamps_ms = idx.timestamps.iter().map(|t| t.timestamp_ms).collect();
         self.idx_data = Some(idx);
-        self.sub_data = None;
-        self.sparse_store.clear();
-        self.sub_total_size = None;
         self.rebuild_sorted_unique_positions();
-        self.mks_source = None;
         self.loaded_from_idx = true;
     }
 
@@ -411,7 +406,6 @@ impl VobSubParser {
 
         self.timestamps_ms = indexed.cues.iter().map(|cue| cue.timestamp_ms).collect();
         self.idx_data = Some(idx);
-        self.sub_data = None;
         self.mks_source = Some(MksSource {
             data: mks_data,
             compression: indexed.compression,
@@ -441,7 +435,7 @@ impl VobSubParser {
                     && sub_data[candidate + 2] == 0x01
                     && sub_data[candidate + 3] == 0xBA
                 {
-                    let (packet, scan_end) = scan_subtitle_packet(&sub_data, candidate);
+                    let (packet, scan_end, _) = scan_subtitle_packet_checked(&sub_data, candidate);
                     if let Some(packet) = packet
                         && packet.width > 0
                         && packet.height > 0
@@ -461,7 +455,6 @@ impl VobSubParser {
         }
 
         timestamps.sort_by_key(|t| t.timestamp_ms);
-        self.timestamps_ms = timestamps.iter().map(|t| t.timestamp_ms).collect();
 
         let idx = IdxParseResult {
             palette,
@@ -598,7 +591,6 @@ impl VobSubParser {
     /// decompression. For `.sub` files, scans durations with a single reusable
     /// scratch buffer without bloating `packet_cache`.
     pub fn get_cue_end_times(&mut self) -> Vec<f64> {
-        const MAX_LAST_DURATION_MS: u32 = 5000;
         let len = self.timestamps_ms.len();
         let mut ends = Vec::with_capacity(len);
         if len == 0 {
@@ -615,23 +607,12 @@ impl VobSubParser {
                     .get(&(index as u64))
                     .and_then(|p| p.as_ref())
                 {
-                    (cached.duration_ms > 0 && cached.duration_ms != 5000)
-                        .then_some(cached.duration_ms)
+                    Self::explicit_spu_duration(cached.duration_ms)
                 } else {
                     decode_mks_cue_packet(&mks.data, &mks.compression, cue)
-                        .filter(|p| p.duration_ms > 0 && p.duration_ms != 5000)
-                        .map(|p| p.duration_ms)
+                        .and_then(|p| Self::explicit_spu_duration(p.duration_ms))
                 };
-                let end_time = if index + 1 < len {
-                    let next_start = self.timestamps_ms[index + 1];
-                    match explicit_duration {
-                        Some(dur) => start_time.saturating_add(dur).min(next_start),
-                        None => next_start,
-                    }
-                } else {
-                    start_time.saturating_add(explicit_duration.unwrap_or(MAX_LAST_DURATION_MS))
-                };
-                ends.push(end_time as f64);
+                ends.push(self.resolve_cue_end_time(index, start_time, explicit_duration) as f64);
             }
             return ends;
         }
@@ -651,15 +632,14 @@ impl VobSubParser {
                 if let Some(cached) = self.packet_cache.get(&pos) {
                     cached
                         .as_ref()
-                        .filter(|p| p.duration_ms > 0 && p.duration_ms != 5000)
-                        .map(|p| p.duration_ms)
+                        .and_then(|p| Self::explicit_spu_duration(p.duration_ms))
                 } else if let Some((prev_pos, prev_dur)) = last_scanned
                     && prev_pos == pos
                 {
                     prev_dur
                 } else if let Some(sub_data) = self.sub_data.as_ref() {
                     let dur = scan_subtitle_duration(sub_data, pos as usize, &mut scratch)
-                        .filter(|&d| d > 0 && d != 5000);
+                        .and_then(Self::explicit_spu_duration);
                     last_scanned = Some((pos, dur));
                     dur
                 } else if !self.sparse_store.is_empty() && self.has_sub_range_for_cue(index) {
@@ -667,7 +647,7 @@ impl VobSubParser {
                         .sparse_store
                         .read_contiguous_from(pos, MAX_CUE_SCAN_BYTES)
                         .and_then(|(slice, _)| scan_subtitle_duration(&slice, 0, &mut scratch))
-                        .filter(|&d| d > 0 && d != 5000);
+                        .and_then(Self::explicit_spu_duration);
                     last_scanned = Some((pos, dur));
                     dur
                 } else {
@@ -677,16 +657,7 @@ impl VobSubParser {
                 None
             };
 
-            let end_time = if index + 1 < len {
-                let next_start = self.timestamps_ms[index + 1];
-                match explicit_duration {
-                    Some(dur) => start_time.saturating_add(dur).min(next_start),
-                    None => next_start,
-                }
-            } else {
-                start_time.saturating_add(explicit_duration.unwrap_or(MAX_LAST_DURATION_MS))
-            };
-            ends.push(end_time as f64);
+            ends.push(self.resolve_cue_end_time(index, start_time, explicit_duration) as f64);
         }
 
         ends
@@ -784,9 +755,28 @@ impl VobSubParser {
         self.packet_cache.insert(file_position, packet);
     }
 
-    fn calculate_end_time(&mut self, index: usize, start_time: u32) -> u32 {
-        const MAX_LAST_DURATION_MS: u32 = 5000;
+    #[inline]
+    fn explicit_spu_duration(duration_ms: u32) -> Option<u32> {
+        (duration_ms > 0 && duration_ms != MAX_LAST_DURATION_MS).then_some(duration_ms)
+    }
 
+    fn resolve_cue_end_time(
+        &self,
+        index: usize,
+        start_time: u32,
+        explicit_duration: Option<u32>,
+    ) -> u32 {
+        if let Some(&next_start) = self.timestamps_ms.get(index + 1) {
+            match explicit_duration {
+                Some(dur) => start_time.saturating_add(dur).min(next_start),
+                None => next_start,
+            }
+        } else {
+            start_time.saturating_add(explicit_duration.unwrap_or(MAX_LAST_DURATION_MS))
+        }
+    }
+
+    fn calculate_end_time(&mut self, index: usize, start_time: u32) -> u32 {
         let explicit_duration = if let Some(dur) = self
             .mks_source
             .as_ref()
@@ -798,25 +788,10 @@ impl VobSubParser {
         } else {
             let _ = self.ensure_packet_cached(index);
             self.cached_packet(index)
-                .filter(|p| p.duration_ms > 0 && p.duration_ms != 5000)
-                .map(|p| p.duration_ms)
+                .and_then(|p| Self::explicit_spu_duration(p.duration_ms))
         };
 
-        if index + 1 < self.timestamps_ms.len() {
-            let next_start = self.timestamps_ms[index + 1];
-
-            if let Some(duration) = explicit_duration {
-                let explicit_end = start_time.saturating_add(duration);
-                return explicit_end.min(next_start);
-            }
-
-            next_start
-        } else {
-            if let Some(duration) = explicit_duration {
-                return start_time.saturating_add(duration);
-            }
-            start_time.saturating_add(MAX_LAST_DURATION_MS)
-        }
+        self.resolve_cue_end_time(index, start_time, explicit_duration)
     }
 
     fn cache_key(&self, index: usize) -> Option<u64> {
@@ -903,8 +878,14 @@ impl VobSubParser {
             .and_then(|packet| packet.as_ref())
     }
 
-    /// Render subtitle at the given index and return RGBA data.
-    pub fn render_at_index(&mut self, index: usize) -> Option<VobSubFrame> {
+    fn backing_data(&self) -> &[u8] {
+        self.sub_data
+            .as_deref()
+            .or_else(|| self.mks_source.as_ref().map(|mks| mks.data.as_slice()))
+            .unwrap_or(&[])
+    }
+
+    fn render_at_index_impl(&mut self, index: usize, cropped: bool) -> Option<VobSubFrame> {
         self.last_render_issue = None;
 
         if index >= self.timestamps_ms.len() {
@@ -936,13 +917,23 @@ impl VobSubParser {
             self.last_render_issue = Some("INVALID_PACKET".to_string());
             return None;
         };
-        let backing_data = self
-            .sub_data
-            .as_deref()
-            .or_else(|| self.mks_source.as_ref().map(|mks| mks.data.as_slice()))
-            .unwrap_or(&[]);
+        let backing_data = self.backing_data();
 
-        Some(self.render_packet(packet, backing_data, &idx_data.palette, &idx_data.metadata))
+        if cropped {
+            Some(self.render_packet_cropped(
+                packet,
+                backing_data,
+                &idx_data.palette,
+                &idx_data.metadata,
+            ))
+        } else {
+            Some(self.render_packet(packet, backing_data, &idx_data.palette, &idx_data.metadata))
+        }
+    }
+
+    /// Render subtitle at the given index and return RGBA data.
+    pub fn render_at_index(&mut self, index: usize) -> Option<VobSubFrame> {
+        self.render_at_index_impl(index, false)
     }
 
     #[cfg(feature = "encode")]
@@ -957,11 +948,7 @@ impl VobSubParser {
             return None;
         }
         let idx_data = self.idx_data.as_ref()?;
-        let backing_data = self
-            .sub_data
-            .as_deref()
-            .or_else(|| self.mks_source.as_ref().map(|mks| mks.data.as_slice()))
-            .unwrap_or(&[]);
+        let backing_data = self.backing_data();
         let packet = self.cached_packet(index)?;
         if !packet.colcon_bands().is_empty() || packet.width == 0 || packet.height == 0 {
             return None;
@@ -988,49 +975,32 @@ impl VobSubParser {
     /// For valid packets whose pixels are all transparent, returns a `VobSubFrame`
     /// with `width = 0`, `height = 0`, and empty `rgba`.
     pub fn render_cropped_at_index(&mut self, index: usize) -> Option<VobSubFrame> {
-        self.last_render_issue = None;
+        self.render_at_index_impl(index, true)
+    }
 
-        if index >= self.timestamps_ms.len() {
-            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
-            return None;
-        }
-
-        match self.ensure_packet_cached(index) {
-            PacketLookup::Ready => {}
-            PacketLookup::NoData => {
-                self.last_render_issue = Some("NO_DATA".to_string());
-                return None;
+    fn packet_needs_deband(&self, packet: &SubtitlePacket, palette: &VobSubPalette) -> bool {
+        let (mut opaque_mask, mut used_mask) = (0u16, 0u16);
+        let mut accumulate = |color_indices: [u8; 4], alpha_values: [u8; 4]| {
+            for i in 0..4 {
+                let bit = 1u16 << (color_indices[i] & 0x0F);
+                used_mask |= bit;
+                if alpha_values[i] != 0 {
+                    opaque_mask |= bit;
+                }
             }
-            PacketLookup::MissingRange => {
-                self.last_render_issue = Some("RANGE_MISSING".to_string());
-                return None;
-            }
-            PacketLookup::TruncatedRange => {
-                self.last_render_issue = Some("RANGE_TRUNCATED".to_string());
-                return None;
+        };
+        accumulate(packet.color_indices, packet.alpha_values);
+        for band in packet.colcon_bands() {
+            for seg in &band.segments {
+                accumulate(seg.color_indices, seg.alpha_values);
             }
         }
-
-        let Some(idx_data) = self.idx_data.as_ref() else {
-            self.last_render_issue = Some("NO_DATA".to_string());
-            return None;
-        };
-        let Some(packet) = self.cached_packet(index) else {
-            self.last_render_issue = Some("INVALID_PACKET".to_string());
-            return None;
-        };
-        let backing_data = self
-            .sub_data
-            .as_deref()
-            .or_else(|| self.mks_source.as_ref().map(|mks| mks.data.as_slice()))
-            .unwrap_or(&[]);
-
-        Some(self.render_packet_cropped(
-            packet,
-            backing_data,
-            &idx_data.palette,
-            &idx_data.metadata,
-        ))
+        palette_needs_deband(
+            opaque_mask,
+            used_mask,
+            palette,
+            self.deband_config.threshold,
+        )
     }
 
     fn render_packet_cropped(
@@ -1058,24 +1028,7 @@ impl VobSubParser {
                 };
             };
 
-            let deband_needed = if deband_active {
-                let (mut opaque_mask, mut used_mask) = (0u16, 0u16);
-                for i in 0..4 {
-                    let bit = 1u16 << (packet.color_indices[i] & 0x0F);
-                    used_mask |= bit;
-                    if packet.alpha_values[i] != 0 {
-                        opaque_mask |= bit;
-                    }
-                }
-                palette_needs_deband(
-                    opaque_mask,
-                    used_mask,
-                    palette,
-                    self.deband_config.threshold,
-                )
-            } else {
-                false
-            };
+            let deband_needed = deband_active && self.packet_needs_deband(packet, palette);
 
             if !deband_needed {
                 return VobSubFrame {
@@ -1166,40 +1119,16 @@ impl VobSubParser {
         };
 
         let pixel_count = packet.width as usize * packet.height as usize;
-        if self.deband_config.enabled && pixel_count <= MAX_DEBAND_PIXELS {
-            let (mut opaque_mask, mut used_mask) = (0u16, 0u16);
-            for i in 0..4 {
-                let bit = 1u16 << (packet.color_indices[i] & 0x0F);
-                used_mask |= bit;
-                if packet.alpha_values[i] != 0 {
-                    opaque_mask |= bit;
-                }
-            }
-            for band in packet.colcon_bands() {
-                for seg in &band.segments {
-                    for i in 0..4 {
-                        let bit = 1u16 << (seg.color_indices[i] & 0x0F);
-                        used_mask |= bit;
-                        if seg.alpha_values[i] != 0 {
-                            opaque_mask |= bit;
-                        }
-                    }
-                }
-            }
-
-            if palette_needs_deband(
-                opaque_mask,
-                used_mask,
-                palette,
-                self.deband_config.threshold,
-            ) {
-                rgba = apply_deband(
-                    &rgba,
-                    packet.width as usize,
-                    packet.height as usize,
-                    &self.deband_config,
-                );
-            }
+        if self.deband_config.enabled
+            && pixel_count <= MAX_DEBAND_PIXELS
+            && self.packet_needs_deband(packet, palette)
+        {
+            rgba = apply_deband(
+                &rgba,
+                packet.width as usize,
+                packet.height as usize,
+                &self.deband_config,
+            );
         }
 
         VobSubFrame {
@@ -1248,22 +1177,6 @@ impl Default for VobSubParser {
     fn default() -> Self {
         Self::new()
     }
-}
-
-#[inline]
-fn build_vobsub_lut4(
-    color_indices: [u8; 4],
-    alpha_values: [u8; 4],
-    palette: &VobSubPalette,
-) -> [[u8; 4]; 4] {
-    let mut colors = [[0u8; 4]; 4];
-    for i in 0..4 {
-        let palette_color = palette.rgba[(color_indices[i] & 0x0F) as usize];
-        let alpha = ((alpha_values[i] as u32 * 255) / 15) as u8;
-        let bytes = palette_color.to_le_bytes();
-        colors[i] = [bytes[0], bytes[1], bytes[2], alpha];
-    }
-    colors
 }
 
 struct PreparedColconBand {
@@ -1327,20 +1240,16 @@ fn decode_vobsub_rle_with_colcon(
     decode_field_with_colcon(
         packet.even_field_data(sub_data),
         &mut rgba,
-        width,
-        height,
+        packet,
         0,
-        packet.y,
         &base_lut,
         &prepared_bands,
     );
     decode_field_with_colcon(
         packet.odd_field_data(sub_data),
         &mut rgba,
-        width,
-        height,
+        packet,
         1,
-        packet.y,
         &base_lut,
         &prepared_bands,
     );
@@ -1348,17 +1257,17 @@ fn decode_vobsub_rle_with_colcon(
     rgba
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_field_with_colcon(
     field_data: &[u8],
     rgba: &mut [u8],
-    width: usize,
-    height: usize,
+    packet: &SubtitlePacket,
     start_line: usize,
-    packet_y: u16,
     base_lut: &[[u8; 4]; 4],
     bands: &[PreparedColconBand],
 ) {
+    let width = packet.width as usize;
+    let height = packet.height as usize;
+    let packet_y = packet.y;
     let mut byte_pos = 0usize;
     let mut nibble_pos = 0usize;
     let row_bytes_len = width * 4;

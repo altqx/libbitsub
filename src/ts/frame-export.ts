@@ -6,9 +6,7 @@ import type {
   SubtitleFrameRenderOptions,
   SubtitleRenderedFrameData
 } from './types'
-import { getSubtitleBounds } from './utils'
-
-const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04
+import { IS_LITTLE_ENDIAN, getSubtitleBounds } from './utils'
 
 function blendSourceOver(dst: Uint8ClampedArray, dstIndex: number, src: Uint8ClampedArray, srcIndex: number): void {
   const srcAlpha = src[srcIndex + 3]
@@ -34,14 +32,6 @@ function blendSourceOver(dst: Uint8ClampedArray, dstIndex: number, src: Uint8Cla
   const srcAlphaNorm = srcAlpha / 255
   const dstAlphaNorm = dstAlpha / 255
   const outAlphaNorm = srcAlphaNorm + dstAlphaNorm * (1 - srcAlphaNorm)
-
-  if (outAlphaNorm <= 0) {
-    dst[dstIndex] = 0
-    dst[dstIndex + 1] = 0
-    dst[dstIndex + 2] = 0
-    dst[dstIndex + 3] = 0
-    return
-  }
 
   const srcRed = src[srcIndex] * srcAlphaNorm
   const srcGreen = src[srcIndex + 1] * srcAlphaNorm
@@ -87,11 +77,6 @@ function isCanvasContext(
   target: SubtitleFrameCanvasTarget
 ): target is CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D {
   return 'putImageData' in target && 'canvas' in target
-}
-
-function resizeCanvas(canvas: HTMLCanvasElement | OffscreenCanvas, width: number, height: number): void {
-  canvas.width = width
-  canvas.height = height
 }
 
 function createCanvas(width: number, height: number): HTMLCanvasElement | OffscreenCanvas {
@@ -324,11 +309,6 @@ function blendOverlappingU32(
       const invSrcAlpha = 1 - srcAlphaNorm
       const outAlphaNorm = srcAlphaNorm + dstAlphaNorm * invSrcAlpha
 
-      if (outAlphaNorm <= 0) {
-        output32[di] = 0
-        continue
-      }
-
       const srcRed = (sp & 0xff) * srcAlphaNorm
       const srcGreen = ((sp >>> 8) & 0xff) * srcAlphaNorm
       const srcBlue = ((sp >>> 16) & 0xff) * srcAlphaNorm
@@ -494,7 +474,8 @@ export function toCanvas(
 
   const resizeTarget = options.resizeCanvas ?? (target ? !isCanvasContext(target) : true)
   if (resizeTarget) {
-    resizeCanvas(canvas, fallbackSize.width, fallbackSize.height)
+    canvas.width = fallbackSize.width
+    canvas.height = fallbackSize.height
     context = getCanvasContext(canvas)
   }
 

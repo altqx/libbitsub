@@ -63,12 +63,9 @@ function assertHlsVideo(media: HTMLMediaElement | null): HTMLVideoElement | null
 export function attachBitSubToHls(hls: HlsLike, options: BitSubHlsOptions = {}): BitSubHlsHandle {
   const controller = attachBitSub(assertHlsVideo(hls.media), options)
 
-  const bindMedia = (media: HTMLMediaElement | null): void => {
-    if (controller.disposed) return
-    controller.setVideo(assertHlsVideo(media))
+  const onMediaAttached = (): void => {
+    if (!controller.disposed) controller.setVideo(assertHlsVideo(hls.media))
   }
-
-  const onMediaAttached = (): void => bindMedia(hls.media)
   const onMediaDetached = (): void => {
     if (!controller.disposed) controller.setVideo(null)
   }

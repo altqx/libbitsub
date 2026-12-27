@@ -11,19 +11,6 @@ export type PixelDiffStats = {
   totalPixels: number
 }
 
-export function createImageData(width: number, height: number, fill?: [number, number, number, number]): ImageData {
-  const image = new ImageData(width, height)
-  if (fill) {
-    for (let i = 0; i < image.data.length; i += 4) {
-      image.data[i] = fill[0]
-      image.data[i + 1] = fill[1]
-      image.data[i + 2] = fill[2]
-      image.data[i + 3] = fill[3]
-    }
-  }
-  return image
-}
-
 export function fingerprintRgba(data: ArrayLike<number>): string {
   let hash = 0x811c9dc5
   for (let i = 0; i < data.length; i += 1) {

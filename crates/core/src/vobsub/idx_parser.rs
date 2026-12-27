@@ -101,11 +101,9 @@ pub fn parse_idx(idx_content: &str) -> IdxParseResult {
         }
 
         if let Some(rest) = trimmed.strip_prefix("id:") {
-            let parts: Vec<&str> = rest.split(',').collect();
-            if !parts.is_empty() {
-                result.metadata.language = Some(parts[0].trim().to_string());
-            }
-            if let Some(idx_part) = parts.get(1)
+            let mut parts = rest.split(',');
+            result.metadata.language = Some(parts.next().unwrap_or_default().trim().to_string());
+            if let Some(idx_part) = parts.next()
                 && let Some(idx_str) = idx_part.trim().strip_prefix("index:")
             {
                 result.metadata.id = Some(idx_str.trim().to_string());
@@ -208,41 +206,30 @@ timestamp: 00:00:05:000, filepos: 00000700
         let sub_data = include_bytes!("../testfiles/vobsub.sub");
 
         let idx = parse_idx(idx_content);
-
-        println!("\n=== VobSub Duration Analysis ===");
-        println!("Total timestamps: {}", idx.timestamps.len());
+        assert!(idx.timestamps.len() >= 10);
 
         for (i, ts) in idx.timestamps.iter().take(10).enumerate() {
-            let next_ts = idx.timestamps.get(i + 1);
-            let gap_to_next = next_ts.map(|n| n.timestamp_ms - ts.timestamp_ms);
-
-            if let Some((packet, _)) =
+            let (packet, _) =
                 parse_subtitle_packet(sub_data, ts.file_position as usize, &idx.palette)
-            {
-                println!(
-                    "Sub {}: start={}ms, ctrl_dur={}ms, gap={}ms",
-                    i,
-                    ts.timestamp_ms,
-                    packet.duration_ms,
-                    gap_to_next.unwrap_or(0)
-                );
+                    .unwrap_or_else(|| {
+                        panic!("subtitle {i} failed to parse at 0x{:X}", ts.file_position)
+                    });
 
-                if let Some(gap) = gap_to_next {
-                    assert!(
-                        packet.duration_ms <= gap || packet.duration_ms == 5000,
-                        "Duration {} should be <= gap {} (or default 5000)",
-                        packet.duration_ms,
-                        gap
-                    );
-                }
-            } else {
-                println!(
-                    "Subtitle {}: FAILED TO PARSE at offset 0x{:X}",
-                    i, ts.file_position
+            assert!(
+                packet.duration_ms > 0 && packet.duration_ms != 5000,
+                "subtitle {i} fell back to invalid/default duration {}ms",
+                packet.duration_ms
+            );
+
+            if let Some(next_ts) = idx.timestamps.get(i + 1) {
+                let gap = next_ts.timestamp_ms - ts.timestamp_ms;
+                assert!(
+                    packet.duration_ms <= gap,
+                    "subtitle {i} duration {}ms exceeded gap {}ms",
+                    packet.duration_ms,
+                    gap
                 );
             }
         }
-
-        println!("\n=== Durations are now correctly parsed from control sequences ===");
     }
 }

@@ -55,109 +55,17 @@ test('reasons only explain blocked better present paths', () => {
   }
 })
 
-test('Canvas2D detection falls back to an HTML canvas when OffscreenCanvas lacks 2D', () => {
-  const offscreenDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas')
-  const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document')
-
-  Object.defineProperty(globalThis, 'OffscreenCanvas', {
-    configurable: true,
-    value: class {
-      getContext(): null {
-        return null
-      }
-    }
-  })
-  Object.defineProperty(globalThis, 'document', {
-    configurable: true,
-    value: {
-      createElement: () => ({ getContext: () => ({}) })
-    }
-  })
+function withGlobals(overrides: Record<string, unknown>, fn: () => void): void {
+  const entries = Object.entries(overrides)
+  const saved = entries.map(([name]) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const)
 
   try {
-    expect(isCanvas2DSupported()).toBe(true)
+    for (const [name, value] of entries) {
+      Object.defineProperty(globalThis, name, { configurable: true, value })
+    }
+    fn()
   } finally {
-    if (offscreenDescriptor) {
-      Object.defineProperty(globalThis, 'OffscreenCanvas', offscreenDescriptor)
-    } else {
-      delete (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas
-    }
-    if (documentDescriptor) {
-      Object.defineProperty(globalThis, 'document', documentDescriptor)
-    } else {
-      delete (globalThis as { document?: unknown }).document
-    }
-  }
-})
-
-test('getRuntimeCapabilities probes OffscreenCanvas 2D only once', () => {
-  const offscreenDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas')
-  let constructorCalls = 0
-
-  Object.defineProperty(globalThis, 'OffscreenCanvas', {
-    configurable: true,
-    value: class {
-      constructor() {
-        constructorCalls++
-      }
-
-      getContext(): object {
-        return {}
-      }
-    }
-  })
-
-  try {
-    getRuntimeCapabilities()
-    expect(constructorCalls).toBe(1)
-  } finally {
-    if (offscreenDescriptor) {
-      Object.defineProperty(globalThis, 'OffscreenCanvas', offscreenDescriptor)
-    } else {
-      delete (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas
-    }
-  }
-})
-
-test('reports a dedicated reason when Worker OffscreenCanvas lacks a 2D context', () => {
-  const workerDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
-  const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
-  const offscreenDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas')
-  const htmlCanvasDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'HTMLCanvasElement')
-
-  Object.defineProperty(globalThis, 'Worker', { configurable: true, value: class {} })
-  Object.defineProperty(globalThis, 'window', { configurable: true, value: globalThis })
-  Object.defineProperty(globalThis, 'OffscreenCanvas', {
-    configurable: true,
-    value: class {
-      getContext(): null {
-        return null
-      }
-    }
-  })
-  class MockHtmlCanvasElement {}
-  Object.defineProperty(MockHtmlCanvasElement.prototype, 'transferControlToOffscreen', {
-    configurable: true,
-    value: () => ({})
-  })
-  Object.defineProperty(globalThis, 'HTMLCanvasElement', { configurable: true, value: MockHtmlCanvasElement })
-
-  try {
-    const caps = getRuntimeCapabilities()
-    expect(caps.offscreenCanvas2d).toBe(false)
-    expect(caps.workerOffscreenRender).toBe(false)
-    if (!caps.webgpu && !caps.webgl2) {
-      expect(caps.reasons).toContain(
-        'OffscreenCanvas 2D context unavailable; Worker presentation requires Canvas2D in the Worker.'
-      )
-    }
-  } finally {
-    for (const [name, descriptor] of [
-      ['Worker', workerDescriptor],
-      ['window', windowDescriptor],
-      ['OffscreenCanvas', offscreenDescriptor],
-      ['HTMLCanvasElement', htmlCanvasDescriptor]
-    ] as const) {
+    for (const [name, descriptor] of saved) {
       if (descriptor) {
         Object.defineProperty(globalThis, name, descriptor)
       } else {
@@ -165,4 +73,75 @@ test('reports a dedicated reason when Worker OffscreenCanvas lacks a 2D context'
       }
     }
   }
+}
+
+test('Canvas2D detection falls back to an HTML canvas when OffscreenCanvas lacks 2D', () => {
+  withGlobals(
+    {
+      OffscreenCanvas: class {
+        getContext(): null {
+          return null
+        }
+      },
+      document: {
+        createElement: () => ({ getContext: () => ({}) })
+      }
+    },
+    () => {
+      expect(isCanvas2DSupported()).toBe(true)
+    }
+  )
+})
+
+test('getRuntimeCapabilities probes OffscreenCanvas 2D only once', () => {
+  let constructorCalls = 0
+
+  withGlobals(
+    {
+      OffscreenCanvas: class {
+        constructor() {
+          constructorCalls++
+        }
+
+        getContext(): object {
+          return {}
+        }
+      }
+    },
+    () => {
+      getRuntimeCapabilities()
+      expect(constructorCalls).toBe(1)
+    }
+  )
+})
+
+test('reports a dedicated reason when Worker OffscreenCanvas lacks a 2D context', () => {
+  class MockHtmlCanvasElement {}
+  Object.defineProperty(MockHtmlCanvasElement.prototype, 'transferControlToOffscreen', {
+    configurable: true,
+    value: () => ({})
+  })
+
+  withGlobals(
+    {
+      Worker: class {},
+      window: globalThis,
+      OffscreenCanvas: class {
+        getContext(): null {
+          return null
+        }
+      },
+      HTMLCanvasElement: MockHtmlCanvasElement
+    },
+    () => {
+      const caps = getRuntimeCapabilities()
+      expect(caps.offscreenCanvas2d).toBe(false)
+      expect(caps.workerOffscreenRender).toBe(false)
+      if (!caps.webgpu && !caps.webgl2) {
+        expect(caps.reasons).toContain(
+          'OffscreenCanvas 2D context unavailable; Worker presentation requires Canvas2D in the Worker.'
+        )
+      }
+    }
+  )
 })

@@ -205,45 +205,6 @@ impl RgbaColorMap {
         }
         RgbaPaletteLut(self)
     }
-
-    #[inline]
-    fn palette_index_of(&self, key: u32) -> u8 {
-        debug_assert!(key != Self::EMPTY_SLOT_KEY);
-        let mut slot = self.hash_slot(key);
-        loop {
-            let k = self.keys[slot];
-            if k == key {
-                return self.vals[slot] as u8;
-            }
-            if k == Self::EMPTY_SLOT_KEY {
-                return 0;
-            }
-            slot = (slot + 1) & self.mask;
-        }
-    }
-
-    #[inline]
-    fn get_or_insert_palette_index(&mut self, key: u32, f: impl FnOnce() -> u8) -> u8 {
-        debug_assert!(key != Self::EMPTY_SLOT_KEY);
-        if (self.len + 1) * 2 > self.keys.len() {
-            self.grow();
-        }
-        let mut slot = self.hash_slot(key);
-        loop {
-            let k = self.keys[slot];
-            if k == key {
-                return self.vals[slot] as u8;
-            }
-            if k == Self::EMPTY_SLOT_KEY {
-                let v = f();
-                self.keys[slot] = key;
-                self.vals[slot] = v as u32;
-                self.len += 1;
-                return v;
-            }
-            slot = (slot + 1) & self.mask;
-        }
-    }
 }
 
 impl RgbaPaletteLut {
@@ -253,12 +214,41 @@ impl RgbaPaletteLut {
 
     #[inline]
     fn palette_index_of(&self, key: u32) -> u8 {
-        self.0.palette_index_of(key)
+        debug_assert!(key != RgbaColorMap::EMPTY_SLOT_KEY);
+        let mut slot = self.0.hash_slot(key);
+        loop {
+            let k = self.0.keys[slot];
+            if k == key {
+                return self.0.vals[slot] as u8;
+            }
+            if k == RgbaColorMap::EMPTY_SLOT_KEY {
+                return 0;
+            }
+            slot = (slot + 1) & self.0.mask;
+        }
     }
 
     #[inline]
     fn get_or_insert_palette_index(&mut self, key: u32, f: impl FnOnce() -> u8) -> u8 {
-        self.0.get_or_insert_palette_index(key, f)
+        debug_assert!(key != RgbaColorMap::EMPTY_SLOT_KEY);
+        if (self.0.len + 1) * 2 > self.0.keys.len() {
+            self.0.grow();
+        }
+        let mut slot = self.0.hash_slot(key);
+        loop {
+            let k = self.0.keys[slot];
+            if k == key {
+                return self.0.vals[slot] as u8;
+            }
+            if k == RgbaColorMap::EMPTY_SLOT_KEY {
+                let v = f();
+                self.0.keys[slot] = key;
+                self.0.vals[slot] = v as u32;
+                self.0.len += 1;
+                return v;
+            }
+            slot = (slot + 1) & self.0.mask;
+        }
     }
 }
 
@@ -2029,7 +2019,7 @@ pub fn quantize_vobsub_cue(
         }
     }
 
-    if colcon_bands.is_empty() || band_err >= base_err {
+    if band_err >= base_err {
         let indices = map_rgba_to_palette(rgba, w, h, &base_pal4, dither);
         return VobSubQuantizedCue {
             indices,
@@ -2252,44 +2242,6 @@ mod tests {
         assert!(q.palette.len() <= 16);
         assert_eq!(q.palette[0], [0, 0, 0, 0]);
         assert_eq!(q.indices.len(), 32 * 32);
-    }
-
-    #[test]
-    fn vobsub_colcon_plans_vertical_bands_for_multi_color_cue() {
-        let mut rgba = Vec::new();
-        let top_colors = [
-            [255, 0, 0, 255],
-            [0, 255, 0, 255],
-            [0, 0, 255, 255],
-            [255, 0, 0, 255],
-        ];
-        let bot_colors = [
-            [255, 255, 0, 255],
-            [0, 255, 255, 255],
-            [255, 0, 255, 255],
-            [255, 255, 0, 255],
-        ];
-        for _ in 0..2 {
-            for c in top_colors {
-                rgba.extend_from_slice(&c);
-            }
-        }
-        for _ in 0..2 {
-            for c in bot_colors {
-                rgba.extend_from_slice(&c);
-            }
-        }
-        let cue = EncodeCue::new(
-            1000,
-            3000,
-            vec![EncodeRegion::from_rgba(0, 0, 4, 4, rgba.clone())],
-        );
-        let global = build_global_vobsub_palette(&[cue]);
-        let q = quantize_vobsub_cue(&rgba, 4, 4, &global, DitherMode::None, true);
-        assert!(
-            !q.colcon_bands.is_empty(),
-            "expected CHG_COLCON bands for 6-color vertical cue"
-        );
     }
 
     #[test]

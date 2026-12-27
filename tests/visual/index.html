@@ -29,7 +29,7 @@
   </head>
   <body>
     <h1>libbitsub visual regression</h1>
-    <p>Pixel-level parity across software, Canvas2D, WebGL2, and WebGPU backends.</p>
+    <p>Pixel-level parity across libbitsub software, Canvas2D, WebGL2, and WebGPU backends.</p>
     <pre id="out">Running…</pre>
     <script type="module">
       const GPU_TIMEOUT_MS = 8000
@@ -48,21 +48,17 @@
       }
 
       function buildFrame() {
-        const screenWidth = 64
-        const screenHeight = 32
-        const width = 16
-        const height = 8
-        const x = 8
-        const y = 4
-        const pixelData = createImageData(width, height, [255, 0, 0, 255])
         return {
-          width: screenWidth,
-          height: screenHeight,
-          compositionData: [{ pixelData, x, y }]
+          width: 64,
+          height: 32,
+          compositionData: [
+            { pixelData: createImageData(16, 8, [255, 0, 0, 255]), x: 8, y: 4 },
+            { pixelData: createImageData(16, 8, [0, 0, 255, 128]), x: 16, y: 6 }
+          ]
         }
       }
 
-      function softwareCompose(frame) {
+      function referenceCompose(frame) {
         const out = new ImageData(frame.width, frame.height)
         for (const comp of frame.compositionData) {
           const src = comp.pixelData
@@ -94,19 +90,6 @@
         return out
       }
 
-      function canvas2dRender(frame) {
-        const canvas = document.createElement('canvas')
-        canvas.width = frame.width
-        canvas.height = frame.height
-        const ctx = canvas.getContext('2d', { willReadFrequently: true })
-        if (!ctx) throw new Error('Canvas2D unavailable')
-        ctx.clearRect(0, 0, frame.width, frame.height)
-        for (const comp of frame.compositionData) {
-          ctx.putImageData(comp.pixelData, comp.x, comp.y)
-        }
-        return ctx.getImageData(0, 0, frame.width, frame.height)
-      }
-
       function maxDelta(a, b) {
         if (a.width !== b.width || a.height !== b.height) {
           throw new Error(`size mismatch: ${a.width}x${a.height} vs ${b.width}x${b.height}`)
@@ -133,7 +116,7 @@
           const timer = setTimeout(() => {
             if (settled) return
             settled = true
-            resolve({ status: 'skip', reason: `${label} timed out after ${ms}ms` })
+            resolve({ status: 'fail', libbitsub: true, reason: `${label} timed out after ${ms}ms` })
           }, ms)
           Promise.resolve(promise)
             .then((value) => {
@@ -146,73 +129,171 @@
               if (settled) return
               settled = true
               clearTimeout(timer)
-              resolve({ status: 'skip', reason: String(error) })
+              resolve({ status: 'fail', libbitsub: true, reason: String(error) })
             })
         })
       }
 
-      async function maybeWebGL2(frame, golden) {
+      function runSoftware(frame, reference, frameExportMod) {
+        const rendered = frameExportMod.renderFrameData(frame, { crop: 'screen' })
+        if (!rendered || !rendered.imageData?.data?.length) {
+          return { status: 'fail', libbitsub: true, reason: 'renderFrameData returned empty output' }
+        }
+        const delta = maxDelta(rendered.imageData, reference)
+        return {
+          status: delta === 0 ? 'ok' : 'fail',
+          libbitsub: true,
+          maxDelta: delta,
+          sample: sample(rendered.imageData, 8, 4),
+          overlap: sample(rendered.imageData, 16, 6),
+          outside: sample(rendered.imageData, 0, 0)
+        }
+      }
+
+      function runCanvas2D(frame, reference, frameExportMod) {
         const canvas = document.createElement('canvas')
-        let gl
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })
+        if (!ctx) {
+          return { status: 'fail', libbitsub: true, reason: 'Canvas2D context unavailable' }
+        }
+        frameExportMod.toCanvas(frame, canvas, { crop: 'screen', resizeCanvas: true })
+        const image = ctx.getImageData(0, 0, frame.width, frame.height)
+        const delta = maxDelta(image, reference)
+        return {
+          status: delta === 0 ? 'ok' : 'fail',
+          libbitsub: true,
+          maxDelta: delta,
+          sample: sample(image, 8, 4),
+          overlap: sample(image, 16, 6)
+        }
+      }
+
+      function isWebGPUHeadlessReadbackUnavailable(error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const name = error && typeof error === 'object' && 'name' in error ? String(error.name) : ''
+        // Headless Chromium with --disable-gpu fails GPUBuffer.mapAsync on swapchain textures
+        // because SharedImageStub cannot create a WebGPU swapchain backing.
+        return name === 'AbortError' && /mapAsync/i.test(message)
+      }
+
+      async function runWebGL2(frame, reference) {
+        let mod
         try {
-          gl = canvas.getContext('webgl2', {
+          mod = await import('../../dist/ts/webgl2-renderer.js')
+        } catch (error) {
+          return { status: 'fail', libbitsub: true, reason: `WebGL2Renderer import failed: ${error}` }
+        }
+        if (typeof mod.WebGL2Renderer !== 'function') {
+          return { status: 'fail', libbitsub: true, reason: 'WebGL2Renderer export missing' }
+        }
+
+        const probe = document.createElement('canvas')
+        let probeGl = null
+        try {
+          probeGl = probe.getContext('webgl2', {
             alpha: true,
             premultipliedAlpha: true,
             antialias: false
           })
         } catch (error) {
-          return { status: 'skip', reason: `WebGL2 context error: ${error}` }
+          return { status: 'skip', libbitsub: true, reason: `WebGL2 context unavailable: ${error}` }
         }
-        if (!gl) return { status: 'skip', reason: 'WebGL2 unavailable' }
+        if (!probeGl) {
+          return { status: 'skip', libbitsub: true, reason: 'WebGL2 unavailable in browser environment' }
+        }
 
-        let image
+        const canvas = document.createElement('canvas')
+        const renderer = new mod.WebGL2Renderer()
+        let pixels
         try {
-          const mod = await import('../../dist/ts/webgl2-renderer.js')
-          const renderer = new mod.WebGL2Renderer()
           await renderer.init()
           await renderer.setCanvas(canvas, frame.width, frame.height)
           renderer.render(frame.compositionData, frame.width, frame.height, 1, 1, 0, 0, 1)
-          const pixels = renderer.readPixels()
-          renderer.destroy()
-          image = { data: pixels.data, width: pixels.width, height: pixels.height }
+          pixels = renderer.readPixels()
         } catch (error) {
-          return { status: 'skip', reason: String(error) }
+          return { status: 'fail', libbitsub: true, reason: `WebGL2Renderer error: ${error}` }
+        } finally {
+          renderer.destroy()
         }
-        if (!image.width || !image.height || !image.data?.length) {
-          return { status: 'skip', reason: 'WebGL2 readback empty' }
+
+        if (!pixels || !pixels.width || !pixels.height || !pixels.data?.length) {
+          return { status: 'fail', libbitsub: true, reason: 'WebGL2 readback empty' }
         }
         try {
-          const delta = maxDelta(image, golden)
-          return { status: delta <= 2 ? 'ok' : 'fail', maxDelta: delta, sample: sample(image, 8, 4) }
+          const delta = maxDelta(pixels, reference)
+          return {
+            status: delta <= 2 ? 'ok' : 'fail',
+            libbitsub: true,
+            maxDelta: delta,
+            sample: sample(pixels, 8, 4),
+            overlap: sample(pixels, 16, 6)
+          }
         } catch (error) {
-          return { status: 'fail', reason: String(error) }
+          return { status: 'fail', libbitsub: true, reason: String(error) }
         }
       }
 
-      async function maybeWebGPU(frame, golden) {
-        if (!navigator.gpu) return { status: 'skip', reason: 'WebGPU unavailable' }
-        let image
+      async function runWebGPU(frame, reference) {
+        let mod
         try {
-          const mod = await import('../../dist/ts/webgpu-renderer.js')
-          const renderer = new mod.WebGPURenderer()
+          mod = await import('../../dist/ts/webgpu-renderer.js')
+        } catch (error) {
+          return { status: 'fail', libbitsub: true, reason: `WebGPURenderer import failed: ${error}` }
+        }
+        if (typeof mod.WebGPURenderer !== 'function') {
+          return { status: 'fail', libbitsub: true, reason: 'WebGPURenderer export missing' }
+        }
+
+        if (!navigator.gpu) {
+          return { status: 'skip', libbitsub: true, reason: 'WebGPU unavailable in browser environment' }
+        }
+        let probeDevice = null
+        try {
+          const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+          if (!adapter) {
+            return { status: 'skip', libbitsub: true, reason: 'No WebGPU adapter available in browser environment' }
+          }
+          probeDevice = await adapter.requestDevice()
+        } catch (error) {
+          return { status: 'skip', libbitsub: true, reason: `WebGPU device unavailable in browser environment: ${error}` }
+        } finally {
+          probeDevice?.destroy()
+        }
+        if (!probeDevice) {
+          return { status: 'skip', libbitsub: true, reason: 'No WebGPU device available in browser environment' }
+        }
+
+        const renderer = new mod.WebGPURenderer()
+        let pixels
+        try {
           await renderer.init()
           const canvas = document.createElement('canvas')
           await renderer.setCanvas(canvas, frame.width, frame.height)
           renderer.render(frame.compositionData, frame.width, frame.height, 1, 1, 0, 0, 1)
-          const pixels = await renderer.readPixels()
-          renderer.destroy()
-          image = { data: pixels.data, width: pixels.width, height: pixels.height }
+          pixels = await renderer.readPixels()
         } catch (error) {
-          return { status: 'skip', reason: String(error) }
+          if (isWebGPUHeadlessReadbackUnavailable(error)) {
+            return { status: 'skip', libbitsub: true, reason: String(error) }
+          }
+          return { status: 'fail', libbitsub: true, reason: `WebGPURenderer error: ${error}` }
+        } finally {
+          renderer.destroy()
         }
-        if (!image.width || !image.height || !image.data?.length) {
-          return { status: 'skip', reason: 'WebGPU readback empty' }
+
+        if (!pixels || !pixels.width || !pixels.height || !pixels.data?.length) {
+          return { status: 'fail', libbitsub: true, reason: 'WebGPU readback empty' }
         }
         try {
-          const delta = maxDelta(image, golden)
-          return { status: delta <= 2 ? 'ok' : 'fail', maxDelta: delta, sample: sample(image, 8, 4) }
+          const delta = maxDelta(pixels, reference)
+          return {
+            status: delta <= 2 ? 'ok' : 'fail',
+            libbitsub: true,
+            maxDelta: delta,
+            sample: sample(pixels, 8, 4),
+            overlap: sample(pixels, 16, 6)
+          }
         } catch (error) {
-          return { status: 'fail', reason: String(error) }
+          return { status: 'fail', libbitsub: true, reason: String(error) }
         }
       }
 
@@ -240,32 +321,27 @@
 
       async function run() {
         const frame = buildFrame()
-        const software = softwareCompose(frame)
-        const canvas2d = canvas2dRender(frame)
-        const canvasDelta = maxDelta(canvas2d, software)
+        const reference = referenceCompose(frame)
+        const frameExportMod = await import('../../dist/ts/frame-export.js')
+
+        const software = runSoftware(frame, reference, frameExportMod)
+        const canvas2d = runCanvas2D(frame, reference, frameExportMod)
 
         const [webgl2, webgpu] = await Promise.all([
-          withTimeout(maybeWebGL2(frame, software), GPU_TIMEOUT_MS, 'WebGL2'),
-          withTimeout(maybeWebGPU(frame, software), GPU_TIMEOUT_MS, 'WebGPU')
+          withTimeout(runWebGL2(frame, reference), GPU_TIMEOUT_MS, 'WebGL2'),
+          withTimeout(runWebGPU(frame, reference), GPU_TIMEOUT_MS, 'WebGPU')
         ])
 
-        const results = {
-          software: {
-            status: 'ok',
-            sample: sample(software, 8, 4),
-            outside: sample(software, 0, 0)
-          },
-          canvas2d: {
-            status: canvasDelta === 0 ? 'ok' : 'fail',
-            maxDelta: canvasDelta,
-            sample: sample(canvas2d, 8, 4)
-          },
-          webgl2,
-          webgpu
-        }
-
+        const results = { software, canvas2d, webgl2, webgpu }
         const failed = Object.values(results).some((result) => result.status === 'fail')
-        await postResults({ ok: !failed, results })
+        const libbitsubPassed = Object.values(results).filter(
+          (result) => result.libbitsub === true && result.status === 'ok'
+        ).length
+        const gpuPassed = results.webgl2.status === 'ok' || results.webgpu.status === 'ok'
+
+        const ok = !failed && libbitsubPassed > 0 && gpuPassed
+        const error = !failed && !gpuPassed ? 'No libbitsub GPU backend ran (webgl2 and webgpu both skipped)' : undefined
+        await postResults({ ok, ...(error ? { error } : {}), results })
       }
 
       run().catch(async (error) => {

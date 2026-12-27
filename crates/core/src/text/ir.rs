@@ -23,11 +23,36 @@ pub struct AssColor {
 }
 
 impl AssColor {
-    pub const WHITE: Self = Self { r: 255, g: 255, b: 255, a: 255 };
-    pub const YELLOW: Self = Self { r: 255, g: 255, b: 0, a: 255 };
-    pub const BLACK: Self = Self { r: 0, g: 0, b: 0, a: 255 };
-    pub const SHADOW_DEFAULT: Self = Self { r: 0, g: 0, b: 0, a: 128 };
-    pub const TRANSPARENT: Self = Self { r: 0, g: 0, b: 0, a: 0 };
+    pub const WHITE: Self = Self {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+    pub const YELLOW: Self = Self {
+        r: 255,
+        g: 255,
+        b: 0,
+        a: 255,
+    };
+    pub const BLACK: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+    pub const SHADOW_DEFAULT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 128,
+    };
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
 
     #[inline]
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
@@ -197,8 +222,16 @@ pub enum DrawingCommand {
 /// Rectangular or vector clip shape.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipShape {
-    Rect { x1: f32, y1: f32, x2: f32, y2: f32 },
-    Vector { scale: u8, commands: Vec<DrawingCommand> },
+    Rect {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
+    Vector {
+        scale: u8,
+        commands: Vec<DrawingCommand>,
+    },
 }
 
 /// `\clip(...)` or `\iclip(...)`.

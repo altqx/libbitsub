@@ -609,31 +609,24 @@ mod tests {
 
     #[test]
     fn test_disabled_passthrough() {
-        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255];
-        let config = DebandConfig {
+        let rgba = vec![100, 100, 100, 255, 110, 110, 110, 255];
+        let enabled = DebandConfig::default();
+        assert_ne!(apply_deband(&rgba, 2, 1, &enabled), rgba);
+
+        let disabled = DebandConfig {
             enabled: false,
-            ..Default::default()
+            ..enabled
         };
-        let result = apply_deband(&rgba, 2, 1, &config);
-        assert_eq!(result, rgba);
+        assert_eq!(apply_deband(&rgba, 2, 1, &disabled), rgba);
     }
 
     #[test]
     fn test_transparent_skip() {
-        let rgba = vec![255, 0, 0, 0];
-        let config = DebandConfig {
-            enabled: true,
-            ..Default::default()
-        };
-        let result = apply_deband(&rgba, 1, 1, &config);
-        assert_eq!(result[3], 0);
-    }
-
-    #[test]
-    fn test_sample_offset_deterministic() {
-        let (ox1, oy1) = sample_offset(0x1337, 10, 20, 15);
-        let (ox2, oy2) = sample_offset(0x1337, 10, 20, 15);
-        assert_eq!((ox1, oy1), (ox2, oy2));
+        let rgba = vec![100, 100, 100, 0, 110, 110, 110, 255];
+        let config = DebandConfig::default();
+        let result = apply_deband(&rgba, 2, 1, &config);
+        assert_eq!(&result[0..4], &[100, 100, 100, 0]);
+        assert_ne!(&result[4..8], &[110, 110, 110, 255]);
     }
 
     #[test]

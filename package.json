@@ -80,8 +80,6 @@
     "pkg",
     "pkg-compat",
     "pkg-encode",
-    "src/wrapper.ts",
-    "src/integrations",
     "examples"
   ],
   "scripts": {
@@ -89,7 +87,6 @@
     "build:wasm:release": "RUSTFLAGS=\"${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128\" wasm-pack build --release --target web --out-dir pkg",
     "build:wasm:compat": "bun scripts/build-wasm-compat.ts",
     "build:wasm:encode": "CARGO_PROFILE_RELEASE_OPT_LEVEL=z PATH=\"$PWD/node_modules/.bin:$PATH\" wasm-pack build crates/encode-wasm --release --target web --out-dir ../../pkg-encode --out-name libbitsub_encode",
-    "build:wasm:bundler": "wasm-pack build --target bundler --out-dir pkg-bundler",
     "build:ts": "tsc && bun -e 'import { existsSync, readdirSync, readFileSync, writeFileSync } from \"node:fs\"; import { dirname, join } from \"node:path\"; const re = /((?:\\bfrom\\s*|\\bimport\\s*\\(\\s*|\\bimport\\s+)(?:\\/\\*[\\s\\S]*?\\*\\/\\s*)?[\\x27\"])(\\.\\.?\\/[^\\x27\"]+)([\\x27\"])/g; const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(\".js\") || p.endsWith(\".d.ts\")) { const s = readFileSync(p, \"utf8\"); const u = s.replace(re, (m, a, b, c) => /\\.(?:[cm]?js|json|wasm)$/.test(b) ? m : a + b + (existsSync(join(dirname(p), b, \"index.js\")) || existsSync(join(dirname(p), b, \"index.d.ts\")) ? \"/index.js\" : \".js\") + c); if (u !== s) writeFileSync(p, u); } } }; walk(\"dist\");'",
     "build": "bun run build:wasm:release && bun run build:wasm:compat && bun run build:wasm:encode && bun run build:ts",
     "demo:build": "bun demo/build.ts",
@@ -100,7 +97,6 @@
     "test:ts": "bun test src/ts src/encode",
     "test:visual": "bun tests/visual/run.mjs",
     "test:all": "bun run test && bun run test:ts && bun run test:visual",
-    "test:wasm": "wasm-pack test --headless --chrome",
     "format": "cargo fmt && prettier . --write"
   },
   "devDependencies": {

@@ -246,11 +246,7 @@ mod tests {
 
     #[test]
     fn parse_page_composition() {
-        let data = [
-            0x05,
-            0x18,
-            0x01, 0x00, 0x00, 0x10, 0x00, 0x20,
-        ];
+        let data = [0x05, 0x18, 0x01, 0x00, 0x00, 0x10, 0x00, 0x20];
         let page = PageComposition::parse(&data).unwrap();
         assert_eq!(page.timeout_seconds, 5);
         assert_eq!(page.version, 1);

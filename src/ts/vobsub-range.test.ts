@@ -1,21 +1,17 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { createMockContext2D, createMockVideo, installRendererDomHarness, type MockVideoElement } from './test-harness'
 import type { SubtitleDiagnosticWarning, WorkerRequest } from './types'
 import { initWasm, getWasm } from './wasm'
 
 type RendererModule = typeof import('./renderers')
 type WorkerModule = typeof import('./worker')
 type ParsersModule = typeof import('./parsers')
+type VobSubRenderer = InstanceType<RendererModule['VobSubRenderer']>
 
-const originalWorker = globalThis.Worker
-const originalWindow = globalThis.window
-const originalDocument = globalThis.document
-const originalResizeObserver = globalThis.ResizeObserver
-const originalRequestAnimationFrame = globalThis.requestAnimationFrame
-const originalCancelAnimationFrame = globalThis.cancelAnimationFrame
-const originalImageData = globalThis.ImageData
+let restoreDom: (() => void) | undefined
 
 const fixtureDir = join(import.meta.dir, '../../crates/core/src/testfiles')
 const fixtureIdx = readFileSync(join(fixtureDir, 'vobsub.idx'), 'utf8')
@@ -29,18 +25,14 @@ let parsersModule: ParsersModule
 let lastDrawnPixels: Uint8ClampedArray | null = null
 let onDraw: (() => void) | null = null
 
-const mockCtx = {
-  globalAlpha: 1,
-  clearRect() {},
-  save() {},
-  restore() {},
-  putImageData(img: { data: Uint8ClampedArray }) {
+const mockCtx = createMockContext2D({
+  onPutImageData: (img) => {
     lastDrawnPixels = new Uint8ClampedArray(img.data)
   },
-  drawImage() {
+  onDrawImage: () => {
     onDraw?.()
   }
-}
+})
 
 class RealWasmFakeWorker {
   static requests: WorkerRequest[] = []
@@ -121,31 +113,6 @@ class RealWasmFakeWorker {
           })
           break
         }
-        case 'attachVobSubData': {
-          const parser = this.parsers.get(message.sessionId)
-          if (!parser) {
-            reply({ type: 'error', message: 'Missing parser' })
-            break
-          }
-          parser.attachSubData(new Uint8Array(message.subData))
-          reply({
-            type: 'vobSubProgress',
-            count: parser.count,
-            partial: false,
-            hasSubData: parser.hasSubData,
-            metadata: {
-              format: 'vobsub',
-              cueCount: parser.count,
-              screenWidth: parser.screenWidth,
-              screenHeight: parser.screenHeight,
-              language: parser.language,
-              trackId: parser.trackId,
-              hasIdxMetadata: parser.hasIdxMetadata
-            },
-            timestamps: parser.getTimestamps()
-          })
-          break
-        }
         case 'getVobSubTimestamps': {
           const parser = this.parsers.get(message.sessionId)
           const timestamps = parser ? parser.getTimestamps() : new Float64Array(0)
@@ -183,10 +150,6 @@ class RealWasmFakeWorker {
           })
           break
         }
-        case 'clearVobSubCache':
-          this.parsers.get(message.sessionId)?.clearCache()
-          reply({ type: 'cleared' })
-          break
         case 'disposeVobSub':
           this.parsers.get(message.sessionId)?.free()
           this.parsers.delete(message.sessionId)
@@ -206,43 +169,8 @@ class RealWasmFakeWorker {
   }
 }
 
-interface MockVideo extends HTMLVideoElement {
-  emit(type: string): void
-}
-
-function createVideo(initialTime: number): MockVideo {
-  const listeners = new Map<string, Set<() => void>>()
-  const parent = {
-    style: {} as CSSStyleDeclaration,
-    appendChild(canvas: { parentElement: unknown; parentNode: unknown }) {
-      canvas.parentElement = parent
-      canvas.parentNode = parent
-    },
-    removeChild(canvas: { parentElement: unknown; parentNode: unknown }) {
-      canvas.parentElement = null
-      canvas.parentNode = null
-    }
-  }
-  return {
-    currentTime: initialTime,
-    paused: true,
-    ended: false,
-    videoWidth: 720,
-    videoHeight: 480,
-    parentElement: parent,
-    addEventListener(type: string, fn: () => void) {
-      if (!listeners.has(type)) listeners.set(type, new Set())
-      listeners.get(type)!.add(fn)
-    },
-    removeEventListener(type: string, fn: () => void) {
-      listeners.get(type)?.delete(fn)
-    },
-    emit(type: string) {
-      for (const fn of listeners.get(type) ?? []) fn()
-    },
-    getBoundingClientRect: () => ({ x: 0, y: 0, width: 720, height: 480 })
-  } as unknown as MockVideo
-}
+const createVideo = (initialTime: number): MockVideoElement =>
+  createMockVideo({ width: 720, height: 480, currentTime: initialTime })
 
 async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
   if (predicate()) return
@@ -267,7 +195,6 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Pro
 
 interface TestServerBehavior {
   supportRange: boolean
-  ignoreRangeAfterProbe: boolean
   failNextRanges: number
   etag: string
   changeEtagAfterProbe: boolean
@@ -275,38 +202,27 @@ interface TestServerBehavior {
   rangeRequests: string[]
   fullGetCount: number
   wireBytes: number
-  abortedRangeSeen: boolean
 }
 
-let server: ReturnType<typeof Bun.serve>
-let baseUrl: string
-const behavior: TestServerBehavior = {
-  supportRange: true,
-  ignoreRangeAfterProbe: false,
-  failNextRanges: 0,
-  etag: '"vobsub-test-v1"',
-  changeEtagAfterProbe: false,
-  delayRangeMs: 0,
-  rangeRequests: [],
-  fullGetCount: 0,
-  wireBytes: 0,
-  abortedRangeSeen: false
-}
-
-function resetBehavior(overrides: Partial<TestServerBehavior> = {}): void {
-  Object.assign(behavior, {
+function defaultBehavior(): TestServerBehavior {
+  return {
     supportRange: true,
-    ignoreRangeAfterProbe: false,
     failNextRanges: 0,
     etag: '"vobsub-test-v1"',
     changeEtagAfterProbe: false,
     delayRangeMs: 0,
     rangeRequests: [],
     fullGetCount: 0,
-    wireBytes: 0,
-    abortedRangeSeen: false,
-    ...overrides
-  })
+    wireBytes: 0
+  }
+}
+
+let server: ReturnType<typeof Bun.serve>
+let baseUrl: string
+const behavior: TestServerBehavior = defaultBehavior()
+
+function resetBehavior(overrides: Partial<TestServerBehavior> = {}): void {
+  Object.assign(behavior, defaultBehavior(), overrides)
 }
 
 let refTimestamps: Float64Array
@@ -316,45 +232,61 @@ let refLastIdx: number
 let refLastEndTime: number
 let refLastPixels: Uint8ClampedArray
 
+const activeRenderers: VobSubRenderer[] = []
+
+async function mountVobSubRenderer(
+  options: {
+    time?: number
+    worker?: typeof Worker
+    serverBehavior?: Partial<TestServerBehavior>
+    onError?: (err: Error) => void
+    onWarning?: (warning: SubtitleDiagnosticWarning) => void
+    waitForCue0?: boolean
+  } = {}
+): Promise<{ video: MockVideoElement; renderer: VobSubRenderer }> {
+  if (options.worker) {
+    globalThis.Worker = options.worker
+    workerModule.resetWorkerForTests()
+  }
+  if (options.serverBehavior) {
+    resetBehavior(options.serverBehavior)
+  }
+  const initialTime = options.time ?? refTimestamps[0] / 1000 + 0.05
+  const video = createVideo(initialTime)
+  const renderer = new renderers.VobSubRenderer({
+    video,
+    idxUrl: `${baseUrl}/test.idx`,
+    subUrl: `${baseUrl}/test.sub`,
+    backend: 'canvas2d',
+    offscreenRender: false,
+    debug: true,
+    onError: options.onError,
+    onWarning: options.onWarning
+  })
+  activeRenderers.push(renderer)
+  if (options.waitForCue0 !== false) {
+    await waitForCondition(
+      () => renderer.getLastRenderInfo()?.status === 'rendered' && renderer.getLastRenderInfo()?.index === 0
+    )
+  }
+  return { video, renderer }
+}
+
 beforeAll(async () => {
   await initWasm()
 
-  Object.assign(globalThis, {
-    Worker: undefined,
+  restoreDom = installRendererDomHarness({
+    worker: undefined,
     window: {
-      devicePixelRatio: 1,
       location: { origin: 'http://127.0.0.1' },
       addEventListener() {},
-      removeEventListener() {},
-      getComputedStyle: () => ({ position: 'static' })
+      removeEventListener() {}
     },
-    document: {
-      createElement: (tag: string) => {
-        if (tag !== 'canvas') throw new Error(`Unexpected tag: ${tag}`)
-        return {
-          width: 0,
-          height: 0,
-          style: {},
-          parentElement: null,
-          parentNode: null,
-          getContext: (kind: string) => (kind === '2d' ? mockCtx : null)
-        }
-      }
-    },
-    ResizeObserver: class {
-      observe() {}
-      disconnect() {}
-    },
-    requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16),
-    cancelAnimationFrame: (id: number) => clearTimeout(id),
-    ImageData: class {
-      constructor(
-        public data: Uint8ClampedArray,
-        public width: number,
-        public height: number
-      ) {}
-    }
-  })
+    context2d: mockCtx,
+    strictCanvasTag: true,
+    requestAnimationFrame: (cb) => setTimeout(() => cb(performance.now()), 16) as unknown as number,
+    cancelAnimationFrame: (id) => clearTimeout(id)
+  }).restore
 
   workerModule = await import('./worker')
   workerModule.resetWorkerForTests()
@@ -390,22 +322,11 @@ beforeAll(async () => {
           if (!isProbe) {
             behavior.rangeRequests.push(range)
             if (behavior.delayRangeMs > 0) {
-              req.signal.addEventListener('abort', () => {
-                behavior.abortedRangeSeen = true
-              })
               await Bun.sleep(behavior.delayRangeMs)
             }
             if (behavior.failNextRanges > 0) {
               behavior.failNextRanges--
               return new Response('Transient error', { status: 503 })
-            }
-            if (behavior.ignoreRangeAfterProbe) {
-              behavior.fullGetCount++
-              behavior.wireBytes += fixtureSub.byteLength
-              return new Response(fixtureSub, {
-                status: 200,
-                headers: { 'Content-Length': String(fixtureSub.byteLength) }
-              })
             }
           }
 
@@ -445,41 +366,29 @@ beforeAll(async () => {
   baseUrl = `http://127.0.0.1:${server.port}`
 })
 
+beforeEach(() => {
+  globalThis.Worker = undefined as unknown as typeof Worker
+  workerModule.resetWorkerForTests()
+  RealWasmFakeWorker.requests = []
+  resetBehavior()
+  lastDrawnPixels = null
+})
+
+afterEach(() => {
+  for (const renderer of activeRenderers.splice(0)) renderer.dispose()
+  workerModule.resetWorkerForTests()
+  globalThis.Worker = undefined as unknown as typeof Worker
+})
+
 afterAll(() => {
   server?.stop()
   workerModule?.resetWorkerForTests()
-  Object.assign(globalThis, {
-    Worker: originalWorker,
-    window: originalWindow,
-    document: originalDocument,
-    ResizeObserver: originalResizeObserver,
-    requestAnimationFrame: originalRequestAnimationFrame,
-    cancelAnimationFrame: originalCancelAnimationFrame,
-    ImageData: originalImageData
-  })
+  restoreDom?.()
 })
 
 describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
   test('main-thread mode loads first cue and seeks to final cue with minimal bytes and bit-exact pixels', async () => {
-    globalThis.Worker = undefined as unknown as typeof Worker
-    workerModule.resetWorkerForTests()
-    resetBehavior()
-    lastDrawnPixels = null
-
-    const cue0Sec = refTimestamps[0] / 1000 + 0.05
-    const video = createVideo(cue0Sec)
-    const renderer = new renderers.VobSubRenderer({
-      video,
-      idxUrl: `${baseUrl}/test.idx`,
-      subUrl: `${baseUrl}/test.sub`,
-      backend: 'canvas2d',
-      offscreenRender: false,
-      debug: true
-    })
-
-    await waitForCondition(
-      () => renderer.getLastRenderInfo()?.status === 'rendered' && renderer.getLastRenderInfo()?.index === 0
-    )
+    const { video, renderer } = await mountVobSubRenderer()
 
     expect(behavior.fullGetCount).toBe(0)
     expect(behavior.rangeRequests.length).toBe(1)
@@ -501,31 +410,12 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
     expect(behavior.rangeRequests.length).toBe(2)
     expect(Array.from(lastDrawnPixels!)).toEqual(Array.from(refLastPixels))
     expect(renderer.getCueMetadata(refLastIdx)?.endTime).toBe(refLastEndTime)
-
-    renderer.dispose()
   })
 
   test('worker mode activates on-demand range loading, deduplicates concurrent cues, and refines cueEnds', async () => {
-    globalThis.Worker = RealWasmFakeWorker as unknown as typeof Worker
-    workerModule.resetWorkerForTests()
-    RealWasmFakeWorker.requests = []
-    resetBehavior()
-    lastDrawnPixels = null
-
-    const cue0Sec = refTimestamps[0] / 1000 + 0.05
-    const video = createVideo(cue0Sec)
-    const renderer = new renderers.VobSubRenderer({
-      video,
-      idxUrl: `${baseUrl}/test.idx`,
-      subUrl: `${baseUrl}/test.sub`,
-      backend: 'canvas2d',
-      offscreenRender: false,
-      debug: true
+    const { renderer } = await mountVobSubRenderer({
+      worker: RealWasmFakeWorker as unknown as typeof Worker
     })
-
-    await waitForCondition(
-      () => renderer.getLastRenderInfo()?.status === 'rendered' && renderer.getLastRenderInfo()?.index === 0
-    )
 
     await renderer.prefetchRange(0, 5)
 
@@ -534,25 +424,13 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
     expect(Array.from(lastDrawnPixels!)).toEqual(Array.from(refCue0Pixels))
     expect(renderer.getCueMetadata(0)?.endTime).toBe(refCue0EndTime)
     expect(RealWasmFakeWorker.requests.some((r) => r.type === 'addVobSubSubRange')).toBe(true)
-
-    renderer.dispose()
-    workerModule.resetWorkerForTests()
-    globalThis.Worker = undefined as unknown as typeof Worker
   })
 
   test('coalesced window deduplication fires only 1 HTTP Range request for concurrent overlapping cues', async () => {
-    globalThis.Worker = undefined as unknown as typeof Worker
-    workerModule.resetWorkerForTests()
-    resetBehavior({ delayRangeMs: 25 })
-
-    const video = createVideo(0)
-    const renderer = new renderers.VobSubRenderer({
-      video,
-      idxUrl: `${baseUrl}/test.idx`,
-      subUrl: `${baseUrl}/test.sub`,
-      backend: 'canvas2d',
-      offscreenRender: false,
-      debug: true
+    const { renderer } = await mountVobSubRenderer({
+      time: 0,
+      serverBehavior: { delayRangeMs: 25 },
+      waitForCue0: false
     })
     await (renderer as unknown as { initPromise: Promise<void> }).initPromise
 
@@ -568,123 +446,61 @@ describe('VobSub IDX-guided on-demand HTTP Range loading', () => {
 
     expect(behavior.rangeRequests.length).toBe(1)
     expect(behavior.fullGetCount).toBe(0)
-    renderer.dispose()
   })
 
   test('falls back seamlessly to full .sub download when server does not support Range (200 OK)', async () => {
-    globalThis.Worker = undefined as unknown as typeof Worker
-    workerModule.resetWorkerForTests()
-    resetBehavior({ supportRange: false })
-    lastDrawnPixels = null
-
     let loadError: Error | null = null
-    const cue0Sec = refTimestamps[0] / 1000 + 0.05
-    const video = createVideo(cue0Sec)
-    const renderer = new renderers.VobSubRenderer({
-      video,
-      idxUrl: `${baseUrl}/test.idx`,
-      subUrl: `${baseUrl}/test.sub`,
-      backend: 'canvas2d',
-      offscreenRender: false,
-      debug: true,
+    await mountVobSubRenderer({
+      serverBehavior: { supportRange: false },
       onError: (err) => {
         loadError = err
       }
     })
 
-    await waitForCondition(
-      () => renderer.getLastRenderInfo()?.status === 'rendered' && renderer.getLastRenderInfo()?.index === 0
-    )
-
     expect(loadError).toBeNull()
     expect(behavior.rangeRequests.length).toBe(0)
     expect(behavior.fullGetCount).toBeGreaterThanOrEqual(1)
     expect(Array.from(lastDrawnPixels!)).toEqual(Array.from(refCue0Pixels))
-    renderer.dispose()
   })
 
   test('falls back cleanly to full .sub download if server ignores Range or changes ETag mid-session', async () => {
-    globalThis.Worker = undefined as unknown as typeof Worker
-    workerModule.resetWorkerForTests()
-    resetBehavior({ changeEtagAfterProbe: true })
-    lastDrawnPixels = null
-
     const warnings: SubtitleDiagnosticWarning[] = []
     let loadError: Error | null = null
-    const cue0Sec = refTimestamps[0] / 1000 + 0.05
-    const video = createVideo(cue0Sec)
-    const renderer = new renderers.VobSubRenderer({
-      video,
-      idxUrl: `${baseUrl}/test.idx`,
-      subUrl: `${baseUrl}/test.sub`,
-      backend: 'canvas2d',
-      offscreenRender: false,
-      debug: true,
+    await mountVobSubRenderer({
+      serverBehavior: { changeEtagAfterProbe: true },
       onWarning: (w) => warnings.push(w),
       onError: (e) => {
         loadError = e
       }
     })
 
-    await waitForCondition(
-      () => renderer.getLastRenderInfo()?.status === 'rendered' && renderer.getLastRenderInfo()?.index === 0
-    )
-
     expect(loadError).toBeNull()
     expect(warnings.some((w) => w.code === 'RANGE_FALLBACK')).toBe(true)
     expect(behavior.fullGetCount).toBe(1)
     expect(Array.from(lastDrawnPixels!)).toEqual(Array.from(refCue0Pixels))
-    renderer.dispose()
   })
 
   test('transient retry recovers cleanly from a dropped/503 range fetch without full download', async () => {
-    globalThis.Worker = undefined as unknown as typeof Worker
-    workerModule.resetWorkerForTests()
-    resetBehavior({ failNextRanges: 1 })
-    lastDrawnPixels = null
-
     let loadError: Error | null = null
-    const cue0Sec = refTimestamps[0] / 1000 + 0.05
-    const video = createVideo(cue0Sec)
-    const renderer = new renderers.VobSubRenderer({
-      video,
-      idxUrl: `${baseUrl}/test.idx`,
-      subUrl: `${baseUrl}/test.sub`,
-      backend: 'canvas2d',
-      offscreenRender: false,
-      debug: true,
+    await mountVobSubRenderer({
+      serverBehavior: { failNextRanges: 1 },
       onError: (e) => {
         loadError = e
       }
     })
 
-    await waitForCondition(
-      () => renderer.getLastRenderInfo()?.status === 'rendered' && renderer.getLastRenderInfo()?.index === 0
-    )
-
     expect(loadError).toBeNull()
     expect(behavior.fullGetCount).toBe(0)
     expect(behavior.rangeRequests.length).toBe(2)
     expect(Array.from(lastDrawnPixels!)).toEqual(Array.from(refCue0Pixels))
-    renderer.dispose()
   })
 
   test('dispose() mid-fetch aborts cleanly with zero errors or fallback downloads', async () => {
-    globalThis.Worker = undefined as unknown as typeof Worker
-    workerModule.resetWorkerForTests()
-    resetBehavior({ delayRangeMs: 250 })
-
     let loadError: Error | null = null
     const warnings: SubtitleDiagnosticWarning[] = []
-    const cue0Sec = refTimestamps[0] / 1000 + 0.05
-    const video = createVideo(cue0Sec)
-    const renderer = new renderers.VobSubRenderer({
-      video,
-      idxUrl: `${baseUrl}/test.idx`,
-      subUrl: `${baseUrl}/test.sub`,
-      backend: 'canvas2d',
-      offscreenRender: false,
-      debug: true,
+    const { renderer } = await mountVobSubRenderer({
+      serverBehavior: { delayRangeMs: 250 },
+      waitForCue0: false,
       onError: (e) => {
         loadError = e
       },

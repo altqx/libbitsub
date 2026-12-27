@@ -18,6 +18,24 @@ fn timestamps_to_array(timestamps: Vec<f64>) -> Float64Array {
     Float64Array::from(timestamps.as_slice())
 }
 
+fn dvb_frame_to_subtitle_frame(frame: core::DvbFrame) -> core::SubtitleFrame {
+    core::SubtitleFrame {
+        width: frame.width,
+        height: frame.height,
+        compositions: frame
+            .compositions
+            .into_iter()
+            .map(|comp| core::SubtitleComposition {
+                x: comp.x,
+                y: comp.y,
+                width: comp.width,
+                height: comp.height,
+                rgba: comp.rgba,
+            })
+            .collect(),
+    }
+}
+
 /// PGS subtitle parser and renderer exposed to JavaScript.
 #[wasm_bindgen]
 pub struct PgsParser {
@@ -564,21 +582,7 @@ impl DvbParser {
         self.inner
             .render_cropped_at_index(index)
             .map(|frame| SubtitleFrame {
-                inner: core::SubtitleFrame {
-                    width: frame.width,
-                    height: frame.height,
-                    compositions: frame
-                        .compositions
-                        .into_iter()
-                        .map(|comp| core::SubtitleComposition {
-                            x: comp.x,
-                            y: comp.y,
-                            width: comp.width,
-                            height: comp.height,
-                            rgba: comp.rgba,
-                        })
-                        .collect(),
-                },
+                inner: dvb_frame_to_subtitle_frame(frame),
             })
     }
 
@@ -643,7 +647,7 @@ impl VobSubFrame {
     }
 
     /// Pointer into WASM linear memory for zero-copy views.
-    /// Valid only while this `SubtitleComposition` is alive and before any WASM memory growth.
+    /// Valid only while this `VobSubFrame` is alive and before any WASM memory growth.
     #[wasm_bindgen(js_name = getRgbaPtr)]
     pub fn get_rgba_ptr(&self) -> u32 {
         self.inner.rgba.as_ptr() as usize as u32
@@ -665,13 +669,17 @@ pub enum SubtitleFormat {
     Dvb = 2,
 }
 
+enum ActiveParser {
+    None,
+    Pgs(Box<core::PgsParser>),
+    VobSub(Box<core::VobSubParser>),
+    Dvb(Box<core::DvbParser>),
+}
+
 /// Unified subtitle renderer for PGS, VobSub, and DVB formats.
 #[wasm_bindgen]
 pub struct SubtitleRenderer {
-    pgs_parser: Option<core::PgsParser>,
-    vobsub_parser: Option<core::VobSubParser>,
-    dvb_parser: Option<core::DvbParser>,
-    format: Option<SubtitleFormat>,
+    active: ActiveParser,
 }
 
 #[wasm_bindgen]
@@ -679,10 +687,7 @@ impl SubtitleRenderer {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self {
-            pgs_parser: None,
-            vobsub_parser: None,
-            dvb_parser: None,
-            format: None,
+            active: ActiveParser::None,
         }
     }
 
@@ -691,8 +696,7 @@ impl SubtitleRenderer {
         self.dispose();
         let mut parser = core::PgsParser::new();
         let count = parser.parse_owned(data);
-        self.pgs_parser = Some(parser);
-        self.format = Some(SubtitleFormat::Pgs);
+        self.active = ActiveParser::Pgs(Box::new(parser));
         count
     }
 
@@ -701,8 +705,7 @@ impl SubtitleRenderer {
         self.dispose();
         let mut parser = core::VobSubParser::new();
         parser.load_from_data(idx_content, sub_data);
-        self.vobsub_parser = Some(parser);
-        self.format = Some(SubtitleFormat::VobSub);
+        self.active = ActiveParser::VobSub(Box::new(parser));
     }
 
     #[wasm_bindgen(js_name = loadVobSubMks)]
@@ -712,8 +715,7 @@ impl SubtitleRenderer {
         parser
             .load_from_mks_owned(mks_data)
             .map_err(|error| JsValue::from_str(&error))?;
-        self.vobsub_parser = Some(parser);
-        self.format = Some(SubtitleFormat::VobSub);
+        self.active = ActiveParser::VobSub(Box::new(parser));
         Ok(())
     }
 
@@ -722,8 +724,7 @@ impl SubtitleRenderer {
         self.dispose();
         let mut parser = core::VobSubParser::new();
         parser.load_from_sub_only(sub_data);
-        self.vobsub_parser = Some(parser);
-        self.format = Some(SubtitleFormat::VobSub);
+        self.active = ActiveParser::VobSub(Box::new(parser));
     }
 
     #[wasm_bindgen(js_name = loadDvb)]
@@ -731,85 +732,67 @@ impl SubtitleRenderer {
         self.dispose();
         let mut parser = core::DvbParser::new();
         let count = parser.parse_owned(data);
-        self.dvb_parser = Some(parser);
-        self.format = Some(SubtitleFormat::Dvb);
+        self.active = ActiveParser::Dvb(Box::new(parser));
         count
     }
 
     #[wasm_bindgen(getter)]
     pub fn format(&self) -> Option<SubtitleFormat> {
-        self.format
+        match &self.active {
+            ActiveParser::None => None,
+            ActiveParser::Pgs(_) => Some(SubtitleFormat::Pgs),
+            ActiveParser::VobSub(_) => Some(SubtitleFormat::VobSub),
+            ActiveParser::Dvb(_) => Some(SubtitleFormat::Dvb),
+        }
     }
 
     #[wasm_bindgen(getter)]
     pub fn count(&self) -> usize {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self.pgs_parser.as_ref().map_or(0, |p| p.count()),
-            Some(SubtitleFormat::VobSub) => self.vobsub_parser.as_ref().map_or(0, |p| p.count()),
-            Some(SubtitleFormat::Dvb) => self.dvb_parser.as_ref().map_or(0, |p| p.count()),
-            None => 0,
+        match &self.active {
+            ActiveParser::None => 0,
+            ActiveParser::Pgs(p) => p.count(),
+            ActiveParser::VobSub(p) => p.count(),
+            ActiveParser::Dvb(p) => p.count(),
         }
     }
 
     #[wasm_bindgen(getter, js_name = screenWidth)]
     pub fn screen_width(&self) -> u16 {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self.pgs_parser.as_ref().map_or(0, |p| p.screen_width()),
-            Some(SubtitleFormat::VobSub) => {
-                self.vobsub_parser.as_ref().map_or(0, |p| p.screen_width())
-            }
-            Some(SubtitleFormat::Dvb) => self.dvb_parser.as_ref().map_or(0, |p| p.screen_width()),
-            None => 0,
+        match &self.active {
+            ActiveParser::None => 0,
+            ActiveParser::Pgs(p) => p.screen_width(),
+            ActiveParser::VobSub(p) => p.screen_width(),
+            ActiveParser::Dvb(p) => p.screen_width(),
         }
     }
 
     #[wasm_bindgen(getter, js_name = screenHeight)]
     pub fn screen_height(&self) -> u16 {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self.pgs_parser.as_ref().map_or(0, |p| p.screen_height()),
-            Some(SubtitleFormat::VobSub) => {
-                self.vobsub_parser.as_ref().map_or(0, |p| p.screen_height())
-            }
-            Some(SubtitleFormat::Dvb) => self.dvb_parser.as_ref().map_or(0, |p| p.screen_height()),
-            None => 0,
+        match &self.active {
+            ActiveParser::None => 0,
+            ActiveParser::Pgs(p) => p.screen_height(),
+            ActiveParser::VobSub(p) => p.screen_height(),
+            ActiveParser::Dvb(p) => p.screen_height(),
         }
     }
 
     #[wasm_bindgen(js_name = getCueStartTime)]
     pub fn get_cue_start_time(&mut self, index: usize) -> f64 {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self
-                .pgs_parser
-                .as_ref()
-                .map_or(-1.0, |p| p.get_cue_start_time(index)),
-            Some(SubtitleFormat::VobSub) => self
-                .vobsub_parser
-                .as_ref()
-                .map_or(-1.0, |p| p.get_cue_start_time(index)),
-            Some(SubtitleFormat::Dvb) => self
-                .dvb_parser
-                .as_ref()
-                .map_or(-1.0, |p| p.get_cue_start_time(index)),
-            None => -1.0,
+        match &self.active {
+            ActiveParser::None => -1.0,
+            ActiveParser::Pgs(p) => p.get_cue_start_time(index),
+            ActiveParser::VobSub(p) => p.get_cue_start_time(index),
+            ActiveParser::Dvb(p) => p.get_cue_start_time(index),
         }
     }
 
     #[wasm_bindgen(js_name = getCueEndTime)]
     pub fn get_cue_end_time(&mut self, index: usize) -> f64 {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self
-                .pgs_parser
-                .as_ref()
-                .map_or(-1.0, |p| p.get_cue_end_time(index)),
-            Some(SubtitleFormat::VobSub) => self
-                .vobsub_parser
-                .as_mut()
-                .map_or(-1.0, |p| p.get_cue_end_time(index)),
-            Some(SubtitleFormat::Dvb) => self
-                .dvb_parser
-                .as_ref()
-                .map_or(-1.0, |p| p.get_cue_end_time(index)),
-            None => -1.0,
+        match &mut self.active {
+            ActiveParser::None => -1.0,
+            ActiveParser::Pgs(p) => p.get_cue_end_time(index),
+            ActiveParser::VobSub(p) => p.get_cue_end_time(index),
+            ActiveParser::Dvb(p) => p.get_cue_end_time(index),
         }
     }
 
@@ -825,144 +808,85 @@ impl SubtitleRenderer {
 
     #[wasm_bindgen(js_name = getCueCompositionCount)]
     pub fn get_cue_composition_count(&self, index: usize) -> u32 {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self
-                .pgs_parser
-                .as_ref()
-                .map_or(0, |p| p.get_cue_composition_count(index)),
-            Some(SubtitleFormat::VobSub) => self
-                .vobsub_parser
-                .as_ref()
-                .map_or(0, |p| u32::from(index < p.count())),
-            Some(SubtitleFormat::Dvb) => self
-                .dvb_parser
-                .as_ref()
-                .map_or(0, |p| p.get_cue_composition_count(index)),
-            None => 0,
+        match &self.active {
+            ActiveParser::None => 0,
+            ActiveParser::Pgs(p) => p.get_cue_composition_count(index),
+            ActiveParser::VobSub(p) => u32::from(index < p.count()),
+            ActiveParser::Dvb(p) => p.get_cue_composition_count(index),
         }
     }
 
     #[wasm_bindgen(getter)]
     pub fn language(&self) -> String {
-        match self.format {
-            Some(SubtitleFormat::VobSub) => self
-                .vobsub_parser
-                .as_ref()
-                .map_or_else(String::new, |p| p.language()),
+        match &self.active {
+            ActiveParser::VobSub(p) => p.language(),
             _ => String::new(),
         }
     }
 
     #[wasm_bindgen(getter, js_name = trackId)]
     pub fn track_id(&self) -> String {
-        match self.format {
-            Some(SubtitleFormat::VobSub) => self
-                .vobsub_parser
-                .as_ref()
-                .map_or_else(String::new, |p| p.track_id()),
+        match &self.active {
+            ActiveParser::VobSub(p) => p.track_id(),
             _ => String::new(),
         }
     }
 
     #[wasm_bindgen(getter, js_name = hasIdxMetadata)]
     pub fn has_idx_metadata(&self) -> bool {
-        match self.format {
-            Some(SubtitleFormat::VobSub) => self
-                .vobsub_parser
-                .as_ref()
-                .is_some_and(|p| p.has_idx_metadata()),
+        match &self.active {
+            ActiveParser::VobSub(p) => p.has_idx_metadata(),
             _ => false,
         }
     }
 
     #[wasm_bindgen(getter, js_name = lastRenderIssue)]
     pub fn last_render_issue(&self) -> String {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self
-                .pgs_parser
-                .as_ref()
-                .map_or_else(String::new, |p| p.last_render_issue()),
-            Some(SubtitleFormat::VobSub) => self
-                .vobsub_parser
-                .as_ref()
-                .map_or_else(String::new, |p| p.last_render_issue()),
-            Some(SubtitleFormat::Dvb) => self
-                .dvb_parser
-                .as_ref()
-                .map_or_else(String::new, |p| p.last_render_issue()),
-            None => String::new(),
+        match &self.active {
+            ActiveParser::None => String::new(),
+            ActiveParser::Pgs(p) => p.last_render_issue(),
+            ActiveParser::VobSub(p) => p.last_render_issue(),
+            ActiveParser::Dvb(p) => p.last_render_issue(),
         }
     }
 
     #[wasm_bindgen(js_name = getTimestamps)]
     pub fn get_timestamps(&self) -> Float64Array {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self.pgs_parser.as_ref().map_or_else(
-                || Float64Array::new_with_length(0),
-                |p| timestamps_to_array(p.get_timestamps()),
-            ),
-            Some(SubtitleFormat::VobSub) => self.vobsub_parser.as_ref().map_or_else(
-                || Float64Array::new_with_length(0),
-                |p| timestamps_to_array(p.get_timestamps()),
-            ),
-            Some(SubtitleFormat::Dvb) => self.dvb_parser.as_ref().map_or_else(
-                || Float64Array::new_with_length(0),
-                |p| timestamps_to_array(p.get_timestamps()),
-            ),
-            None => Float64Array::new_with_length(0),
+        match &self.active {
+            ActiveParser::None => Float64Array::new_with_length(0),
+            ActiveParser::Pgs(p) => timestamps_to_array(p.get_timestamps()),
+            ActiveParser::VobSub(p) => timestamps_to_array(p.get_timestamps()),
+            ActiveParser::Dvb(p) => timestamps_to_array(p.get_timestamps()),
         }
     }
 
     #[wasm_bindgen(js_name = findIndexAtTimestamp)]
     pub fn find_index_at_timestamp(&mut self, time_ms: f64) -> i32 {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => self
-                .pgs_parser
-                .as_ref()
-                .map_or(-1, |p| p.find_index_at_timestamp(time_ms)),
-            Some(SubtitleFormat::VobSub) => self
-                .vobsub_parser
-                .as_mut()
-                .map_or(-1, |p| p.find_index_at_timestamp(time_ms)),
-            Some(SubtitleFormat::Dvb) => self
-                .dvb_parser
-                .as_ref()
-                .map_or(-1, |p| p.find_index_at_timestamp(time_ms)),
-            None => -1,
+        match &mut self.active {
+            ActiveParser::None => -1,
+            ActiveParser::Pgs(p) => p.find_index_at_timestamp(time_ms),
+            ActiveParser::VobSub(p) => p.find_index_at_timestamp(time_ms),
+            ActiveParser::Dvb(p) => p.find_index_at_timestamp(time_ms),
         }
     }
 
     #[wasm_bindgen(js_name = renderAtIndex)]
     pub fn render_at_index(&mut self, index: usize) -> Option<RenderResult> {
-        match self.format {
-            Some(SubtitleFormat::Pgs) => {
-                let frame = self.pgs_parser.as_mut()?.render_cropped_at_index(index)?;
-                let compositions = frame
-                    .compositions
-                    .into_iter()
-                    .map(|comp| RenderComposition {
-                        x: comp.x,
-                        y: comp.y,
-                        width: comp.width,
-                        height: comp.height,
-                        rgba: comp.rgba,
-                    })
-                    .collect();
-
+        match &mut self.active {
+            ActiveParser::None => None,
+            ActiveParser::Pgs(parser) => {
+                let frame = parser.render_cropped_at_index(index)?;
                 Some(RenderResult {
                     screen_width: frame.width,
                     screen_height: frame.height,
-                    compositions,
+                    compositions: frame.compositions,
                 })
             }
-            Some(SubtitleFormat::VobSub) => {
-                let frame = self
-                    .vobsub_parser
-                    .as_mut()?
-                    .render_cropped_at_index(index)?;
+            ActiveParser::VobSub(parser) => {
+                let frame = parser.render_cropped_at_index(index)?;
                 let compositions = if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty()
                 {
-                    vec![RenderComposition {
+                    vec![core::SubtitleComposition {
                         x: frame.x,
                         y: frame.y,
                         width: frame.width,
@@ -978,27 +902,14 @@ impl SubtitleRenderer {
                     compositions,
                 })
             }
-            Some(SubtitleFormat::Dvb) => {
-                let frame = self.dvb_parser.as_mut()?.render_cropped_at_index(index)?;
-                let compositions = frame
-                    .compositions
-                    .into_iter()
-                    .map(|comp| RenderComposition {
-                        x: comp.x,
-                        y: comp.y,
-                        width: comp.width,
-                        height: comp.height,
-                        rgba: comp.rgba,
-                    })
-                    .collect();
-
+            ActiveParser::Dvb(parser) => {
+                let frame = dvb_frame_to_subtitle_frame(parser.render_cropped_at_index(index)?);
                 Some(RenderResult {
                     screen_width: frame.width,
                     screen_height: frame.height,
-                    compositions,
+                    compositions: frame.compositions,
                 })
             }
-            None => None,
         }
     }
 
@@ -1013,22 +924,16 @@ impl SubtitleRenderer {
 
     #[wasm_bindgen(js_name = clearCache)]
     pub fn clear_cache(&mut self) {
-        if let Some(parser) = self.pgs_parser.as_mut() {
-            parser.clear_cache();
-        }
-        if let Some(parser) = self.vobsub_parser.as_mut() {
-            parser.clear_cache();
-        }
-        if let Some(parser) = self.dvb_parser.as_mut() {
-            parser.clear_cache();
+        match &mut self.active {
+            ActiveParser::None => {}
+            ActiveParser::Pgs(p) => p.clear_cache(),
+            ActiveParser::VobSub(p) => p.clear_cache(),
+            ActiveParser::Dvb(p) => p.clear_cache(),
         }
     }
 
     pub fn dispose(&mut self) {
-        self.pgs_parser = None;
-        self.vobsub_parser = None;
-        self.dvb_parser = None;
-        self.format = None;
+        self.active = ActiveParser::None;
     }
 }
 
@@ -1038,20 +943,12 @@ impl Default for SubtitleRenderer {
     }
 }
 
-struct RenderComposition {
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
-    rgba: Vec<u8>,
-}
-
-/// Unified render result for both formats.
+/// Unified render result for PGS, VobSub, and DVB formats.
 #[wasm_bindgen]
 pub struct RenderResult {
     screen_width: u16,
     screen_height: u16,
-    compositions: Vec<RenderComposition>,
+    compositions: Vec<core::SubtitleComposition>,
 }
 
 #[wasm_bindgen]

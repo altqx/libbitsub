@@ -15,6 +15,8 @@ use crate::utils::{
 const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FRAME_COMPOSITIONS: usize = 256;
 const MAX_INDEXED_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const _: () = assert!(MAX_PGS_BITMAP_PIXELS <= MAX_INDEXED_CACHE_BYTES);
+const _: () = assert!(MAX_PGS_BITMAP_PIXELS <= usize::MAX / 4);
 const MAX_OBJECT_FRAGMENTS: usize = 4096;
 const EPOCH_REUSE_LOOKAHEAD: usize = 16;
 
@@ -347,23 +349,14 @@ impl PgsParser {
             .map_or(-1, |composition| composition.composition_state as i32)
     }
 
-    /// Render subtitle at the given index and return RGBA data.
-    /// Returns null if index is invalid or no subtitle data.
-    pub fn render_at_index(&mut self, index: usize) -> Option<SubtitleFrame> {
+    fn prepare_render(&mut self, index: usize) -> Option<(usize, usize)> {
         self.last_render_issue = None;
 
-        if index >= self.display_sets.len() {
+        let Some(ds) = self.display_sets.get(index) else {
             self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
             return None;
-        }
+        };
 
-        let boundary_index = self.find_boundary_index(index);
-        self.ensure_context_for_index(boundary_index, index);
-
-        let display_sets = &self.display_sets;
-        let owned_buffer = &self.owned_buffer;
-
-        let ds = &display_sets[index];
         let Some(composition) = ds.composition.as_ref() else {
             self.last_render_issue = Some("MISSING_COMPOSITION".to_string());
             return None;
@@ -374,19 +367,53 @@ impl PgsParser {
             return None;
         }
 
-        let width = composition.width;
-        let height = composition.height;
+        let palette_id = composition.palette_id as usize;
+        let boundary_index = self.find_boundary_index(index);
+        let context = self.ensure_context_for_index(boundary_index, index);
 
-        let Some(context) = self.cached_context.as_ref() else {
-            self.last_render_issue = Some("RENDER_CONTEXT_UNAVAILABLE".to_string());
-            return None;
-        };
-
-        let Some((pal_ds_index, pal_index)) = context.palettes[composition.palette_id as usize]
-        else {
+        let Some(palette_loc) = context.palettes[palette_id] else {
             self.last_render_issue = Some("MISSING_PALETTE".to_string());
             return None;
         };
+
+        Some(palette_loc)
+    }
+
+    fn cache_indexed_bitmap(
+        indexed_cache: &mut HashMap<(usize, u16, u8), DecodedBitmap>,
+        indexed_cache_bytes: &mut usize,
+        key: (usize, u16, u8),
+        indexed: Vec<u8>,
+        width: u16,
+        height: u16,
+    ) {
+        let bytes = indexed.len();
+        if *indexed_cache_bytes + bytes > MAX_INDEXED_CACHE_BYTES {
+            indexed_cache.clear();
+            *indexed_cache_bytes = 0;
+        }
+        *indexed_cache_bytes += bytes;
+        indexed_cache.insert(
+            key,
+            DecodedBitmap {
+                indexed,
+                width,
+                height,
+            },
+        );
+    }
+
+    /// Render subtitle at the given index and return RGBA data.
+    /// Returns null if index is invalid or no subtitle data.
+    pub fn render_at_index(&mut self, index: usize) -> Option<SubtitleFrame> {
+        let (pal_ds_index, pal_index) = self.prepare_render(index)?;
+
+        let display_sets = &self.display_sets;
+        let owned_buffer = &self.owned_buffer;
+        let composition = display_sets[index].composition.as_ref()?;
+        let width = composition.width;
+        let height = composition.height;
+        let context = self.cached_context.as_ref()?;
         let palette = &display_sets[pal_ds_index].palettes[pal_index];
 
         let indexed_cache = &mut self.indexed_cache;
@@ -425,11 +452,7 @@ impl PgsParser {
             };
             let is_cropped =
                 crop_x != 0 || crop_y != 0 || crop_w != obj.width || crop_h != obj.height;
-
-            let rgba_len = match pixel_count.checked_mul(4) {
-                Some(rgba_len) => rgba_len,
-                None => continue,
-            };
+            let rgba_len = pixel_count * 4;
 
             let cache_key = (obj.source_ds_index, obj.id, obj.version);
             let rgba = if let Some(decoded) = indexed_cache
@@ -475,21 +498,14 @@ impl PgsParser {
                         rgba
                     };
 
-                    if *indexed_cache_bytes + pixel_count > MAX_INDEXED_CACHE_BYTES {
-                        indexed_cache.clear();
-                        *indexed_cache_bytes = 0;
-                    }
-                    if pixel_count <= MAX_INDEXED_CACHE_BYTES {
-                        *indexed_cache_bytes += pixel_count;
-                        indexed_cache.insert(
-                            cache_key,
-                            DecodedBitmap {
-                                indexed,
-                                width: obj.width,
-                                height: obj.height,
-                            },
-                        );
-                    }
+                    Self::cache_indexed_bitmap(
+                        indexed_cache,
+                        indexed_cache_bytes,
+                        cache_key,
+                        indexed,
+                        obj.width,
+                        obj.height,
+                    );
                     rgba
                 } else if is_cropped {
                     decode_rle_cropped_to_rgba(
@@ -541,43 +557,14 @@ impl PgsParser {
     /// `CompositionObject` cropping (`crop_x/y/width/height`), and omits fully
     /// transparent compositions cleanly.
     pub fn render_cropped_at_index(&mut self, index: usize) -> Option<SubtitleFrame> {
-        self.last_render_issue = None;
-
-        if index >= self.display_sets.len() {
-            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
-            return None;
-        }
-
-        let boundary_index = self.find_boundary_index(index);
-        self.ensure_context_for_index(boundary_index, index);
+        let (pal_ds_index, pal_index) = self.prepare_render(index)?;
 
         let display_sets = &self.display_sets;
         let owned_buffer = &self.owned_buffer;
-
-        let ds = &display_sets[index];
-        let Some(composition) = ds.composition.as_ref() else {
-            self.last_render_issue = Some("MISSING_COMPOSITION".to_string());
-            return None;
-        };
-
-        if composition.composition_objects.is_empty() {
-            self.last_render_issue = Some("EMPTY_CUE".to_string());
-            return None;
-        }
-
+        let composition = display_sets[index].composition.as_ref()?;
         let width = composition.width;
         let height = composition.height;
-
-        let Some(context) = self.cached_context.as_ref() else {
-            self.last_render_issue = Some("RENDER_CONTEXT_UNAVAILABLE".to_string());
-            return None;
-        };
-
-        let Some((pal_ds_index, pal_index)) = context.palettes[composition.palette_id as usize]
-        else {
-            self.last_render_issue = Some("MISSING_PALETTE".to_string());
-            return None;
-        };
+        let context = self.cached_context.as_ref()?;
         let palette = &display_sets[pal_ds_index].palettes[pal_index];
 
         let opaque_table = palette_alpha_nonzero_table(&palette.rgba);
@@ -705,27 +692,12 @@ impl PgsParser {
         &mut self,
         index: usize,
     ) -> Option<Vec<crate::encode::EncodeRegion>> {
-        self.last_render_issue = None;
-
-        if index >= self.display_sets.len() {
-            self.last_render_issue = Some("INDEX_OUT_OF_RANGE".to_string());
-            return None;
-        }
-
-        let boundary_index = self.find_boundary_index(index);
-        self.ensure_context_for_index(boundary_index, index);
+        let (pal_ds_index, pal_index) = self.prepare_render(index)?;
 
         let display_sets = &self.display_sets;
         let owned_buffer = &self.owned_buffer;
-
-        let ds = &display_sets[index];
-        let composition = ds.composition.as_ref()?;
-        if composition.composition_objects.is_empty() {
-            return None;
-        }
-
+        let composition = display_sets[index].composition.as_ref()?;
         let context = self.cached_context.as_ref()?;
-        let (pal_ds_index, pal_index) = context.palettes[composition.palette_id as usize]?;
         let palette = &display_sets[pal_ds_index].palettes[pal_index];
 
         let palette_rgba: Vec<[u8; 4]> = palette.rgba.iter().map(|&c| c.to_le_bytes()).collect();
@@ -783,19 +755,14 @@ impl PgsParser {
 
                 let should_cache = composition.is_palette_update_only()
                     || Self::is_object_reused_in_epoch(display_sets, index, comp_obj.object_id);
-                if should_cache && pixel_count <= MAX_INDEXED_CACHE_BYTES {
-                    if *indexed_cache_bytes + pixel_count > MAX_INDEXED_CACHE_BYTES {
-                        indexed_cache.clear();
-                        *indexed_cache_bytes = 0;
-                    }
-                    *indexed_cache_bytes += pixel_count;
-                    indexed_cache.insert(
+                if should_cache {
+                    Self::cache_indexed_bitmap(
+                        indexed_cache,
+                        indexed_cache_bytes,
                         cache_key,
-                        DecodedBitmap {
-                            indexed: indexed.clone(),
-                            width: obj.width,
-                            height: obj.height,
-                        },
+                        indexed.clone(),
+                        obj.width,
+                        obj.height,
                     );
                 }
                 if is_cropped {
@@ -812,9 +779,6 @@ impl PgsParser {
                 }
             };
 
-            if crop_w == 0 || crop_h == 0 || indices.is_empty() {
-                continue;
-            }
             out.push(crate::encode::EncodeRegion::from_indexed(
                 comp_obj.x,
                 comp_obj.y,
@@ -918,46 +882,37 @@ impl PgsParser {
         false
     }
 
-    fn ensure_context_for_index(&mut self, boundary_index: usize, target_index: usize) {
+    fn ensure_context_for_index(
+        &mut self,
+        boundary_index: usize,
+        target_index: usize,
+    ) -> &RenderContext {
         let boundary_changed = self.last_boundary_index != Some(boundary_index);
-        let needs_rebuild = boundary_changed
-            || self.cached_context.is_none()
-            || self
-                .cached_context_index
-                .is_none_or(|cached_index| target_index < cached_index);
-
-        if needs_rebuild {
-            if boundary_changed {
-                self.clear_indexed_cache();
-                self.last_boundary_index = Some(boundary_index);
+        let context = match (
+            boundary_changed,
+            self.cached_context_index,
+            self.cached_context.take(),
+        ) {
+            (false, Some(cached_index), Some(mut context)) if target_index >= cached_index => {
+                if target_index > cached_index {
+                    self.apply_display_sets(&mut context, cached_index + 1, target_index);
+                    self.cached_context_index = Some(target_index);
+                }
+                context
             }
-
-            let mut context = self
-                .cached_context
-                .take()
-                .unwrap_or_else(RenderContext::new);
-            context.clear();
-            self.apply_display_sets(&mut context, boundary_index, target_index);
-            self.cached_context = Some(context);
-            self.cached_context_index = Some(target_index);
-            return;
-        }
-
-        let Some(cached_index) = self.cached_context_index else {
-            return;
+            (_, _, existing) => {
+                if boundary_changed {
+                    self.clear_indexed_cache();
+                    self.last_boundary_index = Some(boundary_index);
+                }
+                let mut context = existing.unwrap_or_else(RenderContext::new);
+                context.clear();
+                self.apply_display_sets(&mut context, boundary_index, target_index);
+                self.cached_context_index = Some(target_index);
+                context
+            }
         };
-
-        if cached_index >= target_index {
-            return;
-        }
-
-        let mut context = self
-            .cached_context
-            .take()
-            .unwrap_or_else(RenderContext::new);
-        self.apply_display_sets(&mut context, cached_index + 1, target_index);
-        self.cached_context = Some(context);
-        self.cached_context_index = Some(target_index);
+        self.cached_context.insert(context)
     }
 
     #[inline]
@@ -1195,11 +1150,6 @@ impl PendingObject {
     fn is_complete(&self) -> bool {
         self.data.len() == self.payload_size
     }
-
-    #[cfg(test)]
-    fn received(&self) -> usize {
-        self.data.len()
-    }
 }
 
 /// A single subtitle composition element.
@@ -1259,6 +1209,43 @@ impl SubtitleFrame {
 }
 
 #[cfg(test)]
+pub(crate) fn write_pgs_segment(out: &mut Vec<u8>, pts: u32, seg_type: u8, payload: &[u8]) {
+    out.extend_from_slice(&0x5047u16.to_be_bytes());
+    out.extend_from_slice(&pts.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.push(seg_type);
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+#[cfg(test)]
+pub(crate) fn build_pcs_payload(
+    w: u16,
+    h: u16,
+    state: u8,
+    palette_update: u8,
+    obj_id: u16,
+    x: u16,
+    y: u16,
+) -> Vec<u8> {
+    let mut p = Vec::with_capacity(19);
+    p.extend_from_slice(&w.to_be_bytes());
+    p.extend_from_slice(&h.to_be_bytes());
+    p.push(0x10);
+    p.extend_from_slice(&0u16.to_be_bytes());
+    p.push(state);
+    p.push(palette_update);
+    p.push(0);
+    p.push(1);
+    p.extend_from_slice(&obj_id.to_be_bytes());
+    p.push(0);
+    p.push(0);
+    p.extend_from_slice(&x.to_be_bytes());
+    p.extend_from_slice(&y.to_be_bytes());
+    p
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::pgs::{
@@ -1295,7 +1282,6 @@ mod tests {
         let mut parser = PgsParser::new();
         parser.push_display_set(IndexedDisplaySet {
             pts: 0,
-            dts: 0,
             composition: Some(PresentationCompositionSegment {
                 width: 1920,
                 height: 1080,
@@ -1325,12 +1311,11 @@ mod tests {
                 id: 1,
                 version: 0,
                 sequence_flag: 0xC0,
-                data_length: 1,
+                data_length: 4 + 1,
                 width: 5000,
                 height: 5000,
                 data: vec![1],
             })],
-            windows: Vec::new(),
         });
 
         let frame = parser.render_at_index(0).expect("frame should exist");
@@ -1361,7 +1346,6 @@ mod tests {
     ) -> IndexedDisplaySet {
         IndexedDisplaySet {
             pts: 0,
-            dts: 0,
             composition: Some(PresentationCompositionSegment {
                 width: 4096,
                 height: 4096,
@@ -1377,7 +1361,6 @@ mod tests {
             }),
             palettes: vec![PaletteDefinitionSegment::empty()],
             objects,
-            windows: Vec::new(),
         }
     }
 
@@ -1401,7 +1384,7 @@ mod tests {
         let ds1 = display_set_showing(1, vec![empty.clone(), empty]);
         context.apply_display_set(1, &ds1, &[]);
         assert!(!context.objects.contains_key(&1));
-        assert_eq!(context.object_parts[&1].received(), 1);
+        assert_eq!(context.object_parts[&1].data.len(), 1);
 
         let last = object_segment(1, 0x40, 0, vec![2, 3]);
         let ds2 = display_set_showing(1, vec![last]);
@@ -1484,37 +1467,10 @@ mod tests {
         }
     }
 
-    fn write_pgs_seg(out: &mut Vec<u8>, pts: u32, seg_type: u8, payload: &[u8]) {
-        out.extend_from_slice(&0x5047u16.to_be_bytes());
-        out.extend_from_slice(&pts.to_be_bytes());
-        out.extend_from_slice(&0u32.to_be_bytes());
-        out.push(seg_type);
-        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        out.extend_from_slice(payload);
-    }
-
     fn build_end_only_display_set(pts: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
-        write_pgs_seg(&mut bytes, pts, 0x80, &[]);
+        write_pgs_segment(&mut bytes, pts, 0x80, &[]);
         bytes
-    }
-
-    fn build_pcs_payload(w: u16, h: u16, state: u8, palette_update: u8, obj_id: u16) -> Vec<u8> {
-        let mut p = Vec::new();
-        p.extend_from_slice(&w.to_be_bytes());
-        p.extend_from_slice(&h.to_be_bytes());
-        p.push(0x10);
-        p.extend_from_slice(&0u16.to_be_bytes());
-        p.push(state);
-        p.push(palette_update);
-        p.push(0);
-        p.push(1);
-        p.extend_from_slice(&obj_id.to_be_bytes());
-        p.push(0);
-        p.push(0);
-        p.extend_from_slice(&10u16.to_be_bytes());
-        p.extend_from_slice(&20u16.to_be_bytes());
-        p
     }
 
     fn build_pds_payload(alpha: u8) -> Vec<u8> {
@@ -1525,13 +1481,13 @@ mod tests {
 
     fn build_multi_segment_cue(pts: u32, w: u16, h: u16, rle: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        write_pgs_seg(
+        write_pgs_segment(
             &mut out,
             pts,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x80, 0, 1),
+            &build_pcs_payload(1920, 1080, 0x80, 0, 1, 10, 20),
         );
-        write_pgs_seg(&mut out, pts, 0x14, &build_pds_payload(255));
+        write_pgs_segment(&mut out, pts, 0x14, &build_pds_payload(255));
         let total_len = (4 + rle.len()) as u32;
         let split = rle.len() / 2;
         let mut first = Vec::new();
@@ -1544,16 +1500,16 @@ mod tests {
         first.extend_from_slice(&w.to_be_bytes());
         first.extend_from_slice(&h.to_be_bytes());
         first.extend_from_slice(&rle[..split]);
-        write_pgs_seg(&mut out, pts, 0x15, &first);
+        write_pgs_segment(&mut out, pts, 0x15, &first);
 
         let mut last = Vec::new();
         last.extend_from_slice(&1u16.to_be_bytes());
         last.push(0);
         last.push(0x40);
         last.extend_from_slice(&rle[split..]);
-        write_pgs_seg(&mut out, pts, 0x15, &last);
+        write_pgs_segment(&mut out, pts, 0x15, &last);
 
-        write_pgs_seg(&mut out, pts, 0x80, &[]);
+        write_pgs_segment(&mut out, pts, 0x80, &[]);
         out
     }
 
@@ -1693,7 +1649,6 @@ mod tests {
             let rle = encode_pgs_indexed_to_rle(&pixels, w, h);
             let make_ds = || IndexedDisplaySet {
                 pts: 90_000,
-                dts: 0,
                 composition: Some(PresentationCompositionSegment {
                     width: 200,
                     height: 120,
@@ -1728,7 +1683,6 @@ mod tests {
                     height: h as u16,
                     data: rle.clone(),
                 })],
-                windows: Vec::new(),
             };
 
             let mut parser_direct = parser_with(vec![make_ds()]);
@@ -1807,7 +1761,6 @@ mod tests {
 
         let ds = IndexedDisplaySet {
             pts: 90_000,
-            dts: 0,
             composition: Some(PresentationCompositionSegment {
                 width: 200,
                 height: 100,
@@ -1842,7 +1795,6 @@ mod tests {
                 height: h as u16,
                 data: rle,
             })],
-            windows: Vec::new(),
         };
 
         let mut parser = parser_with(vec![ds]);
@@ -1957,13 +1909,13 @@ mod tests {
         let rle = vec![1, 2, 0x00, 0x02, 1, 2, 0x00, 0x02];
         let mut stream = Vec::new();
 
-        write_pgs_seg(
+        write_pgs_segment(
             &mut stream,
             90_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x80, 0, 1),
+            &build_pcs_payload(1920, 1080, 0x80, 0, 1, 10, 20),
         );
-        write_pgs_seg(&mut stream, 90_000, 0x14, &build_pds_payload(50));
+        write_pgs_segment(&mut stream, 90_000, 0x14, &build_pds_payload(50));
         let mut ods = Vec::new();
         ods.extend_from_slice(&1u16.to_be_bytes());
         ods.push(0);
@@ -1975,19 +1927,19 @@ mod tests {
         ods.extend_from_slice(&4u16.to_be_bytes());
         ods.extend_from_slice(&2u16.to_be_bytes());
         ods.extend_from_slice(&rle);
-        write_pgs_seg(&mut stream, 90_000, 0x15, &ods);
-        write_pgs_seg(&mut stream, 90_000, 0x80, &[]);
+        write_pgs_segment(&mut stream, 90_000, 0x15, &ods);
+        write_pgs_segment(&mut stream, 90_000, 0x80, &[]);
 
         for i in 1..=5u8 {
             let pts = 90_000 + (i as u32) * 3750;
-            write_pgs_seg(
+            write_pgs_segment(
                 &mut stream,
                 pts,
                 0x16,
-                &build_pcs_payload(1920, 1080, 0x00, 0x80, 1),
+                &build_pcs_payload(1920, 1080, 0x00, 0x80, 1, 10, 20),
             );
-            write_pgs_seg(&mut stream, pts, 0x14, &build_pds_payload(50 + i * 40));
-            write_pgs_seg(&mut stream, pts, 0x80, &[]);
+            write_pgs_segment(&mut stream, pts, 0x14, &build_pds_payload(50 + i * 40));
+            write_pgs_segment(&mut stream, pts, 0x80, &[]);
         }
 
         let mut parser = PgsParser::new();
@@ -2072,40 +2024,40 @@ mod tests {
         let rle = vec![1, 2, 0x00, 0x02, 2, 1, 0x00, 0x02];
 
         let mut cue0 = Vec::new();
-        write_pgs_seg(
+        write_pgs_segment(
             &mut cue0,
             90_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
+            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1, 10, 20),
         );
-        write_pgs_seg(&mut cue0, 90_000, 0x14, &build_pds_payload(60));
-        write_pgs_seg(
+        write_pgs_segment(&mut cue0, 90_000, 0x14, &build_pds_payload(60));
+        write_pgs_segment(
             &mut cue0,
             90_000,
             0x15,
             &build_single_seg_ods_payload(1, 0, 4, 2, &rle),
         );
-        write_pgs_seg(&mut cue0, 90_000, 0x80, &[]);
+        write_pgs_segment(&mut cue0, 90_000, 0x80, &[]);
 
         let mut cue1 = Vec::new();
-        write_pgs_seg(
+        write_pgs_segment(
             &mut cue1,
             180_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1),
+            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1, 10, 20),
         );
-        write_pgs_seg(&mut cue1, 180_000, 0x14, &build_pds_payload(220));
-        write_pgs_seg(&mut cue1, 180_000, 0x80, &[]);
+        write_pgs_segment(&mut cue1, 180_000, 0x14, &build_pds_payload(220));
+        write_pgs_segment(&mut cue1, 180_000, 0x80, &[]);
 
         let mut cue2 = Vec::new();
-        write_pgs_seg(
+        write_pgs_segment(
             &mut cue2,
             270_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x00, 0x00, 1),
+            &build_pcs_payload(1920, 1080, 0x00, 0x00, 1, 10, 20),
         );
-        write_pgs_seg(&mut cue2, 270_000, 0x14, &build_pds_payload(140));
-        write_pgs_seg(&mut cue2, 270_000, 0x80, &[]);
+        write_pgs_segment(&mut cue2, 270_000, 0x14, &build_pds_payload(140));
+        write_pgs_segment(&mut cue2, 270_000, 0x80, &[]);
 
         let combined = [cue0.as_slice(), cue1.as_slice(), cue2.as_slice()].concat();
         let mut batch = PgsParser::new();
@@ -2152,13 +2104,13 @@ mod tests {
         let rle = vec![1, 2, 1, 2, 2, 1, 2, 1];
 
         let mut cue_3part = Vec::new();
-        write_pgs_seg(
+        write_pgs_segment(
             &mut cue_3part,
             90_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x80, 0, 1),
+            &build_pcs_payload(1920, 1080, 0x80, 0, 1, 10, 20),
         );
-        write_pgs_seg(&mut cue_3part, 90_000, 0x14, &build_pds_payload(255));
+        write_pgs_segment(&mut cue_3part, 90_000, 0x14, &build_pds_payload(255));
         let total_len = (4 + rle.len()) as u32;
         let mut frag1 = Vec::new();
         frag1.extend_from_slice(&1u16.to_be_bytes());
@@ -2170,38 +2122,38 @@ mod tests {
         frag1.extend_from_slice(&4u16.to_be_bytes());
         frag1.extend_from_slice(&2u16.to_be_bytes());
         frag1.extend_from_slice(&rle[0..3]);
-        write_pgs_seg(&mut cue_3part, 90_000, 0x15, &frag1);
+        write_pgs_segment(&mut cue_3part, 90_000, 0x15, &frag1);
 
         let mut frag2 = Vec::new();
         frag2.extend_from_slice(&1u16.to_be_bytes());
         frag2.push(0);
         frag2.push(0x00);
         frag2.extend_from_slice(&rle[3..6]);
-        write_pgs_seg(&mut cue_3part, 90_000, 0x15, &frag2);
+        write_pgs_segment(&mut cue_3part, 90_000, 0x15, &frag2);
 
         let mut frag3 = Vec::new();
         frag3.extend_from_slice(&1u16.to_be_bytes());
         frag3.push(0);
         frag3.push(0x40);
         frag3.extend_from_slice(&rle[6..8]);
-        write_pgs_seg(&mut cue_3part, 90_000, 0x15, &frag3);
-        write_pgs_seg(&mut cue_3part, 90_000, 0x80, &[]);
+        write_pgs_segment(&mut cue_3part, 90_000, 0x15, &frag3);
+        write_pgs_segment(&mut cue_3part, 90_000, 0x80, &[]);
 
         let mut cue_single = Vec::new();
-        write_pgs_seg(
+        write_pgs_segment(
             &mut cue_single,
             180_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x80, 0, 1),
+            &build_pcs_payload(1920, 1080, 0x80, 0, 1, 10, 20),
         );
-        write_pgs_seg(&mut cue_single, 180_000, 0x14, &build_pds_payload(180));
-        write_pgs_seg(
+        write_pgs_segment(&mut cue_single, 180_000, 0x14, &build_pds_payload(180));
+        write_pgs_segment(
             &mut cue_single,
             180_000,
             0x15,
             &build_single_seg_ods_payload(1, 0, 4, 2, &rle),
         );
-        write_pgs_seg(&mut cue_single, 180_000, 0x80, &[]);
+        write_pgs_segment(&mut cue_single, 180_000, 0x80, &[]);
 
         let mut with_trunc = cue_3part.clone();
         with_trunc.extend_from_slice(&cue_single[..20]);
@@ -2237,68 +2189,68 @@ mod tests {
         let rle_c = vec![1, 2, 1, 2, 1, 2, 1, 2];
 
         let mut stream = Vec::new();
-        write_pgs_seg(
+        write_pgs_segment(
             &mut stream,
             90_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
+            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1, 10, 20),
         );
-        write_pgs_seg(&mut stream, 90_000, 0x14, &build_pds_payload(255));
-        write_pgs_seg(
+        write_pgs_segment(&mut stream, 90_000, 0x14, &build_pds_payload(255));
+        write_pgs_segment(
             &mut stream,
             90_000,
             0x15,
             &build_single_seg_ods_payload(1, 0, 4, 2, &rle_a),
         );
-        write_pgs_seg(&mut stream, 90_000, 0x80, &[]);
+        write_pgs_segment(&mut stream, 90_000, 0x80, &[]);
 
-        write_pgs_seg(
+        write_pgs_segment(
             &mut stream,
             120_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1),
+            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1, 10, 20),
         );
-        write_pgs_seg(&mut stream, 120_000, 0x14, &build_pds_payload(200));
-        write_pgs_seg(&mut stream, 120_000, 0x80, &[]);
+        write_pgs_segment(&mut stream, 120_000, 0x14, &build_pds_payload(200));
+        write_pgs_segment(&mut stream, 120_000, 0x80, &[]);
 
-        write_pgs_seg(
+        write_pgs_segment(
             &mut stream,
             150_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x00, 0x00, 1),
+            &build_pcs_payload(1920, 1080, 0x00, 0x00, 1, 10, 20),
         );
-        write_pgs_seg(&mut stream, 150_000, 0x14, &build_pds_payload(255));
-        write_pgs_seg(
+        write_pgs_segment(&mut stream, 150_000, 0x14, &build_pds_payload(255));
+        write_pgs_segment(
             &mut stream,
             150_000,
             0x15,
             &build_single_seg_ods_payload(1, 0, 6, 3, &rle_b),
         );
-        write_pgs_seg(&mut stream, 150_000, 0x80, &[]);
+        write_pgs_segment(&mut stream, 150_000, 0x80, &[]);
 
-        write_pgs_seg(
+        write_pgs_segment(
             &mut stream,
             180_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1),
+            &build_pcs_payload(1920, 1080, 0x00, 0x80, 1, 10, 20),
         );
-        write_pgs_seg(&mut stream, 180_000, 0x14, &build_pds_payload(150));
-        write_pgs_seg(&mut stream, 180_000, 0x80, &[]);
+        write_pgs_segment(&mut stream, 180_000, 0x14, &build_pds_payload(150));
+        write_pgs_segment(&mut stream, 180_000, 0x80, &[]);
 
-        write_pgs_seg(
+        write_pgs_segment(
             &mut stream,
             270_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
+            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1, 10, 20),
         );
-        write_pgs_seg(&mut stream, 270_000, 0x14, &build_pds_payload(255));
-        write_pgs_seg(
+        write_pgs_segment(&mut stream, 270_000, 0x14, &build_pds_payload(255));
+        write_pgs_segment(
             &mut stream,
             270_000,
             0x15,
             &build_single_seg_ods_payload(1, 1, 4, 2, &rle_c),
         );
-        write_pgs_seg(&mut stream, 270_000, 0x80, &[]);
+        write_pgs_segment(&mut stream, 270_000, 0x80, &[]);
 
         let mut refs = Vec::new();
         for i in 0..5 {
@@ -2325,13 +2277,13 @@ mod tests {
     #[test]
     fn single_display_set_incomplete_first_then_valid_complete_ods_renders_complete() {
         let mut stream = Vec::new();
-        write_pgs_seg(
+        write_pgs_segment(
             &mut stream,
             90_000,
             0x16,
-            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1),
+            &build_pcs_payload(1920, 1080, 0x80, 0x00, 1, 10, 20),
         );
-        write_pgs_seg(&mut stream, 90_000, 0x14, &build_pds_payload(255));
+        write_pgs_segment(&mut stream, 90_000, 0x14, &build_pds_payload(255));
         let mut incomplete = Vec::new();
         incomplete.extend_from_slice(&1u16.to_be_bytes());
         incomplete.push(0);
@@ -2340,14 +2292,14 @@ mod tests {
         incomplete.extend_from_slice(&4u16.to_be_bytes());
         incomplete.extend_from_slice(&2u16.to_be_bytes());
         incomplete.extend_from_slice(&[1, 1]);
-        write_pgs_seg(&mut stream, 90_000, 0x15, &incomplete);
-        write_pgs_seg(
+        write_pgs_segment(&mut stream, 90_000, 0x15, &incomplete);
+        write_pgs_segment(
             &mut stream,
             90_000,
             0x15,
             &build_single_seg_ods_payload(1, 1, 4, 2, &[1; 8]),
         );
-        write_pgs_seg(&mut stream, 90_000, 0x80, &[]);
+        write_pgs_segment(&mut stream, 90_000, 0x80, &[]);
 
         let mut parser = PgsParser::new();
         assert_eq!(parser.parse(&stream), 1);

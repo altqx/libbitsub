@@ -1,40 +1,50 @@
 import { describe, expect, test } from 'bun:test'
 
+import { renderFrameData } from '../frame-export'
+import type { SubtitleCompositionData, SubtitleData } from '../types'
 import { ensureImageDataPolyfill } from './imagedata-polyfill'
-import { buildSolidCompositionFixture } from './fixtures'
-import { renderSoftwareGolden } from './backends'
-import { assertPixelsMatch, fingerprintRgba, samplePixel } from './pixels'
-import type { SubtitleData } from '../types'
+import { assertPixelsMatch, fingerprintRgba, samplePixel, type RgbaPixels } from './pixels'
 
 ensureImageDataPolyfill()
 
-function asSubtitleData(fixture: ReturnType<typeof buildSolidCompositionFixture>): SubtitleData {
+function solidComposition(
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+  rgba: [number, number, number, number]
+): SubtitleCompositionData {
+  const data = new Uint8ClampedArray(width * height * 4)
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = rgba[0]
+    data[i + 1] = rgba[1]
+    data[i + 2] = rgba[2]
+    data[i + 3] = rgba[3]
+  }
   return {
-    width: fixture.width,
-    height: fixture.height,
-    compositionData: fixture.compositionData.map((comp) => ({
-      x: comp.x,
-      y: comp.y,
-      pixelData: new ImageData(comp.pixelData.data, comp.pixelData.width, comp.pixelData.height)
-    }))
+    x,
+    y,
+    pixelData: new ImageData(data, width, height)
   }
 }
 
-describe('pixel-level golden images (software / Canvas2D path)', () => {
-  test('solid red composition matches golden fingerprint and samples', () => {
-    const frame = asSubtitleData(
-      buildSolidCompositionFixture({
-        screenWidth: 32,
-        screenHeight: 16,
-        width: 8,
-        height: 4,
-        x: 4,
-        y: 2,
-        rgba: [255, 0, 0, 255]
-      })
-    )
+function renderScreen(frame: SubtitleData): RgbaPixels {
+  const rendered = renderFrameData(frame, { crop: 'screen' })
+  if (!rendered) {
+    throw new Error('Expected screen-cropped renderFrameData to return pixels')
+  }
+  return rendered.imageData
+}
 
-    const { pixels } = renderSoftwareGolden(frame)
+describe('pixel-level golden images (software compositor)', () => {
+  test('solid red composition matches golden fingerprint and samples', () => {
+    const frame: SubtitleData = {
+      width: 32,
+      height: 16,
+      compositionData: [solidComposition(8, 4, 4, 2, [255, 0, 0, 255])]
+    }
+
+    const pixels = renderScreen(frame)
     expect(pixels.width).toBe(32)
     expect(pixels.height).toBe(16)
 
@@ -45,24 +55,35 @@ describe('pixel-level golden images (software / Canvas2D path)', () => {
     expect(fingerprintRgba(pixels.data)).toBe('35408985')
   })
 
-  test('semi-transparent composition blends predictably', () => {
-    const frame = asSubtitleData(
-      buildSolidCompositionFixture({
-        screenWidth: 8,
-        screenHeight: 4,
-        width: 8,
-        height: 4,
-        x: 0,
-        y: 0,
-        rgba: [0, 0, 255, 128]
-      })
-    )
+  test('overlapping semi-transparent compositions blend source-over', () => {
+    const frame: SubtitleData = {
+      width: 10,
+      height: 4,
+      compositionData: [
+        solidComposition(6, 4, 0, 0, [255, 0, 0, 128]),
+        solidComposition(6, 4, 2, 0, [0, 0, 255, 128])
+      ]
+    }
 
-    const first = renderSoftwareGolden(frame).pixels
-    const second = renderSoftwareGolden(frame).pixels
-    assertPixelsMatch(first, second, { label: 'software deterministic' })
-    expect(samplePixel(first, 0, 0)[2]).toBe(255)
-    expect(samplePixel(first, 0, 0)[3]).toBe(128)
+    const pixels = renderScreen(frame)
+    const expected = new Uint8ClampedArray(10 * 4 * 4)
+    for (let y = 0; y < 4; y += 1) {
+      for (let x = 0; x < 10; x += 1) {
+        const i = (y * 10 + x) * 4
+        const rgba: [number, number, number, number] =
+          x < 2 ? [255, 0, 0, 128] : x < 6 ? [85, 0, 170, 192] : x < 8 ? [0, 0, 255, 128] : [0, 0, 0, 0]
+        expected[i] = rgba[0]
+        expected[i + 1] = rgba[1]
+        expected[i + 2] = rgba[2]
+        expected[i + 3] = rgba[3]
+      }
+    }
+
+    assertPixelsMatch(pixels, { data: expected, width: 10, height: 4 }, { label: 'overlapping source-over blend' })
+    expect(samplePixel(pixels, 0, 0)).toEqual([255, 0, 0, 128])
+    expect(samplePixel(pixels, 3, 2)).toEqual([85, 0, 170, 192])
+    expect(samplePixel(pixels, 7, 1)).toEqual([0, 0, 255, 128])
+    expect(samplePixel(pixels, 9, 3)).toEqual([0, 0, 0, 0])
   })
 
   test('empty composition yields fully transparent screen crop', () => {
@@ -71,7 +92,7 @@ describe('pixel-level golden images (software / Canvas2D path)', () => {
       height: 8,
       compositionData: []
     }
-    const { pixels } = renderSoftwareGolden(frame)
+    const pixels = renderScreen(frame)
     expect(pixels.width).toBe(16)
     expect(pixels.height).toBe(8)
     for (let i = 0; i < pixels.data.length; i += 1) {

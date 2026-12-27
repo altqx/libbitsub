@@ -33,9 +33,6 @@ console_error_panic_hook = { version = "0.1.7", optional = true }
 dlmalloc = { version = "0.2.14", features = ["global"] }
 libbitsub-core = { version = "2.0.0", path = "crates/core", default-features = false }
 
-[dev-dependencies]
-wasm-bindgen-test = "0.3.72"
-
 [profile.release]
 opt-level = 3
 lto = true

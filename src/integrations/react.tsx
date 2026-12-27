@@ -26,7 +26,7 @@
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactElement, type RefObject } from 'react'
 import { attachBitSub, type AttachBitSubOptions, type BitSubController, type BitSubSourceOptions } from './shared'
-import type { SubtitleDisplaySettings, SubtitleDiagnosticWarning, SubtitleRendererEvent } from '../wrapper'
+import type { SubtitleDisplaySettings } from '../wrapper'
 
 /** Subtitle source fields accepted by the React bindings. */
 export type BitSubReactSource = BitSubSourceOptions
@@ -133,22 +133,6 @@ export function useBitSub(
   const optionsRef = useRef<UseBitSubOptions | null>(options)
   optionsRef.current = options
 
-  const onEventRef = useRef<((event: SubtitleRendererEvent) => void) | undefined>(undefined)
-  const onWarningRef = useRef<((warning: SubtitleDiagnosticWarning) => void) | undefined>(undefined)
-  const onErrorRef = useRef<((error: Error) => void) | undefined>(undefined)
-  const onLoadingRef = useRef<(() => void) | undefined>(undefined)
-  const onLoadedRef = useRef<(() => void) | undefined>(undefined)
-  const onWebGPUFallbackRef = useRef<(() => void) | undefined>(undefined)
-  const onWebGL2FallbackRef = useRef<(() => void) | undefined>(undefined)
-
-  onEventRef.current = options?.onEvent
-  onWarningRef.current = options?.onWarning
-  onErrorRef.current = options?.onError
-  onLoadingRef.current = options?.onLoading
-  onLoadedRef.current = options?.onLoaded
-  onWebGPUFallbackRef.current = options?.onWebGPUFallback
-  onWebGL2FallbackRef.current = options?.onWebGL2Fallback
-
   const controlledPropsRef = useRef<ControlledRuntimeProps>(snapshotControlledProps())
 
   const hasOptions = options !== null
@@ -193,36 +177,23 @@ export function useBitSub(
     const video = videoRef.current
     const currentOptions = optionsRef.current
     if (!video || !currentOptions || !enabled) {
-      controllerRef.current?.dispose()
-      controllerRef.current = null
-      setController(null)
       return
     }
 
-    const {
-      enabled: _enabled,
-      onEvent: _onEvent,
-      onWarning: _onWarning,
-      onError: _onError,
-      onLoading: _onLoading,
-      onLoaded: _onLoaded,
-      onWebGPUFallback: _onWebGPUFallback,
-      onWebGL2Fallback: _onWebGL2Fallback,
-      ...source
-    } = currentOptions
+    const { enabled: _enabled, ...source } = currentOptions
 
     const attachOptions: AttachBitSubOptions = {
       ...source,
-      onEvent: (event) => onEventRef.current?.(event),
-      onWarning: (warning) => onWarningRef.current?.(warning),
+      onEvent: (event) => optionsRef.current?.onEvent?.(event),
+      onWarning: (warning) => optionsRef.current?.onWarning?.(warning),
       onError: (err) => {
         setError(err)
-        onErrorRef.current?.(err)
+        optionsRef.current?.onError?.(err)
       },
-      onLoading: () => onLoadingRef.current?.(),
-      onLoaded: () => onLoadedRef.current?.(),
-      onWebGPUFallback: () => onWebGPUFallbackRef.current?.(),
-      onWebGL2Fallback: () => onWebGL2FallbackRef.current?.()
+      onLoading: () => optionsRef.current?.onLoading?.(),
+      onLoaded: () => optionsRef.current?.onLoaded?.(),
+      onWebGPUFallback: () => optionsRef.current?.onWebGPUFallback?.(),
+      onWebGL2Fallback: () => optionsRef.current?.onWebGL2Fallback?.()
     }
 
     try {
@@ -240,7 +211,7 @@ export function useBitSub(
     } catch (err) {
       const resolved = err instanceof Error ? err : new Error(String(err))
       setError(resolved)
-      onErrorRef.current?.(resolved)
+      optionsRef.current?.onError?.(resolved)
       controllerRef.current = null
       setController(null)
     }

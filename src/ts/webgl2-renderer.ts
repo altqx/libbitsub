@@ -158,7 +158,6 @@ export class WebGL2Renderer {
   private _onContextRestored: (() => void) | null = null
 
   private _canvas: HTMLCanvasElement | null = null
-  private _initialized = false
   private _width = 0
   private _height = 0
 
@@ -331,9 +330,6 @@ export class WebGL2Renderer {
       canvas.addEventListener('webglcontextlost', this._onContextLost)
       canvas.addEventListener('webglcontextrestored', this._onContextRestored)
     }
-
-    this._initialized = true
-    console.log('[libbitsub] WebGL2 renderer initialized')
   }
 
   private _compileShader(type: GLenum, src: string): WebGLShader {
@@ -546,16 +542,11 @@ export class WebGL2Renderer {
     return { data, width, height }
   }
 
-  get initialized(): boolean {
-    return this._initialized
-  }
-
   destroy(): void {
     this._detachContextListeners()
     this._releaseGLResources()
     this.gl = null
     this._canvas = null
-    this._initialized = false
     this._contextLost = false
     this._width = 0
     this._height = 0

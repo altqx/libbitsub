@@ -2,53 +2,33 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import React from 'react'
 
 import { useBitSub, type UseBitSubOptions } from '../integrations/react'
-import { renderFrameData } from './frame-export'
+import { ensureImageDataPolyfill } from './compatibility/imagedata-polyfill'
 import { PgsRenderer } from './renderers'
+import { createMockVideo, installRendererDomHarness, saveGlobals } from './test-harness'
 import type { SubtitleCompositionData, SubtitleData } from './types'
 import { trimTransparentImageData } from './utils'
 import { initWasm } from './wasm'
 import { WebGL2Renderer } from './webgl2-renderer'
 import { WebGPURenderer } from './webgpu-renderer'
 
-class TestImageData {
-  data: Uint8ClampedArray
-  width: number
-  height: number
-  constructor(dataOrWidth: Uint8ClampedArray | number, widthOrHeight: number, height?: number) {
-    if (typeof dataOrWidth === 'number') {
-      this.width = dataOrWidth
-      this.height = widthOrHeight
-      this.data = new Uint8ClampedArray(this.width * this.height * 4)
-    } else {
-      this.data = dataOrWidth
-      this.width = widthOrHeight
-      this.height = height ?? dataOrWidth.length / (widthOrHeight * 4)
-    }
-  }
-}
-
-const savedGlobals = {
-  ImageData: globalThis.ImageData,
-  window: globalThis.window,
-  document: globalThis.document,
-  navigator: globalThis.navigator,
-  ResizeObserver: globalThis.ResizeObserver,
-  requestAnimationFrame: globalThis.requestAnimationFrame,
-  cancelAnimationFrame: globalThis.cancelAnimationFrame,
-  Worker: globalThis.Worker,
-  fetch: globalThis.fetch,
-  GPUBufferUsage: (globalThis as any).GPUBufferUsage,
-  GPUTextureUsage: (globalThis as any).GPUTextureUsage,
-  GPUShaderStage: (globalThis as any).GPUShaderStage
-}
+const restoreGlobals = saveGlobals([
+  'ImageData',
+  'window',
+  'document',
+  'navigator',
+  'ResizeObserver',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'Worker',
+  'fetch',
+  'GPUBufferUsage',
+  'GPUTextureUsage',
+  'GPUShaderStage'
+])
 
 afterEach(() => {
-  Object.assign(globalThis, savedGlobals)
+  restoreGlobals()
 })
-
-function installImageData() {
-  ;(globalThis as any).ImageData = TestImageData
-}
 
 function refTrim(pixels: Uint8ClampedArray, width: number, height: number) {
   let minX = width
@@ -78,7 +58,7 @@ function refTrim(pixels: Uint8ClampedArray, width: number, height: number) {
 
 describe('trimTransparentImageData', () => {
   test('matches reference bit-for-bit across tight, padded, single-pixel, full-width, dirty-RGB, and unaligned buffers', () => {
-    installImageData()
+    ensureImageDataPolyfill()
 
     const dirtyEmpty = new Uint8ClampedArray(16 * 8 * 4)
     for (let i = 0; i < dirtyEmpty.length; i += 4) {
@@ -174,17 +154,26 @@ describe('trimTransparentImageData', () => {
 })
 
 describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
+  interface MockWebGL2Context {
+    [key: string]: unknown
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL?: number
+    MAX_TEXTURE_SIZE?: number
+    pixelStorei?: (pname: number, val: boolean | number) => void
+    getParameter?: (p: number) => number
+    isContextLost?: () => boolean
+  }
+
   function makeMockGl(withUnpackPremul = true) {
     const uniforms: Record<string, number[]> = {}
     const stats = {
       createTexture: 0,
       deleteTexture: 0,
       texImage2DCalls: [] as Array<{ w: number; h: number }>,
-      texSubImage2DCalls: [] as Array<{ w: number; h: number; data: any }>,
+      texSubImage2DCalls: [] as Array<{ w: number; h: number; data: Uint8Array | ImageData }>,
       viewportCalls: 0,
       unpackPremulSet: false
     }
-    const gl: any = {
+    const gl: MockWebGL2Context = {
       VERTEX_SHADER: 1,
       FRAGMENT_SHADER: 2,
       LINK_STATUS: 3,
@@ -216,7 +205,7 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
       deleteShader() {},
       getProgramParameter: () => true,
       useProgram() {},
-      getUniformLocation: (_p: any, name: string) => name,
+      getUniformLocation: (_p: unknown, name: string) => name,
       createVertexArray: () => ({}),
       bindVertexArray() {},
       uniform1i() {},
@@ -261,14 +250,14 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
         h: number,
         _f: number,
         _ty: number,
-        src: any
+        src: Uint8Array | ImageData
       ) {
         stats.texSubImage2DCalls.push({ w, h, data: src })
       }
     }
     if (withUnpackPremul) {
       gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL = 0x9241
-      gl.pixelStorei = (pname: number, val: any) => {
+      gl.pixelStorei = (pname: number, val: boolean | number) => {
         if (pname === 0x9241 && val === true) stats.unpackPremulSet = true
       }
     }
@@ -283,11 +272,11 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
       data[i + 2] = rgba[2]
       data[i + 3] = rgba[3]
     }
-    return { pixelData: new TestImageData(data, w, h) as unknown as ImageData, x: 10, y: 20 }
+    return { pixelData: new ImageData(data, w, h), x: 10, y: 20 }
   }
 
   test('pools textures across size changes and 2<->1 oscillations, sets exact UV clamp bounds, and guards updateSize', async () => {
-    installImageData()
+    ensureImageDataPolyfill()
     const { gl, stats, uniforms } = makeMockGl(true)
     let w = 0
     let h = 0
@@ -347,7 +336,7 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
   })
 
   test('fallback integer premultiplication matches Math.round(c * a / 255) accurately', async () => {
-    installImageData()
+    ensureImageDataPolyfill()
     const { gl, stats } = makeMockGl(false)
     const canvas = { width: 16, height: 16, getContext: () => gl } as unknown as HTMLCanvasElement
     const renderer = new WebGL2Renderer()
@@ -366,16 +355,7 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
       }
     }
 
-    renderer.render(
-      [{ pixelData: new TestImageData(data, 256, 16) as unknown as ImageData, x: 0, y: 0 }],
-      256,
-      16,
-      1,
-      1,
-      0,
-      0,
-      1
-    )
+    renderer.render([{ pixelData: new ImageData(data, 256, 16), x: 0, y: 0 }], 256, 16, 1, 1, 0, 0, 1)
     const uploaded = stats.texSubImage2DCalls[0].data as Uint8Array
     for (let i = 0; i < data.length; i += 4) {
       const a = data[i + 3]
@@ -388,22 +368,23 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
   })
 
   test('handles 1x1 and exact-fit (capW === width) UV bounds, MAX_TEXTURE_SIZE cap, and context lost/restored', async () => {
-    installImageData()
+    ensureImageDataPolyfill()
     const { gl, stats, uniforms } = makeMockGl(true)
     let lost = false
     gl.MAX_TEXTURE_SIZE = 0x0d33
     gl.getParameter = (p: number) => (p === 0x0d33 ? 2048 : 0)
     gl.isContextLost = () => lost
 
-    const listeners = new Map<string, (e?: any) => void>()
+    type CanvasEventListener = (e?: { preventDefault(): void }) => void
+    const listeners = new Map<string, CanvasEventListener>()
     const canvas = {
       width: 64,
       height: 64,
       getContext: () => gl,
-      addEventListener(type: string, fn: (e?: any) => void) {
+      addEventListener(type: string, fn: CanvasEventListener) {
         listeners.set(type, fn)
       },
-      removeEventListener(type: string, fn: (e?: any) => void) {
+      removeEventListener(type: string, fn: CanvasEventListener) {
         if (listeners.get(type) === fn) listeners.delete(type)
       }
     } as unknown as HTMLCanvasElement
@@ -442,38 +423,48 @@ describe('WebGL2Renderer pooling, UV clamping, and no-op updateSize', () => {
 })
 
 describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', () => {
-  test('uses rgba8unorm, pools textures/bindGroups without 64x64 throwaway, and falls back cleanly when copyExternalImageToTexture throws', async () => {
-    installImageData()
-    ;(globalThis as any).GPUBufferUsage = { UNIFORM: 0x40, COPY_DST: 0x08, STORAGE: 0x80, MAP_READ: 0x01 }
-    ;(globalThis as any).GPUTextureUsage = { TEXTURE_BINDING: 0x04, COPY_DST: 0x02, RENDER_ATTACHMENT: 0x10 }
-    ;(globalThis as any).GPUShaderStage = { VERTEX: 0x01, FRAGMENT: 0x02 }
+  function makeMockWebGpu(options: {
+    width: number
+    height: number
+    failExternal?: boolean
+    lostPromise?: Promise<{ reason: string; message: string }>
+  }) {
+    ensureImageDataPolyfill()
+    Object.assign(globalThis, {
+      GPUBufferUsage: { UNIFORM: 0x40, COPY_DST: 0x08, STORAGE: 0x80, MAP_READ: 0x01 },
+      GPUTextureUsage: { TEXTURE_BINDING: 0x04, COPY_DST: 0x02, RENDER_ATTACHMENT: 0x10 },
+      GPUShaderStage: { VERTEX: 0x01, FRAGMENT: 0x02 }
+    })
 
     const createdTextures: Array<{ size: number[]; format: string; usage: number }> = []
     const writtenQuads: Float32Array[] = []
     const writtenTextures: Uint8Array[] = []
-    let createBG = 0
-    let destroyTex = 0
-    let copyExternalCalls = 0
-    let failExternal = true
+    const stats = {
+      createBG: 0,
+      destroyTex: 0,
+      copyExternalCalls: 0,
+      writeTextureCalls: 0
+    }
 
-    const mockDevice: any = {
+    const mockDevice = {
+      ...(options.lostPromise ? { lost: options.lostPromise } : {}),
       createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
       createSampler: () => ({}),
-      createBuffer: (desc: any) => ({ size: desc.size, destroy() {} }),
+      createBuffer: (desc: { size: number }) => ({ size: desc.size, destroy() {} }),
       createBindGroupLayout: () => ({}),
       createPipelineLayout: () => ({}),
       createRenderPipelineAsync: async () => ({}),
-      createTexture: (desc: any) => {
+      createTexture: (desc: { size: number[]; format: string; usage: number }) => {
         createdTextures.push({ size: desc.size, format: desc.format, usage: desc.usage })
         return {
           createView: () => ({}),
           destroy() {
-            destroyTex++
+            stats.destroyTex++
           }
         }
       },
       createBindGroup: () => {
-        createBG++
+        stats.createBG++
         return {}
       },
       createCommandEncoder: () => ({
@@ -481,14 +472,15 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
         finish: () => ({})
       }),
       queue: {
-        writeBuffer(_buf: any, _off: number, data: Float32Array) {
+        writeBuffer(_buf: unknown, _off: number, data: Float32Array) {
           if (data.length === 12) writtenQuads.push(new Float32Array(data))
         },
         copyExternalImageToTexture() {
-          copyExternalCalls++
-          if (failExternal) throw new TypeError('ImageData external copy unsupported')
+          stats.copyExternalCalls++
+          if (options.failExternal) throw new TypeError('ImageData external copy unsupported')
         },
-        writeTexture(_dst: any, data: Uint8Array) {
+        writeTexture(_dst: unknown, data: Uint8Array) {
+          stats.writeTextureCalls++
           writtenTextures.push(new Uint8Array(data))
         },
         submit() {}
@@ -496,21 +488,33 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
       destroy() {}
     }
 
-    ;(globalThis as any).navigator = {
-      gpu: {
-        requestAdapter: async () => ({ requestDevice: async () => mockDevice }),
-        getPreferredCanvasFormat: () => 'bgra8unorm'
+    Object.assign(globalThis, {
+      navigator: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => mockDevice }),
+          getPreferredCanvasFormat: () => 'bgra8unorm'
+        }
       }
-    }
+    })
 
     const canvas = {
-      width: 1920,
-      height: 1080,
+      width: options.width,
+      height: options.height,
       getContext: () => ({
         configure() {},
-        getCurrentTexture: () => ({ width: 1920, height: 1080, createView: () => ({}) })
+        getCurrentTexture: () => ({ width: options.width, height: options.height, createView: () => ({}) })
       })
     } as unknown as HTMLCanvasElement
+
+    return { canvas, createdTextures, writtenQuads, writtenTextures, stats }
+  }
+
+  test('uses rgba8unorm, pools textures/bindGroups without 64x64 throwaway, and falls back cleanly when copyExternalImageToTexture throws', async () => {
+    const { canvas, createdTextures, writtenQuads, writtenTextures, stats } = makeMockWebGpu({
+      width: 1920,
+      height: 1080,
+      failExternal: true
+    })
 
     const renderer = new WebGPURenderer()
     await renderer.setCanvas(canvas, 1920, 1080)
@@ -520,39 +524,21 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
     c1Data[1] = 100
     c1Data[2] = 50
     c1Data[3] = 255
-    renderer.render(
-      [{ pixelData: new TestImageData(c1Data, 300, 80) as unknown as ImageData, x: 10, y: 20 }],
-      1920,
-      1080,
-      1,
-      1,
-      0,
-      0,
-      1
-    )
+    renderer.render([{ pixelData: new ImageData(c1Data, 300, 80), x: 10, y: 20 }], 1920, 1080, 1, 1, 0, 0, 1)
 
     expect(createdTextures.length).toBe(1)
     expect(createdTextures[0].size).toEqual([512, 128])
     expect(createdTextures[0].format).toBe('rgba8unorm')
-    expect(copyExternalCalls).toBe(1)
+    expect(stats.copyExternalCalls).toBe(1)
     expect(writtenTextures.length).toBe(1)
     expect(Array.from(writtenTextures[0].subarray(0, 4))).toEqual([200, 100, 50, 255])
 
     const c2Data = new Uint8ClampedArray(100 * 40 * 4)
-    renderer.render(
-      [{ pixelData: new TestImageData(c2Data, 100, 40) as unknown as ImageData, x: 5, y: 10 }],
-      1920,
-      1080,
-      1,
-      1,
-      0,
-      0,
-      1
-    )
+    renderer.render([{ pixelData: new ImageData(c2Data, 100, 40), x: 5, y: 10 }], 1920, 1080, 1, 1, 0, 0, 1)
     expect(createdTextures.length).toBe(1)
-    expect(destroyTex).toBe(0)
-    expect(createBG).toBe(1)
-    expect(copyExternalCalls).toBe(1)
+    expect(stats.destroyTex).toBe(0)
+    expect(stats.createBG).toBe(1)
+    expect(stats.copyExternalCalls).toBe(1)
 
     const q2 = writtenQuads[1]
     expect(q2[4]).toBeCloseTo(100 / 512, 6)
@@ -564,9 +550,9 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
 
     renderer.render(
       [
-        { pixelData: new TestImageData(c2Data, 100, 40) as unknown as ImageData, x: 5, y: 10 },
+        { pixelData: new ImageData(c2Data, 100, 40), x: 5, y: 10 },
         {
-          pixelData: new TestImageData(new Uint8ClampedArray(80 * 40 * 4), 80, 40) as unknown as ImageData,
+          pixelData: new ImageData(new Uint8ClampedArray(80 * 40 * 4), 80, 40),
           x: 5,
           y: 60
         }
@@ -585,91 +571,34 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
   })
 
   test('handles 1x1 & exact-fit UV bounds, non-sRGB ImageData fallback, and device.lost cleanup', async () => {
-    installImageData()
-    ;(globalThis as any).GPUBufferUsage = { UNIFORM: 0x40, COPY_DST: 0x08, STORAGE: 0x80, MAP_READ: 0x01 }
-    ;(globalThis as any).GPUTextureUsage = { TEXTURE_BINDING: 0x04, COPY_DST: 0x02, RENDER_ATTACHMENT: 0x10 }
-    ;(globalThis as any).GPUShaderStage = { VERTEX: 0x01, FRAGMENT: 0x02 }
-
-    let resolveLost!: (info: any) => void
-    const lostPromise = new Promise((r) => {
+    let resolveLost!: (info: { reason: string; message: string }) => void
+    const lostPromise = new Promise<{ reason: string; message: string }>((r) => {
       resolveLost = r
     })
-    const writtenQuads: Float32Array[] = []
-    let copyExternalCalls = 0
-    let writeTextureCalls = 0
-    const createdTexSizes: number[][] = []
-
-    const mockDevice: any = {
-      limits: { maxTextureDimension2D: 2048 },
-      lost: lostPromise,
-      createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
-      createSampler: () => ({}),
-      createBuffer: () => ({ destroy() {} }),
-      createBindGroupLayout: () => ({}),
-      createPipelineLayout: () => ({}),
-      createRenderPipelineAsync: async () => ({}),
-      createTexture: (desc: any) => {
-        createdTexSizes.push(desc.size)
-        return { createView: () => ({}), destroy() {} }
-      },
-      createBindGroup: () => ({}),
-      createCommandEncoder: () => ({
-        beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }),
-        finish: () => ({})
-      }),
-      queue: {
-        writeBuffer(_b: any, _o: number, data: Float32Array) {
-          if (data.length === 12) writtenQuads.push(new Float32Array(data))
-        },
-        copyExternalImageToTexture() {
-          copyExternalCalls++
-        },
-        writeTexture() {
-          writeTextureCalls++
-        },
-        submit() {}
-      },
-      destroy() {}
-    }
-
-    ;(globalThis as any).navigator = {
-      gpu: {
-        requestAdapter: async () => ({ requestDevice: async () => mockDevice }),
-        getPreferredCanvasFormat: () => 'bgra8unorm'
-      }
-    }
-
-    const canvas = {
-      width: 64,
-      height: 64,
-      getContext: () => ({
-        configure() {},
-        getCurrentTexture: () => ({ width: 64, height: 64, createView: () => ({}) })
-      })
-    } as unknown as HTMLCanvasElement
+    const { canvas, writtenQuads, stats } = makeMockWebGpu({ width: 64, height: 64, lostPromise })
 
     const renderer = new WebGPURenderer()
     await renderer.setCanvas(canvas, 64, 64)
 
-    const img1x1 = new TestImageData(new Uint8ClampedArray([255, 0, 0, 255]), 1, 1) as unknown as ImageData
+    const img1x1 = new ImageData(new Uint8ClampedArray([255, 0, 0, 255]), 1, 1)
     renderer.render([{ pixelData: img1x1, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
     expect(writtenQuads[0][4]).toBeCloseTo(1 / 64, 6)
     expect(writtenQuads[0][8]).toBeCloseTo(0.5 / 64, 6)
     expect(writtenQuads[0][10]).toBeCloseTo(0.5 / 64, 6)
-    expect(copyExternalCalls).toBe(1)
+    expect(stats.copyExternalCalls).toBe(1)
 
-    const img64 = new TestImageData(new Uint8ClampedArray(64 * 64 * 4), 64, 64) as unknown as ImageData
+    const img64 = new ImageData(new Uint8ClampedArray(64 * 64 * 4), 64, 64)
     renderer.render([{ pixelData: img64, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
     expect(writtenQuads[1][4]).toBeCloseTo(1, 6)
     expect(writtenQuads[1][8]).toBeCloseTo(0.5 / 64, 6)
     expect(writtenQuads[1][10]).toBeCloseTo(63.5 / 64, 6)
 
-    const p3Img = Object.assign(new TestImageData(new Uint8ClampedArray(16 * 8 * 4), 16, 8), {
-      colorSpace: 'display-p3'
-    }) as unknown as ImageData
+    const p3Img = Object.assign(new ImageData(new Uint8ClampedArray(16 * 8 * 4), 16, 8), {
+      colorSpace: 'display-p3' as PredefinedColorSpace
+    })
     renderer.render([{ pixelData: p3Img, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
-    expect(copyExternalCalls).toBe(2)
-    expect(writeTextureCalls).toBe(1)
+    expect(stats.copyExternalCalls).toBe(2)
+    expect(stats.writeTextureCalls).toBe(1)
 
     resolveLost({ reason: 'destroyed', message: 'lost' })
     await Promise.resolve()
@@ -678,9 +607,9 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
     expect(renderer.textures.length).toBe(0)
     expect(renderer.quadDataBuffers.length).toBe(0)
     expect(renderer.device).toBeNull()
-    const writesAfterLoss = writeTextureCalls
+    const writesAfterLoss = stats.writeTextureCalls
     renderer.render([{ pixelData: img1x1, x: 0, y: 0 }], 64, 64, 1, 1, 0, 0, 1)
-    expect(writeTextureCalls).toBe(writesAfterLoss)
+    expect(stats.writeTextureCalls).toBe(writesAfterLoss)
 
     renderer.destroy()
   })
@@ -688,7 +617,7 @@ describe('WebGPURenderer pooling, rgba8unorm, UV clamp, and upload fallback', ()
 
 describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updateCanvasSize', () => {
   test('moving cues leave zero ghost pixels while clearing only dirty bounds, and no-op resize skips work', async () => {
-    installImageData()
+    ensureImageDataPolyfill()
     const canvasW = 200
     const canvasH = 100
     const framebuffer = new Uint8ClampedArray(canvasW * canvasH * 4)
@@ -722,7 +651,7 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
         }
       },
       drawImage(
-        _src: any,
+        _src: unknown,
         sx: number,
         sy: number,
         sw: number,
@@ -769,60 +698,62 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
     }
 
     let createdCount = 0
-    ;(globalThis as any).window = { devicePixelRatio: 1, getComputedStyle: () => ({ position: 'static' }) }
-    ;(globalThis as any).document = {
-      createElement: () => {
-        const isMain = createdCount++ === 0
-        if (isMain) {
-          let cw = 0
-          let ch = 0
+    Object.assign(globalThis, {
+      window: { devicePixelRatio: 1, getComputedStyle: () => ({ position: 'static' }) },
+      document: {
+        createElement: () => {
+          const isMain = createdCount++ === 0
+          if (isMain) {
+            let cw = 0
+            let ch = 0
+            return {
+              get width() {
+                return cw
+              },
+              set width(v: number) {
+                cw = v
+                mainCanvasResets++
+              },
+              get height() {
+                return ch
+              },
+              set height(v: number) {
+                ch = v
+                mainCanvasResets++
+              },
+              style: {},
+              getContext: () => mainCtx
+            }
+          }
           return {
             get width() {
-              return cw
+              return tempW
             },
             set width(v: number) {
-              cw = v
-              mainCanvasResets++
+              tempW = v
+              tempResizes++
+              tempBacking = new Uint8ClampedArray(tempW * Math.max(1, tempH) * 4)
             },
             get height() {
-              return ch
+              return tempH
             },
             set height(v: number) {
-              ch = v
-              mainCanvasResets++
+              tempH = v
+              tempResizes++
+              tempBacking = new Uint8ClampedArray(Math.max(1, tempW) * tempH * 4)
             },
             style: {},
-            getContext: () => mainCtx
+            getContext: () => tempCtx
           }
         }
-        return {
-          get width() {
-            return tempW
-          },
-          set width(v: number) {
-            tempW = v
-            tempResizes++
-            tempBacking = new Uint8ClampedArray(tempW * Math.max(1, tempH) * 4)
-          },
-          get height() {
-            return tempH
-          },
-          set height(v: number) {
-            tempH = v
-            tempResizes++
-            tempBacking = new Uint8ClampedArray(Math.max(1, tempW) * tempH * 4)
-          },
-          style: {},
-          getContext: () => tempCtx
-        }
-      }
-    }
-    ;(globalThis as any).ResizeObserver = class {
-      observe() {}
-      disconnect() {}
-    }
-    ;(globalThis as any).requestAnimationFrame = () => 1
-    ;(globalThis as any).cancelAnimationFrame = () => {}
+      },
+      ResizeObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {}
+    })
 
     const parent = {
       style: {},
@@ -856,7 +787,7 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
       return {
         width: canvasW,
         height: canvasH,
-        compositionData: [{ pixelData: new TestImageData(d, w, h) as unknown as ImageData, x, y }]
+        compositionData: [{ pixelData: new ImageData(d, w, h), x, y }]
       }
     }
 
@@ -872,17 +803,27 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
       protected renderAtIndex(): SubtitleData | undefined {
         return undefined
       }
+      public override updateCanvasSize(): void {
+        super.updateCanvasSize()
+      }
+      public override clearStreamPresentation(): void {
+        super.clearStreamPresentation()
+      }
     }
 
     const renderer = new TestCanvasRenderer({ video, backend: 'canvas2d', offscreenRender: false })
-    await (renderer as any).initPromise
+    const rendererInternal = renderer as unknown as {
+      initPromise: Promise<void>
+      renderFrameCanvas2D(frame: SubtitleData | undefined, index: number): void
+    }
+    await rendererInternal.initPromise
 
     clearCalls.length = 0
-    ;(renderer as any).renderFrameCanvas2D(fillFrame(10, 10, 40, 20, [0, 255, 0, 255]), 0)
+    rendererInternal.renderFrameCanvas2D(fillFrame(10, 10, 40, 20, [0, 255, 0, 255]), 0)
     expect(clearCalls).toEqual([{ x: 0, y: 0, w: canvasW, h: canvasH }])
 
     clearCalls.length = 0
-    ;(renderer as any).renderFrameCanvas2D(fillFrame(120, 60, 30, 15, [255, 0, 0, 255]), 1)
+    rendererInternal.renderFrameCanvas2D(fillFrame(120, 60, 30, 15, [255, 0, 0, 255]), 1)
     expect(clearCalls).toEqual([{ x: 6, y: 6, w: 48, h: 28 }])
 
     let nonZeroOutsideRed = 0
@@ -902,13 +843,13 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
     expect(tempResizes).toBe(2)
     expect(tempClears.length).toBeGreaterThan(0)
 
-    ;(renderer as any).renderFrameCanvas2D(undefined, -1)
+    rendererInternal.renderFrameCanvas2D(undefined, -1)
     expect(framebuffer.every((b) => b === 0)).toBe(true)
 
     layoutReads = 0
     mainCanvasResets = 0
-    ;(renderer as any).updateCanvasSize()
-    ;(renderer as any).updateCanvasSize()
+    renderer.updateCanvasSize()
+    renderer.updateCanvasSize()
     expect(layoutReads).toBe(2)
     expect(mainCanvasResets).toBe(0)
 
@@ -920,9 +861,9 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
         fillFrame(150, 80, 40, 16, [0, 0, 255, 255]).compositionData[0]
       ]
     }
-    ;(renderer as any).renderFrameCanvas2D(multiFrame, 2)
+    rendererInternal.renderFrameCanvas2D(multiFrame, 2)
     renderer.setDisplaySettings({ scale: 1.25, verticalOffset: -5, opacity: 0.75 })
-    ;(renderer as any).renderFrameCanvas2D(fillFrame(100, 50, 20, 10, [255, 0, 0, 255]), 3)
+    rendererInternal.renderFrameCanvas2D(fillFrame(100, 50, 20, 10, [255, 0, 0, 255]), 3)
     for (let y = 0; y < 18; y++) {
       for (let x = 0; x < 35; x++) {
         const idx = (y * canvasW + x) * 4
@@ -931,11 +872,12 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
     }
 
     tempClears.length = 0
-    ;(renderer as any).renderFrameCanvas2D(fillFrame(0, 0, tempW, tempH, [255, 255, 255, 255]), 4)
+    rendererInternal.renderFrameCanvas2D(fillFrame(0, 0, tempW, tempH, [255, 255, 255, 255]), 4)
     expect(tempClears.length).toBe(0)
 
     tempClears.length = 0
-    ;(renderer as any).renderFrameCanvas2D(fillFrame(0, 0, tempW - 1, tempH - 1, [255, 255, 255, 255]), 5)
+    rendererInternal.renderFrameCanvas2D(fillFrame(0, 0, tempW - 1, tempH - 1, [255, 255, 255, 255]), 5)
+    expect(tempClears.length).toBe(2)
     for (const c of tempClears) {
       expect(c.x).toBeGreaterThanOrEqual(0)
       expect(c.y).toBeGreaterThanOrEqual(0)
@@ -943,7 +885,7 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
       expect(c.y + c.h).toBeLessThanOrEqual(tempH)
     }
 
-    ;(renderer as any).clearStreamPresentation()
+    renderer.clearStreamPresentation()
     expect(framebuffer.every((b) => b === 0)).toBe(true)
 
     renderer.dispose()
@@ -952,11 +894,15 @@ describe('Canvas2D dirty-rect clear, grow-only tempCanvas, and single-read updat
 
 describe('React useBitSub in-place updates and subContent identity', () => {
   function createHookHarness<P, R>(hookFn: (props: P) => R) {
-    const internals = (React as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
-    const states: any[] = []
-    const refs: { current: any }[] = []
+    const internals = (
+      React as unknown as {
+        __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown }
+      }
+    ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
+    const states: unknown[] = []
+    const refs: Array<{ current: unknown }> = []
     const effects: Array<{
-      deps?: any[]
+      deps?: unknown[]
       create: () => (() => void) | void
       cleanup?: (() => void) | void
       pending: (() => (() => void) | void) | null
@@ -965,22 +911,24 @@ describe('React useBitSub in-place updates and subContent identity', () => {
     let rIdx = 0
     let eIdx = 0
     const dispatcher = {
-      useRef(initial: any) {
+      useRef<T>(initial: T) {
         const i = rIdx++
         if (i >= refs.length) refs.push({ current: initial })
-        return refs[i]
+        return refs[i] as { current: T }
       },
-      useState(initial: any) {
+      useState<T>(initial: T | (() => T)) {
         const i = sIdx++
-        if (i >= states.length) states.push(typeof initial === 'function' ? initial() : initial)
+        if (i >= states.length) {
+          states.push(typeof initial === 'function' ? (initial as () => T)() : initial)
+        }
         return [
-          states[i],
-          (val: any) => {
-            states[i] = typeof val === 'function' ? val(states[i]) : val
+          states[i] as T,
+          (val: T | ((prev: T) => T)) => {
+            states[i] = typeof val === 'function' ? (val as (prev: T) => T)(states[i] as T) : val
           }
         ]
       },
-      useEffect(create: () => (() => void) | void, deps?: any[]) {
+      useEffect(create: () => (() => void) | void, deps?: unknown[]) {
         const i = eIdx++
         const prev = effects[i]
         let changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
@@ -1040,49 +988,27 @@ describe('React useBitSub in-place updates and subContent identity', () => {
 
   test('updates displaySettings, timeOffset, cacheLimit, prefetchWindow, and debug in-place without recreating or refetching, and reloads when subContent reference changes', async () => {
     await initWasm()
-    installImageData()
-    const ctx2d = { clearRect() {}, save() {}, restore() {}, putImageData() {}, drawImage() {}, globalAlpha: 1 }
-    ;(globalThis as any).Worker = undefined
-    ;(globalThis as any).window = { devicePixelRatio: 1, getComputedStyle: () => ({ position: 'static' }) }
-    ;(globalThis as any).document = {
-      createElement: () => ({
-        width: 1920,
-        height: 1080,
-        style: {},
-        getContext: (k: string) => (k === '2d' ? ctx2d : null)
-      })
-    }
-    ;(globalThis as any).ResizeObserver = class {
-      observe() {}
-      disconnect() {}
-    }
-    ;(globalThis as any).requestAnimationFrame = () => 1
-    ;(globalThis as any).cancelAnimationFrame = () => {}
+    const originalFetch = globalThis.fetch
+    installRendererDomHarness({
+      worker: undefined,
+      canvasWidth: 1920,
+      canvasHeight: 1080
+    })
 
     const bufA = new Uint8Array([0x50, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0]).buffer
     const bufB = new Uint8Array([0x50, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0]).buffer
 
     let fetchCount = 0
-    ;(globalThis as any).fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       if (url === 'https://example.com/test.sup') {
         fetchCount++
         return new Response(bufA.slice(0), { status: 200 })
       }
-      return savedGlobals.fetch(input, init)
-    }
+      return originalFetch(input, init)
+    }) as typeof fetch
 
-    const video = {
-      currentTime: 0,
-      paused: true,
-      ended: false,
-      videoWidth: 1920,
-      videoHeight: 1080,
-      parentElement: { style: {}, appendChild() {}, removeChild() {} },
-      addEventListener() {},
-      removeEventListener() {},
-      getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, width: 1920, height: 1080 })
-    } as unknown as HTMLVideoElement
+    const video: HTMLVideoElement = createMockVideo()
     const videoRef = { current: video }
 
     const harness = createHookHarness((opts: UseBitSubOptions) => useBitSub(videoRef, opts))
@@ -1101,7 +1027,7 @@ describe('React useBitSub in-place updates and subContent identity', () => {
     harness.render(base)
     const initialController = harness.render(base).controller!
     const initialRenderer = initialController.renderer!
-    await (initialRenderer as any).initPromise
+    await (initialRenderer as unknown as { initPromise: Promise<void> }).initPromise
     expect(fetchCount).toBe(1)
 
     for (let i = 1; i <= 10; i++) {
@@ -1163,7 +1089,7 @@ describe('React useBitSub in-place updates and subContent identity', () => {
       cacheLimit: 42
     }
     harness.render(whileLoading)
-    await (rendererUrl2 as any).initPromise
+    await (rendererUrl2 as unknown as { initPromise: Promise<void> }).initPromise
     expect(rendererUrl2.getDisplaySettings().opacity).toBeCloseTo(0.4, 5)
     expect(rendererUrl2.getDisplaySettings().scale).toBeCloseTo(1.0, 5)
     expect(rendererUrl2.timeOffset).toBe(1.75)
@@ -1181,7 +1107,7 @@ describe('React useBitSub in-place updates and subContent identity', () => {
     expect(rendererUrl2.getCacheLimit()).toBe(24)
 
     harness.unmount()
-    expect((rendererUrl2 as any).disposed).toBe(true)
+    expect((rendererUrl2 as unknown as { disposed: boolean }).disposed).toBe(true)
 
     const strictHarness = createHookHarness((opts: UseBitSubOptions) => useBitSub(videoRef, opts))
     const strictOpts: UseBitSubOptions = {
@@ -1204,99 +1130,5 @@ describe('React useBitSub in-place updates and subContent identity', () => {
     expect(secondCtrl.renderer!.getCacheLimit()).toBe(12)
     strictHarness.unmount()
     expect(secondCtrl.disposed).toBe(true)
-  })
-})
-
-describe('frame-export renderFrameData fast-path bit-exact parity', () => {
-  function refBlend(frame: SubtitleData, crop: 'bounds' | 'screen'): Uint8ClampedArray {
-    let minX = Infinity
-    let minY = Infinity
-    let maxX = -Infinity
-    let maxY = -Infinity
-    for (const c of frame.compositionData) {
-      minX = Math.min(minX, c.x)
-      minY = Math.min(minY, c.y)
-      maxX = Math.max(maxX, c.x + c.pixelData.width)
-      maxY = Math.max(maxY, c.y + c.pixelData.height)
-    }
-    const ox = crop === 'screen' ? 0 : minX
-    const oy = crop === 'screen' ? 0 : minY
-    const tw = crop === 'screen' ? frame.width : maxX - minX
-    const th = crop === 'screen' ? frame.height : maxY - minY
-    const out = new Uint8ClampedArray(tw * th * 4)
-    for (const c of frame.compositionData) {
-      const src = c.pixelData.data
-      const sw = c.pixelData.width
-      const sh = c.pixelData.height
-      const dx = c.x - ox
-      const dy = c.y - oy
-      for (let y = Math.max(0, dy); y < Math.min(th, dy + sh); y++) {
-        for (let x = Math.max(0, dx); x < Math.min(tw, dx + sw); x++) {
-          const si = ((y - dy) * sw + (x - dx)) * 4
-          const di = (y * tw + x) * 4
-          const sa = src[si + 3]
-          if (sa === 0) continue
-          if (sa === 255) {
-            out[di] = src[si]
-            out[di + 1] = src[si + 1]
-            out[di + 2] = src[si + 2]
-            out[di + 3] = 255
-            continue
-          }
-          const da = out[di + 3]
-          if (da === 0) {
-            out[di] = src[si]
-            out[di + 1] = src[si + 1]
-            out[di + 2] = src[si + 2]
-            out[di + 3] = sa
-            continue
-          }
-          const saN = sa / 255
-          const daN = da / 255
-          const outA = saN + daN * (1 - saN)
-          out[di] = Math.round((src[si] * saN + out[di] * daN * (1 - saN)) / outA)
-          out[di + 1] = Math.round((src[si + 1] * saN + out[di + 1] * daN * (1 - saN)) / outA)
-          out[di + 2] = Math.round((src[si + 2] * saN + out[di + 2] * daN * (1 - saN)) / outA)
-          out[di + 3] = Math.round(outA * 255)
-        }
-      }
-    }
-    return out
-  }
-
-  test('matches Porter-Duff source-over with 0 channel delta for single, disjoint, overlapping, and dirty-RGB inputs', () => {
-    installImageData()
-    const makeMixed = (w: number, h: number, seed: number): ImageData => {
-      const data = new Uint8ClampedArray(w * h * 4)
-      for (let i = 0; i < data.length; i += 4) {
-        const p = (i >> 2) + seed
-        const mode = p % 5
-        data[i] = (p * 17) & 255
-        data[i + 1] = (p * 31) & 255
-        data[i + 2] = (p * 47) & 255
-        data[i + 3] = mode === 0 ? 0 : mode === 1 ? 255 : ((p * 29) % 254) + 1
-      }
-      return new TestImageData(data, w, h) as unknown as ImageData
-    }
-
-    const frame: SubtitleData = {
-      width: 64,
-      height: 48,
-      compositionData: [
-        { pixelData: makeMixed(24, 16, 1), x: 4, y: 6 },
-        { pixelData: makeMixed(20, 14, 7), x: 14, y: 12 },
-        { pixelData: makeMixed(12, 10, 19), x: 46, y: 30 }
-      ]
-    }
-
-    for (const crop of ['bounds', 'screen'] as const) {
-      const expected = refBlend(frame, crop)
-      const actual = renderFrameData(frame, { crop })!
-      let maxDelta = 0
-      for (let i = 0; i < expected.length; i++) {
-        maxDelta = Math.max(maxDelta, Math.abs(expected[i] - actual.imageData.data[i]))
-      }
-      expect(maxDelta).toBe(0)
-    }
   })
 })

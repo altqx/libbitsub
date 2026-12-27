@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 
+import { ensureImageDataPolyfill } from './compatibility/imagedata-polyfill'
 import { renderFrameData } from './frame-export'
 import type { SubtitleData, SubtitleFrameCropMode } from './types'
 import { getSubtitleBounds } from './utils'
@@ -98,25 +99,7 @@ function assertBitExact(frame: SubtitleData, crop: SubtitleFrameCropMode): void 
 }
 
 beforeAll(() => {
-  if (typeof globalThis.ImageData === 'undefined') {
-    globalThis.ImageData = class ImageData {
-      data: Uint8ClampedArray
-      width: number
-      height: number
-      colorSpace = 'srgb' as const
-      constructor(dataOrWidth: Uint8ClampedArray | number, widthOrHeight: number, height?: number) {
-        if (typeof dataOrWidth === 'number') {
-          this.width = dataOrWidth
-          this.height = widthOrHeight
-          this.data = new Uint8ClampedArray(this.width * this.height * 4)
-        } else {
-          this.data = dataOrWidth
-          this.width = widthOrHeight
-          this.height = height ?? dataOrWidth.length / (widthOrHeight * 4)
-        }
-      }
-    } as unknown as typeof ImageData
-  }
+  ensureImageDataPolyfill()
 })
 
 afterAll(() => {

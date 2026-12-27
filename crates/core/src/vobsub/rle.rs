@@ -42,6 +42,22 @@ pub(crate) fn fill_nonzero_rgba_span_in_zeroed_row(
     }
 }
 
+#[inline]
+pub(crate) fn build_vobsub_lut4(
+    color_indices: [u8; 4],
+    alpha_values: [u8; 4],
+    palette: &VobSubPalette,
+) -> [[u8; 4]; 4] {
+    let mut colors = [[0u8; 4]; 4];
+    for i in 0..4 {
+        let palette_color = palette.rgba[(color_indices[i] & 0x0F) as usize];
+        let alpha = ((alpha_values[i] as u32 * 255) / 15) as u8;
+        let bytes = palette_color.to_le_bytes();
+        colors[i] = [bytes[0], bytes[1], bytes[2], alpha];
+    }
+    colors
+}
+
 /// Decode VobSub RLE-encoded bitmap and render to RGBA.
 pub fn decode_vobsub_rle(
     packet: &SubtitlePacket,
@@ -68,14 +84,7 @@ pub fn decode_vobsub_rle(
 
     let mut rgba = vec![0u8; rgba_len];
 
-    let mut colors = [[0u8; 4]; 4];
-    for (i, color) in colors.iter_mut().enumerate() {
-        let palette_color = palette.rgba[(packet.color_indices[i] & 0x0F) as usize];
-        let alpha = ((packet.alpha_values[i] as u32 * 255) / 15) as u8;
-
-        let bytes = palette_color.to_le_bytes();
-        *color = [bytes[0], bytes[1], bytes[2], alpha];
-    }
+    let colors = build_vobsub_lut4(packet.color_indices, packet.alpha_values, palette);
 
     decode_field(
         packet.even_field_data(sub_data),
@@ -139,19 +148,8 @@ pub fn decode_vobsub_rle_cropped(
         return None;
     }
 
-    let mut colors = [[0u8; 4]; 4];
-    let mut opaque = [false; 4];
-
-    for i in 0..4 {
-        let palette_color = palette.rgba[(packet.color_indices[i] & 0x0F) as usize];
-        let alpha = ((packet.alpha_values[i] as u32 * 255) / 15) as u8;
-        let bytes = palette_color.to_le_bytes();
-        let color = [bytes[0], bytes[1], bytes[2], alpha];
-        colors[i] = color;
-        if alpha != 0 {
-            opaque[i] = true;
-        }
-    }
+    let colors = build_vobsub_lut4(packet.color_indices, packet.alpha_values, palette);
+    let opaque = colors.map(|c| c[3] != 0);
 
     if !opaque.iter().any(|&v| v) {
         return None;
@@ -769,7 +767,7 @@ mod tests {
 
     #[test]
     fn fill_nonzero_rgba_span_in_zeroed_row_handles_zero_monochrome_and_colored_runs_of_all_lengths()
-    {
+     {
         for color in [
             [0, 0, 0, 0],
             [255, 255, 255, 255],

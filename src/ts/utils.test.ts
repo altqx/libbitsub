@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { ensureImageDataPolyfill } from './compatibility/imagedata-polyfill'
 import { renderFrameData } from './frame-export'
 import type { SubtitleData } from './types'
 import {
@@ -220,8 +221,6 @@ describe('spliceTimestamps', () => {
 })
 
 describe('renderFrameData limits', () => {
-  const originalImageData = globalThis.ImageData
-
   test('rejects sparse compositions whose bounding box exceeds maxPixels', () => {
     const pixel = { data: new Uint8ClampedArray(4), width: 1, height: 1 } as ImageData
     const sparse: SubtitleData = {
@@ -238,22 +237,12 @@ describe('renderFrameData limits', () => {
   })
 
   test('renders frames within the limit', () => {
-    globalThis.ImageData = class {
-      constructor(
-        public data: Uint8ClampedArray,
-        public width: number,
-        public height: number
-      ) {}
-    } as unknown as typeof ImageData
-    try {
-      const pixel = { data: new Uint8ClampedArray([255, 0, 0, 255]), width: 1, height: 1 } as ImageData
-      const rendered = renderFrameData(
-        { width: 4, height: 4, compositionData: [{ pixelData: pixel, x: 1, y: 1 }] },
-        { crop: 'screen', maxPixels: 16 }
-      )
-      expect(rendered?.imageData.width).toBe(4)
-    } finally {
-      globalThis.ImageData = originalImageData
-    }
+    ensureImageDataPolyfill()
+    const pixel = { data: new Uint8ClampedArray([255, 0, 0, 255]), width: 1, height: 1 } as ImageData
+    const rendered = renderFrameData(
+      { width: 4, height: 4, compositionData: [{ pixelData: pixel, x: 1, y: 1 }] },
+      { crop: 'screen', maxPixels: 16 }
+    )
+    expect(rendered?.imageData.width).toBe(4)
   })
 })

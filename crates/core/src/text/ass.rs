@@ -13,8 +13,6 @@
 //!   and `\p<scale>` vector drawing spans).
 //! - Vector drawing path parser (`parse_ass_drawing`) supporting `m`, `n`, `l`, `b`, `s`, `p`, `c`.
 
-use std::borrow::Cow;
-
 use crate::encode::EncodeError;
 use crate::text::ir::{
     AnimatedTransform, AssColor, BorderStyle, ClipShape, ClipSpec, DrawingCommand, EmbeddedFont,
@@ -87,7 +85,7 @@ const DEFAULT_EVENT_FORMAT: &[&str] = &[
 /// Parse an ASS/SSA (`.ass` or `.ssa`) subtitle document into the shared text IR.
 pub fn parse_ass(input: &str) -> Result<ParsedTextDocument, EncodeError> {
     let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    let normalized = normalize_newlines(stripped);
+    let normalized = super::normalize_newlines(stripped);
 
     let mut section = Section::None;
     let mut script_info = ScriptInfo::default();
@@ -180,9 +178,7 @@ pub fn parse_ass(input: &str) -> Result<ParsedTextDocument, EncodeError> {
                         None if is_ssa => DEFAULT_V4_STYLE_FORMAT.to_vec(),
                         None => DEFAULT_V4PLUS_STYLE_FORMAT.to_vec(),
                     };
-                    if let Some(style) = parse_style_line(rest, &cols, is_ssa) {
-                        styles.push(style);
-                    }
+                    styles.push(parse_style_line(rest, &cols, is_ssa));
                 }
             }
             Section::Events => {
@@ -337,25 +333,6 @@ pub fn parse_ass_drawing(input: &str) -> Vec<DrawingCommand> {
     commands
 }
 
-fn normalize_newlines(input: &str) -> Cow<'_, str> {
-    if !input.contains('\r') {
-        return Cow::Borrowed(input);
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
-}
-
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
         if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
@@ -428,11 +405,8 @@ fn parse_script_info_line(line: &str, info: &mut ScriptInfo) {
     }
 }
 
-fn parse_style_line(rest: &str, cols: &[&str], is_ssa: bool) -> Option<TextStyle> {
+fn parse_style_line(rest: &str, cols: &[&str], is_ssa: bool) -> TextStyle {
     let values: Vec<&str> = rest.split(',').collect();
-    if values.is_empty() {
-        return None;
-    }
 
     let mut style = TextStyle::default();
     let mut alpha_level: Option<u8> = None;
@@ -556,7 +530,7 @@ fn parse_style_line(rest: &str, cols: &[&str], is_ssa: bool) -> Option<TextStyle
             "alignment" => {
                 if let Ok(n) = v.parse::<u8>() {
                     if is_ssa {
-                        if let Some(mapped) = ssa_to_ass_alignment(n) {
+                        if let Some(mapped) = super::ssa_to_ass_alignment(n) {
                             style.alignment = mapped;
                         }
                     } else if (1..=9).contains(&n) {
@@ -608,7 +582,7 @@ fn parse_style_line(rest: &str, cols: &[&str], is_ssa: bool) -> Option<TextStyle
         }
     }
 
-    Some(style)
+    style
 }
 
 fn parse_ass_bold(val: i32) -> u16 {
@@ -657,26 +631,7 @@ fn parse_ass_style_color(raw: &str) -> Option<AssColor> {
     Some(AssColor::rgba(r, g, b, 255 - ass_a))
 }
 
-fn ssa_to_ass_alignment(ssa: u8) -> Option<u8> {
-    match ssa {
-        1 => Some(1),
-        2 => Some(2),
-        3 => Some(3),
-        5 => Some(7),
-        6 => Some(8),
-        7 => Some(9),
-        9 => Some(4),
-        10 => Some(5),
-        11 => Some(6),
-        _ => None,
-    }
-}
-
 fn parse_dialogue_line(rest: &str, cols: &[&str]) -> Option<TimedTextEvent> {
-    if cols.is_empty() {
-        return None;
-    }
-
     let parts: Vec<&str> = rest.splitn(cols.len(), ',').collect();
 
     let mut layer: i32 = 0;
@@ -775,25 +730,9 @@ fn parse_dialogue_line(rest: &str, cols: &[&str]) -> Option<TimedTextEvent> {
 
 fn parse_ass_timestamp(raw: &str) -> Option<u32> {
     let s = raw.trim();
-    let (hms, ms) = if let Some(sep) = s.rfind(['.', ',']) {
-        let frac = &s[sep + 1..];
-        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let ms = match frac.len() {
-            1 => (frac.as_bytes()[0] - b'0') as u32 * 100,
-            2 => {
-                ((frac.as_bytes()[0] - b'0') as u32 * 10 + (frac.as_bytes()[1] - b'0') as u32) * 10
-            }
-            _ => {
-                (frac.as_bytes()[0] - b'0') as u32 * 100
-                    + (frac.as_bytes()[1] - b'0') as u32 * 10
-                    + (frac.as_bytes()[2] - b'0') as u32
-            }
-        };
-        (&s[..sep], ms)
-    } else {
-        (s, 0u32)
+    let (hms, ms) = match s.rfind(['.', ',']) {
+        Some(sep) => (&s[..sep], super::parse_fractional_ms(&s[sep + 1..])?),
+        None => (s, 0),
     };
 
     let mut parts = hms.split(':');
@@ -808,12 +747,7 @@ fn parse_ass_timestamp(raw: &str) -> Option<u32> {
     let minutes: u64 = m_str.trim().parse().ok()?;
     let seconds: u64 = s_str.trim().parse().ok()?;
 
-    let total = hours
-        .checked_mul(3_600_000)?
-        .checked_add(minutes.checked_mul(60_000)?)?
-        .checked_add(seconds.checked_mul(1_000)?)?
-        .checked_add(ms as u64)?;
-    u32::try_from(total).ok()
+    super::hms_ms_to_u32(hours, minutes, seconds, ms)
 }
 
 fn parse_ass_effect(raw: &str) -> EventEffect {
@@ -848,45 +782,32 @@ fn parse_ass_effect(raw: &str) -> EventEffect {
         };
     }
 
-    if kind.eq_ignore_ascii_case("Scroll up") {
-        if parts.len() >= 4 {
-            let y1 = parts[1].parse::<f32>().unwrap_or(0.0);
-            let y2 = parts[2].parse::<f32>().unwrap_or(0.0);
-            let delay = parts[3].parse::<f32>().unwrap_or(0.0);
-            let fadeaway_height = parts
-                .get(4)
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0);
-            if y1.is_finite() && y2.is_finite() && delay.is_finite() {
-                return EventEffect::ScrollUp {
+    let is_scroll_up = kind.eq_ignore_ascii_case("Scroll up");
+    if (is_scroll_up || kind.eq_ignore_ascii_case("Scroll down")) && parts.len() >= 4 {
+        let y1 = parts[1].parse::<f32>().unwrap_or(0.0);
+        let y2 = parts[2].parse::<f32>().unwrap_or(0.0);
+        let delay = parts[3].parse::<f32>().unwrap_or(0.0);
+        let fadeaway_height = parts
+            .get(4)
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        if y1.is_finite() && y2.is_finite() && delay.is_finite() {
+            return if is_scroll_up {
+                EventEffect::ScrollUp {
                     y1,
                     y2,
                     delay,
                     fadeaway_height,
-                };
-            }
-        }
-    }
-
-    if kind.eq_ignore_ascii_case("Scroll down") {
-        if parts.len() >= 4 {
-            let y1 = parts[1].parse::<f32>().unwrap_or(0.0);
-            let y2 = parts[2].parse::<f32>().unwrap_or(0.0);
-            let delay = parts[3].parse::<f32>().unwrap_or(0.0);
-            let fadeaway_height = parts
-                .get(4)
-                .and_then(|v| v.parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0);
-            if y1.is_finite() && y2.is_finite() && delay.is_finite() {
-                return EventEffect::ScrollDown {
+                }
+            } else {
+                EventEffect::ScrollDown {
                     y1,
                     y2,
                     delay,
                     fadeaway_height,
-                };
-            }
+                }
+            };
         }
     }
 
@@ -995,10 +916,6 @@ impl AssInlineState {
             }
         }
         self.overrides.push(op);
-    }
-
-    fn remove_override_matching(&mut self, pred: impl Fn(&OverrideOp) -> bool) {
-        self.overrides.retain(|o| !pred(o));
     }
 }
 
@@ -1124,9 +1041,7 @@ fn split_override_tags(block: &str) -> Vec<&str> {
         }
     }
 
-    if start + 1 <= bytes.len() {
-        tags.push(&block[start + 1..]);
-    }
+    tags.push(&block[start + 1..]);
     tags
 }
 
@@ -1152,7 +1067,7 @@ impl TagTarget<'_> {
 
     fn clear_override(&self, state: &mut AssInlineState, predicate: impl Fn(&OverrideOp) -> bool) {
         if matches!(self, TagTarget::Event(_)) {
-            state.remove_override_matching(predicate);
+            state.overrides.retain(|o| !predicate(o));
         }
     }
 }
@@ -1181,11 +1096,9 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
     if let Some(rest) = tag.strip_prefix("pos(") {
         if let TagTarget::Event(ev) = target {
             if ev.pos.is_none() && ev.move_effect.is_none() {
-                if let Some(args) = extract_paren_body(rest) {
-                    let nums = parse_f32_args(args);
-                    if nums.len() >= 2 {
-                        ev.pos = Some((nums[0], nums[1]));
-                    }
+                let nums = parse_f32_args(extract_paren_body(rest));
+                if nums.len() >= 2 {
+                    ev.pos = Some((nums[0], nums[1]));
                 }
             }
         }
@@ -1195,23 +1108,21 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
     if let Some(rest) = tag.strip_prefix("move(") {
         if let TagTarget::Event(ev) = target {
             if ev.pos.is_none() && ev.move_effect.is_none() {
-                if let Some(args) = extract_paren_body(rest) {
-                    let nums = parse_f32_args(args);
-                    if nums.len() >= 4 {
-                        let (t1, t2) = if nums.len() >= 6 {
-                            (Some(nums[4].round() as i32), Some(nums[5].round() as i32))
-                        } else {
-                            (None, None)
-                        };
-                        ev.move_effect = Some(MoveEffect {
-                            x1: nums[0],
-                            y1: nums[1],
-                            x2: nums[2],
-                            y2: nums[3],
-                            t1,
-                            t2,
-                        });
-                    }
+                let nums = parse_f32_args(extract_paren_body(rest));
+                if nums.len() >= 4 {
+                    let (t1, t2) = if nums.len() >= 6 {
+                        (Some(nums[4].round() as i32), Some(nums[5].round() as i32))
+                    } else {
+                        (None, None)
+                    };
+                    ev.move_effect = Some(MoveEffect {
+                        x1: nums[0],
+                        y1: nums[1],
+                        x2: nums[2],
+                        y2: nums[3],
+                        t1,
+                        t2,
+                    });
                 }
             }
         }
@@ -1221,11 +1132,9 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
     if let Some(rest) = tag.strip_prefix("org(") {
         if let TagTarget::Event(ev) = target {
             if ev.origin.is_none() {
-                if let Some(args) = extract_paren_body(rest) {
-                    let nums = parse_f32_args(args);
-                    if nums.len() >= 2 {
-                        ev.origin = Some((nums[0], nums[1]));
-                    }
+                let nums = parse_f32_args(extract_paren_body(rest));
+                if nums.len() >= 2 {
+                    ev.origin = Some((nums[0], nums[1]));
                 }
             }
         }
@@ -1235,19 +1144,17 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
     if let Some(rest) = tag.strip_prefix("fade(") {
         if let TagTarget::Event(ev) = target {
             if ev.fade.is_none() {
-                if let Some(args) = extract_paren_body(rest) {
-                    let nums = parse_i32_args(args);
-                    if nums.len() >= 7 {
-                        ev.fade = Some(FadeEffect::Complex {
-                            a1: nums[0].clamp(0, 255) as u8,
-                            a2: nums[1].clamp(0, 255) as u8,
-                            a3: nums[2].clamp(0, 255) as u8,
-                            t1: nums[3],
-                            t2: nums[4],
-                            t3: nums[5],
-                            t4: nums[6],
-                        });
-                    }
+                let nums = parse_i32_args(extract_paren_body(rest));
+                if nums.len() >= 7 {
+                    ev.fade = Some(FadeEffect::Complex {
+                        a1: nums[0].clamp(0, 255) as u8,
+                        a2: nums[1].clamp(0, 255) as u8,
+                        a3: nums[2].clamp(0, 255) as u8,
+                        t1: nums[3],
+                        t2: nums[4],
+                        t3: nums[5],
+                        t4: nums[6],
+                    });
                 }
             }
         }
@@ -1257,14 +1164,12 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
     if let Some(rest) = tag.strip_prefix("fad(") {
         if let TagTarget::Event(ev) = target {
             if ev.fade.is_none() {
-                if let Some(args) = extract_paren_body(rest) {
-                    let nums = parse_i32_args(args);
-                    if nums.len() >= 2 {
-                        ev.fade = Some(FadeEffect::Simple {
-                            fade_in_ms: nums[0].max(0) as u32,
-                            fade_out_ms: nums[1].max(0) as u32,
-                        });
-                    }
+                let nums = parse_i32_args(extract_paren_body(rest));
+                if nums.len() >= 2 {
+                    ev.fade = Some(FadeEffect::Simple {
+                        fade_in_ms: nums[0].max(0) as u32,
+                        fade_out_ms: nums[1].max(0) as u32,
+                    });
                 }
             }
         }
@@ -1272,24 +1177,20 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
     }
 
     if let Some(rest) = tag.strip_prefix("iclip(") {
-        if let Some(args) = extract_paren_body(rest) {
-            if let Some(spec) = parse_clip_spec(args, true) {
-                match target {
-                    TagTarget::Transform(ops) => ops.push(OverrideOp::Clip(spec)),
-                    TagTarget::Event(ev) => ev.clip = Some(spec),
-                }
+        if let Some(spec) = parse_clip_spec(extract_paren_body(rest), true) {
+            match target {
+                TagTarget::Transform(ops) => ops.push(OverrideOp::Clip(spec)),
+                TagTarget::Event(ev) => ev.clip = Some(spec),
             }
         }
         return;
     }
 
     if let Some(rest) = tag.strip_prefix("clip(") {
-        if let Some(args) = extract_paren_body(rest) {
-            if let Some(spec) = parse_clip_spec(args, false) {
-                match target {
-                    TagTarget::Transform(ops) => ops.push(OverrideOp::Clip(spec)),
-                    TagTarget::Event(ev) => ev.clip = Some(spec),
-                }
+        if let Some(spec) = parse_clip_spec(extract_paren_body(rest), false) {
+            match target {
+                TagTarget::Transform(ops) => ops.push(OverrideOp::Clip(spec)),
+                TagTarget::Event(ev) => ev.clip = Some(spec),
             }
         }
         return;
@@ -1332,7 +1233,7 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
                 if ev.alignment_override.is_none() {
                     if let Some(n) = parse_leading_i32(rest) {
                         if let Ok(ssa) = u8::try_from(n) {
-                            if let Some(mapped) = ssa_to_ass_alignment(ssa) {
+                            if let Some(mapped) = super::ssa_to_ass_alignment(ssa) {
                                 ev.alignment_override = Some(mapped);
                             }
                         }
@@ -1740,7 +1641,7 @@ fn apply_single_tag(raw_tag: &str, mut target: TagTarget<'_>, state: &mut AssInl
     }
 }
 
-fn extract_paren_body(after_open: &str) -> Option<&str> {
+fn extract_paren_body(after_open: &str) -> &str {
     let mut depth: usize = 1;
     for (idx, b) in after_open.bytes().enumerate() {
         match b {
@@ -1748,28 +1649,23 @@ fn extract_paren_body(after_open: &str) -> Option<&str> {
             b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&after_open[..idx]);
+                    return &after_open[..idx];
                 }
             }
             _ => {}
         }
     }
-    Some(after_open)
+    after_open
 }
 
 fn parse_transform_tag(after_open: &str) -> Option<AnimatedTransform> {
-    let body = extract_paren_body(after_open)?;
+    let body = extract_paren_body(after_open);
     let slash_pos = body.find('\\')?;
 
     let prefix = &body[..slash_pos];
     let tags_part = &body[slash_pos..];
 
-    let num_args: Vec<f32> = prefix
-        .split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<f32>().ok().filter(|f| f.is_finite()))
-        .collect();
+    let num_args = parse_f32_args(prefix);
 
     let (t1_ms, t2_ms, accel) = match num_args.len() {
         0 => (None, None, 1.0),
@@ -1857,14 +1753,9 @@ fn parse_f32_args(args: &str) -> Vec<f32> {
 }
 
 fn parse_i32_args(args: &str) -> Vec<i32> {
-    args.split(',')
-        .filter_map(|s| {
-            s.trim()
-                .parse::<f32>()
-                .ok()
-                .filter(|f| f.is_finite())
-                .map(|f| f.round() as i32)
-        })
+    parse_f32_args(args)
+        .into_iter()
+        .map(|f| f.round() as i32)
         .collect()
 }
 
@@ -1900,7 +1791,7 @@ fn parse_leading_i32(raw: &str) -> Option<i32> {
     parse_leading_f32(raw).map(|f| f.round() as i32)
 }
 
-fn parse_override_color(raw: &str) -> Option<[u8; 3]> {
+fn parse_override_hex(raw: &str) -> Option<u32> {
     let s = raw.trim();
     let hex_raw = s
         .strip_prefix("&H")
@@ -1921,7 +1812,11 @@ fn parse_override_color(raw: &str) -> Option<[u8; 3]> {
     } else {
         hex
     };
-    let val = u32::from_str_radix(hex, 16).ok()?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn parse_override_color(raw: &str) -> Option<[u8; 3]> {
+    let val = parse_override_hex(raw)?;
     let r = (val & 0xFF) as u8;
     let g = ((val >> 8) & 0xFF) as u8;
     let b = ((val >> 16) & 0xFF) as u8;
@@ -1929,29 +1824,8 @@ fn parse_override_color(raw: &str) -> Option<[u8; 3]> {
 }
 
 fn parse_override_alpha(raw: &str) -> Option<u8> {
-    let s = raw.trim();
-    let hex_raw = s
-        .strip_prefix("&H")
-        .or_else(|| s.strip_prefix("&h"))
-        .or_else(|| s.strip_prefix("H"))
-        .or_else(|| s.strip_prefix("h"))
-        .unwrap_or(s);
-    let hex_end = hex_raw
-        .bytes()
-        .take_while(|b| b.is_ascii_hexdigit())
-        .count();
-    if hex_end == 0 {
-        return None;
-    }
-    let hex = &hex_raw[..hex_end];
-    let hex = if hex.len() > 8 {
-        &hex[hex.len() - 8..]
-    } else {
-        hex
-    };
-    let val = u32::from_str_radix(hex, 16).ok()?;
-    let ass_a = (val & 0xFF) as u8;
-    Some(255 - ass_a)
+    let val = parse_override_hex(raw)?;
+    Some(255 - (val & 0xFF) as u8)
 }
 
 #[cfg(test)]

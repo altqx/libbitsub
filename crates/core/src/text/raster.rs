@@ -20,7 +20,7 @@ use swash::zeno::{
 };
 use swash::{CacheKey, FontRef};
 use unicode_bidi::{BidiClass, BidiDataSource, BidiInfo};
-use unicode_linebreak::{BreakOpportunity, linebreaks};
+use unicode_linebreak::linebreaks;
 
 use crate::encode::{
     EncodeCue, EncodeError, EncodeRegion, FadeSpec, PixelBuffer, blend_rgba_pixel,
@@ -539,46 +539,11 @@ struct FontResolver<'a> {
 }
 
 impl<'a> FontResolver<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        engine_db: &'a Database,
-        engine_family_index: &'a FamilyIndex,
-        engine_cache: &'a mut HashMap<FontId, LoadedFace>,
-        engine_cmap_pages: &'a mut HashMap<FontId, [u64; 5]>,
-        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
-        engine_file_bytes_cache: &'a mut FileBytesCache,
-        embedded_db: &'a Database,
-        embedded_family_index: &'a FamilyIndex,
-        embedded_cache: &'a mut HashMap<FontId, LoadedFace>,
-        sorted_fallback_cache: &'a mut HashMap<(u16, bool), Vec<FallbackCandidate>>,
-        primary_cache: &'a mut HashMap<(String, u16, bool), Option<MatchedFace>>,
-        char_fallback_cache: &'a mut HashMap<(char, u16, bool, FontKey), MatchedFace>,
-    ) -> Self {
-        Self {
-            engine_db,
-            engine_family_index,
-            engine_cache,
-            engine_cmap_pages,
-            #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
-            engine_file_bytes_cache,
-            embedded_db,
-            embedded_family_index,
-            embedded_cache,
-            sorted_fallback_cache,
-            primary_cache,
-            char_fallback_cache,
-        }
-    }
-
     fn total_face_count(&self) -> usize {
         self.embedded_db.len() + self.engine_db.len()
     }
 
     fn get_face(&mut self, key: FontKey) -> Option<&LoadedFace> {
-        self.get_face_mut(key).map(|f| &*f)
-    }
-
-    fn get_face_mut(&mut self, key: FontKey) -> Option<&mut LoadedFace> {
         match key {
             FontKey::Engine(id) => {
                 if !self.engine_cache.contains_key(&id) {
@@ -590,7 +555,7 @@ impl<'a> FontResolver<'a> {
                     )?;
                     self.engine_cache.insert(id, loaded);
                 }
-                self.engine_cache.get_mut(&id)
+                self.engine_cache.get(&id)
             }
             FontKey::Embedded(id) => {
                 if !self.embedded_cache.contains_key(&id) {
@@ -602,7 +567,7 @@ impl<'a> FontResolver<'a> {
                     )?;
                     self.embedded_cache.insert(id, loaded);
                 }
-                self.embedded_cache.get_mut(&id)
+                self.embedded_cache.get(&id)
             }
         }
     }
@@ -935,7 +900,6 @@ struct GlyphMaskCache {
     max_entries: usize,
     max_bytes: usize,
     hits: u64,
-    misses: u64,
     evictions: u64,
 }
 
@@ -960,7 +924,6 @@ impl GlyphMaskCache {
             max_entries,
             max_bytes,
             hits: 0,
-            misses: 0,
             evictions: 0,
         }
     }
@@ -1027,10 +990,7 @@ impl GlyphMaskCache {
     }
 
     fn get(&mut self, key: &GlyphMaskKey) -> Option<CachedGlyphMask> {
-        let Some(&idx) = self.map.get(key) else {
-            self.misses += 1;
-            return None;
-        };
+        let &idx = self.map.get(key)?;
         self.hits += 1;
         if self.head != Some(idx) {
             self.detach(idx);
@@ -1197,37 +1157,30 @@ impl FontStore {
             self.last_fallbacks.extend(fallbacks.iter().cloned());
         }
 
-        if !has_embedded {
-            FontResolver::new(
-                &self.db,
-                &self.family_index,
-                &mut self.face_cache,
-                &mut self.cmap_pages_cache,
-                #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
-                &mut self.file_bytes_cache,
+        let (embedded_db, embedded_family_index, embedded_cache) = if !has_embedded {
+            (
                 &self.empty_embedded_db,
                 &self.empty_embedded_family_index,
                 &mut self.empty_embedded_cache,
-                &mut self.sorted_fallback_cache,
-                &mut self.primary_cache,
-                &mut self.char_fallback_cache,
             )
         } else {
             let cached = self.embedded_fonts_cache.as_mut().unwrap();
-            FontResolver::new(
-                &self.db,
-                &self.family_index,
-                &mut self.face_cache,
-                &mut self.cmap_pages_cache,
-                #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
-                &mut self.file_bytes_cache,
-                &cached.db,
-                &cached.family_index,
-                &mut cached.face_cache,
-                &mut self.sorted_fallback_cache,
-                &mut self.primary_cache,
-                &mut self.char_fallback_cache,
-            )
+            (&cached.db, &cached.family_index, &mut cached.face_cache)
+        };
+
+        FontResolver {
+            engine_db: &self.db,
+            engine_family_index: &self.family_index,
+            engine_cache: &mut self.face_cache,
+            engine_cmap_pages: &mut self.cmap_pages_cache,
+            #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+            engine_file_bytes_cache: &mut self.file_bytes_cache,
+            embedded_db,
+            embedded_family_index,
+            embedded_cache,
+            sorted_fallback_cache: &mut self.sorted_fallback_cache,
+            primary_cache: &mut self.primary_cache,
+            char_fallback_cache: &mut self.char_fallback_cache,
         }
     }
 }
@@ -1568,22 +1521,10 @@ impl TextSubtitleEngine {
                 }
             }
 
-            let needs_sampling = if fps <= 0.0 {
-                active.iter().any(|&(_, ev)| {
-                    event_has_non_simple_fade_continuous_anim(ev)
-                        || matches!(
-                            ev.fade,
-                            Some(FadeEffect::Simple {
-                                fade_in_ms,
-                                fade_out_ms
-                            }) if fade_in_ms > 0 || fade_out_ms > 0
-                        )
-                })
-            } else {
-                active
+            let needs_sampling = fps > 0.0
+                && active
                     .iter()
-                    .any(|&(_, ev)| event_is_varying_in_segment(ev, seg_start, seg_end))
-            };
+                    .any(|&(_, ev)| event_is_varying_in_segment(ev, seg_start, seg_end));
 
             if !needs_sampling {
                 let sample_t = seg_start + (seg_end - seg_start) / 2;
@@ -1594,36 +1535,6 @@ impl TextSubtitleEngine {
                     seg_start,
                     seg_end,
                     sample_t,
-                    options,
-                    SimpleFadeApplication::Apply,
-                    &mut doc_cache,
-                    &mut resolver,
-                    &mut self.scale_ctx,
-                    &mut self.zeno_scratch,
-                    &mut self.glyph_cache,
-                    &mut self.blur_scratch,
-                )?;
-                if !regions.is_empty() {
-                    push_or_merge_cue(
-                        &mut out_cues,
-                        EncodeCue {
-                            start_ms: seg_start,
-                            end_ms: seg_end,
-                            regions,
-                            forced: any_forced,
-                            fade: None,
-                        },
-                    );
-                }
-            } else if fps <= 0.0 {
-                let mid_t = seg_start + (seg_end - seg_start) / 2;
-                let regions = render_frame_cached(
-                    doc,
-                    &active,
-                    seg_id,
-                    seg_start,
-                    seg_end,
-                    mid_t,
                     options,
                     SimpleFadeApplication::Apply,
                     &mut doc_cache,
@@ -2173,20 +2084,7 @@ impl ResolvedSpanStyle {
         play_res_x: f32,
         play_res_y: f32,
     ) {
-        let t1 = tr.t1_ms.map(|v| v as f32).unwrap_or(0.0);
-        let t2 = tr.t2_ms.map(|v| v as f32).unwrap_or(dur_ms);
-        let k = if rel_ms <= t1 {
-            0.0
-        } else if rel_ms >= t2 || t2 <= t1 {
-            1.0
-        } else {
-            let u = ((rel_ms - t1) / (t2 - t1)).clamp(0.0, 1.0);
-            if tr.accel > 0.0 && (tr.accel - 1.0).abs() > 1e-6 {
-                u.powf(tr.accel)
-            } else {
-                u
-            }
-        };
+        let k = eval_transform_progress(tr, rel_ms, dur_ms);
         if k <= 0.0 {
             return;
         }
@@ -2267,47 +2165,7 @@ impl ResolvedSpanStyle {
                 OverrideOp::ShearY(s) => self.shear_y = lerp(self.shear_y, *s, k),
                 OverrideOp::DrawingBaselineOffset(p) => self.pbo = lerp(self.pbo, *p, k),
                 OverrideOp::Clip(target_clip) => {
-                    if let ClipSpec {
-                        inverse: tgt_inv,
-                        shape:
-                            ClipShape::Rect {
-                                x1: bx1,
-                                y1: by1,
-                                x2: bx2,
-                                y2: by2,
-                            },
-                    } = target_clip
-                    {
-                        let start_rect = match event_clip.as_ref() {
-                            Some(ClipSpec {
-                                inverse: cur_inv,
-                                shape:
-                                    ClipShape::Rect {
-                                        x1: ax1,
-                                        y1: ay1,
-                                        x2: ax2,
-                                        y2: ay2,
-                                    },
-                            }) if cur_inv == tgt_inv => Some((*ax1, *ay1, *ax2, *ay2)),
-                            None => Some((0.0, 0.0, play_res_x, play_res_y)),
-                            _ => None,
-                        };
-                        if let Some((ax1, ay1, ax2, ay2)) = start_rect {
-                            *event_clip = Some(ClipSpec {
-                                inverse: *tgt_inv,
-                                shape: ClipShape::Rect {
-                                    x1: lerp(ax1, *bx1, k),
-                                    y1: lerp(ay1, *by1, k),
-                                    x2: lerp(ax2, *bx2, k),
-                                    y2: lerp(ay2, *by2, k),
-                                },
-                            });
-                        } else if k >= 0.5 {
-                            *event_clip = Some(target_clip.clone());
-                        }
-                    } else if k >= 0.5 {
-                        *event_clip = Some(target_clip.clone());
-                    }
+                    apply_interpolated_clip(event_clip, target_clip, k, play_res_x, play_res_y);
                 }
                 other => {
                     if k >= 0.5 {
@@ -2337,6 +2195,77 @@ fn f32_to_rgba(c: [f32; 4]) -> [u8; 4] {
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+fn eval_transform_progress(tr: &AnimatedTransform, rel_ms: f32, dur_ms: f32) -> f32 {
+    let t1 = tr.t1_ms.map(|v| v as f32).unwrap_or(0.0);
+    let t2 = tr.t2_ms.map(|v| v as f32).unwrap_or(dur_ms);
+    if rel_ms <= t1 {
+        0.0
+    } else if rel_ms >= t2 || t2 <= t1 {
+        1.0
+    } else {
+        let u = ((rel_ms - t1) / (t2 - t1)).clamp(0.0, 1.0);
+        if tr.accel > 0.0 && (tr.accel - 1.0).abs() > 1e-6 {
+            u.powf(tr.accel)
+        } else {
+            u
+        }
+    }
+}
+
+fn apply_interpolated_clip(
+    event_clip: &mut Option<ClipSpec>,
+    target_clip: &ClipSpec,
+    k: f32,
+    play_res_x: f32,
+    play_res_y: f32,
+) {
+    if k >= 1.0 {
+        *event_clip = Some(target_clip.clone());
+        return;
+    }
+    if let ClipSpec {
+        inverse: tgt_inv,
+        shape:
+            ClipShape::Rect {
+                x1: bx1,
+                y1: by1,
+                x2: bx2,
+                y2: by2,
+            },
+    } = target_clip
+    {
+        let start_rect = match event_clip.as_ref() {
+            Some(ClipSpec {
+                inverse: cur_inv,
+                shape:
+                    ClipShape::Rect {
+                        x1: ax1,
+                        y1: ay1,
+                        x2: ax2,
+                        y2: ay2,
+                    },
+            }) if cur_inv == tgt_inv => Some((*ax1, *ay1, *ax2, *ay2)),
+            None => Some((0.0, 0.0, play_res_x, play_res_y)),
+            _ => None,
+        };
+        if let Some((ax1, ay1, ax2, ay2)) = start_rect {
+            *event_clip = Some(ClipSpec {
+                inverse: *tgt_inv,
+                shape: ClipShape::Rect {
+                    x1: lerp(ax1, *bx1, k),
+                    y1: lerp(ay1, *by1, k),
+                    x2: lerp(ax2, *bx2, k),
+                    y2: lerp(ay2, *by2, k),
+                },
+            });
+            return;
+        }
+    }
+    if k >= 0.5 {
+        *event_clip = Some(target_clip.clone());
+    }
 }
 
 fn find_style_by_name<'a>(doc: &'a ParsedTextDocument, name: &str) -> Option<&'a TextStyle> {
@@ -2779,6 +2708,7 @@ fn bspline_segment_to_bezier(p1: Point, p2: Point, p3: Point) -> (Point, Point, 
     (c1, c2, end)
 }
 
+#[derive(Clone)]
 struct AlphaMask {
     left: i32,
     top: i32,
@@ -3166,20 +3096,14 @@ fn trapezoid_horiz_pass(
                 let lf1 = s1[x - rp1];
                 let lf2 = s2[x - rp1];
                 let lf3 = s3[x - rp1];
-                let has_rf = x + rp1 < w;
-                let (rf0, rf1, rf2, rf3) = if has_rf {
-                    (s0[x + rp1], s1[x + rp1], s2[x + rp1], s3[x + rp1])
-                } else {
-                    (0.0, 0.0, 0.0, 0.0)
-                };
-                d0[x] = (a0 + alpha * (lf0 + rf0)) * inv_s;
-                d1[x] = (a1 + alpha * (lf1 + rf1)) * inv_s;
-                d2[x] = (a2 + alpha * (lf2 + rf2)) * inv_s;
-                d3[x] = (a3 + alpha * (lf3 + rf3)) * inv_s;
-                a0 += rf0 - s0[x - r];
-                a1 += rf1 - s1[x - r];
-                a2 += rf2 - s2[x - r];
-                a3 += rf3 - s3[x - r];
+                d0[x] = (a0 + alpha * lf0) * inv_s;
+                d1[x] = (a1 + alpha * lf1) * inv_s;
+                d2[x] = (a2 + alpha * lf2) * inv_s;
+                d3[x] = (a3 + alpha * lf3) * inv_s;
+                a0 -= s0[x - r];
+                a1 -= s1[x - r];
+                a2 -= s2[x - r];
+                a3 -= s3[x - r];
             }
             y += 4;
         }
@@ -3207,9 +3131,8 @@ fn trapezoid_horiz_pass(
             }
             for x in right_start..w {
                 let lf = srow[x - rp1];
-                let rf = if x + rp1 < w { srow[x + rp1] } else { 0.0 };
-                drow[x] = (acc + alpha * (lf + rf)) * inv_s;
-                acc += rf - srow[x - r];
+                drow[x] = (acc + alpha * lf) * inv_s;
+                acc -= srow[x - r];
             }
         }
     } else {
@@ -3259,7 +3182,7 @@ fn trapezoid_vert_pass(
         let has_bot_f = y + rp1 < h;
         let has_sub = y >= r;
 
-        if has_top_f && has_bot_f && has_sub {
+        if has_top_f && has_bot_f {
             let top_f = &src[(y - rp1) * w..(y - r) * w];
             let sub_r = &src[(y - r) * w..(y - r + 1) * w];
             let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
@@ -3270,30 +3193,19 @@ fn trapezoid_vert_pass(
                 col_sum[x] = cs + bf - sub_r[x];
             }
         } else {
-            match (has_top_f, has_bot_f) {
-                (true, true) => {
-                    let top_f = &src[(y - rp1) * w..(y - r) * w];
-                    let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
-                    for x in 0..w {
-                        drow[x] = (col_sum[x] + alpha * (top_f[x] + bot_f[x])) * inv_s;
-                    }
+            if has_top_f {
+                let top_f = &src[(y - rp1) * w..(y - r) * w];
+                for x in 0..w {
+                    drow[x] = (col_sum[x] + alpha * top_f[x]) * inv_s;
                 }
-                (true, false) => {
-                    let top_f = &src[(y - rp1) * w..(y - r) * w];
-                    for x in 0..w {
-                        drow[x] = (col_sum[x] + alpha * top_f[x]) * inv_s;
-                    }
+            } else if has_bot_f {
+                let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
+                for x in 0..w {
+                    drow[x] = (col_sum[x] + alpha * bot_f[x]) * inv_s;
                 }
-                (false, true) => {
-                    let bot_f = &src[(y + rp1) * w..(y + rp1 + 1) * w];
-                    for x in 0..w {
-                        drow[x] = (col_sum[x] + alpha * bot_f[x]) * inv_s;
-                    }
-                }
-                (false, false) => {
-                    for x in 0..w {
-                        drow[x] = col_sum[x] * inv_s;
-                    }
+            } else {
+                for x in 0..w {
+                    drow[x] = col_sum[x] * inv_s;
                 }
             }
             if y + 1 < h {
@@ -3384,6 +3296,7 @@ struct PreparedDrawing {
     descent: f32,
 }
 
+#[derive(Default)]
 struct Paragraph {
     text: String,
     byte_to_span: Vec<usize>,
@@ -3414,6 +3327,21 @@ struct ShapedLine {
     line_height: f32,
 }
 
+impl ShapedLine {
+    fn empty(spans: &[PreparedSpan], scales: RenderScales) -> Self {
+        let fallback_h = spans
+            .first()
+            .map(|s| s.style.font_size * scales.scale_y * (s.style.scale_y / 100.0))
+            .unwrap_or(24.0);
+        Self {
+            glyphs: Vec::new(),
+            width: 0.0,
+            ascent: fallback_h * 0.8,
+            line_height: fallback_h,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shape_line_range(
     para_idx: usize,
@@ -3432,16 +3360,7 @@ fn shape_line_range(
     }
 
     if trimmed.is_empty() {
-        let fallback_h = spans
-            .first()
-            .map(|s| s.style.font_size * scales.scale_y * (s.style.scale_y / 100.0))
-            .unwrap_or(24.0);
-        return Ok(ShapedLine {
-            glyphs: Vec::new(),
-            width: 0.0,
-            ascent: fallback_h * 0.8,
-            line_height: fallback_h,
-        });
+        return Ok(ShapedLine::empty(spans, scales));
     }
 
     let (levels, visual_runs) = bidi_info.visual_runs(bidi_para, trimmed.clone());
@@ -3637,16 +3556,7 @@ fn wrap_paragraph(
     resolver: &mut FontResolver<'_>,
 ) -> Result<Vec<ShapedLine>, EncodeError> {
     if para.text.is_empty() {
-        let fallback_h = spans
-            .first()
-            .map(|s| s.style.font_size * scales.scale_y * (s.style.scale_y / 100.0))
-            .unwrap_or(24.0);
-        return Ok(vec![ShapedLine {
-            glyphs: Vec::new(),
-            width: 0.0,
-            ascent: fallback_h * 0.8,
-            line_height: fallback_h,
-        }]);
+        return Ok(vec![ShapedLine::empty(spans, scales)]);
     }
 
     let bidi_info = BidiInfo::new_with_data_source(&SwashBidiDataSource, &para.text, None);
@@ -3676,12 +3586,8 @@ fn wrap_paragraph(
     }
 
     let mut break_offsets: Vec<usize> = vec![0];
-    for (offset, opp) in linebreaks(&para.text) {
-        if offset > 0
-            && offset <= para.text.len()
-            && matches!(opp, BreakOpportunity::Allowed | BreakOpportunity::Mandatory)
-            && *break_offsets.last().unwrap() != offset
-        {
+    for (offset, _) in linebreaks(&para.text) {
+        if offset > 0 && offset <= para.text.len() && *break_offsets.last().unwrap() != offset {
             break_offsets.push(offset);
         }
     }
@@ -3787,11 +3693,7 @@ fn wrap_paragraph(
                         0.0
                     };
                     let diff = w - ideal_w;
-                    let dir_bias = if top_wider {
-                        -w * line_bias_weight
-                    } else {
-                        -w * line_bias_weight
-                    };
+                    let dir_bias = -w * line_bias_weight;
                     let cost = prev_cost + overflow_pen + diff * diff + dir_bias;
                     if cost < dp[l][end].0 {
                         dp[l][end] = (cost, start);
@@ -4021,12 +3923,7 @@ fn layout_event<'a>(
     let mut effective_clip = event.clip.clone();
     let mut prepared_spans: Vec<PreparedSpan> = Vec::with_capacity(event.spans.len());
 
-    let mut paragraphs: Vec<Paragraph> = vec![Paragraph {
-        text: String::new(),
-        byte_to_span: Vec::new(),
-        byte_to_drawing: Vec::new(),
-        drawings: Vec::new(),
-    }];
+    let mut paragraphs: Vec<Paragraph> = vec![Paragraph::default()];
 
     let mut has_any_visible_content = false;
 
@@ -4056,27 +3953,17 @@ fn layout_event<'a>(
 
         let span_idx = prepared_spans.len();
         prepared_spans.push(PreparedSpan {
-            style: st.clone(),
+            style: st,
             karaoke: span.karaoke,
         });
 
         match &span.content {
             SpanContent::HardBreak => {
-                paragraphs.push(Paragraph {
-                    text: String::new(),
-                    byte_to_span: Vec::new(),
-                    byte_to_drawing: Vec::new(),
-                    drawings: Vec::new(),
-                });
+                paragraphs.push(Paragraph::default());
             }
             SpanContent::SoftBreak => {
                 if wrap_style == 2 {
-                    paragraphs.push(Paragraph {
-                        text: String::new(),
-                        byte_to_span: Vec::new(),
-                        byte_to_drawing: Vec::new(),
-                        drawings: Vec::new(),
-                    });
+                    paragraphs.push(Paragraph::default());
                 } else {
                     let p = paragraphs.last_mut().unwrap();
                     p.text.push(' ');
@@ -4085,15 +3972,9 @@ fn layout_event<'a>(
                 }
             }
             SpanContent::Text(txt) => {
-                let parts: Vec<&str> = txt.split('\n').collect();
-                for (pi, part) in parts.iter().enumerate() {
+                for (pi, part) in txt.split('\n').enumerate() {
                     if pi > 0 {
-                        paragraphs.push(Paragraph {
-                            text: String::new(),
-                            byte_to_span: Vec::new(),
-                            byte_to_drawing: Vec::new(),
-                            drawings: Vec::new(),
-                        });
+                        paragraphs.push(Paragraph::default());
                     }
                     if !part.is_empty() {
                         if resolver.total_face_count() == 0 {
@@ -4113,6 +3994,7 @@ fn layout_event<'a>(
                 }
             }
             SpanContent::Drawing { scale, commands } => {
+                let st = &prepared_spans[span_idx].style;
                 let sx = scales.scale_x * (st.scale_x / 100.0);
                 let sy = scales.scale_y * (st.scale_y / 100.0);
                 let mut path = build_drawing_path(commands, *scale, sx, sy);
@@ -4416,11 +4298,6 @@ impl MaskBuf {
             MaskBuf::Shared(a) => a.to_vec(),
         }
     }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
 }
 
 struct PlacedMask {
@@ -4489,31 +4366,16 @@ fn compose_placed_masks(mut pieces: Vec<PlacedMask>) -> AlphaMask {
     let mut max_x = i32::MIN;
     let mut max_y = i32::MIN;
     for p in &pieces {
-        if p.width == 0 || p.height == 0 || p.data.is_empty() {
-            continue;
-        }
         min_x = min_x.min(p.left);
         min_y = min_y.min(p.top);
         max_x = max_x.max(p.left + p.width as i32);
         max_y = max_y.max(p.top + p.height as i32);
-    }
-    if min_x >= max_x || min_y >= max_y {
-        return AlphaMask {
-            left: 0,
-            top: 0,
-            width: 0,
-            height: 0,
-            data: Vec::new(),
-        };
     }
 
     let w = (max_x - min_x) as usize;
     let h = (max_y - min_y) as usize;
     let mut data = vec![0u8; w * h];
     for p in &pieces {
-        if p.width == 0 || p.height == 0 || p.data.is_empty() {
-            continue;
-        }
         let ox = (p.left - min_x) as usize;
         let oy = (p.top - min_y) as usize;
         let src = p.data.as_slice();
@@ -4662,7 +4524,48 @@ fn build_glyph_outline_path(
     raw_path
 }
 
-#[allow(clippy::too_many_arguments)]
+struct EventPieces {
+    shadow: Vec<ColorPiece>,
+    outline: Vec<ColorPiece>,
+    fill: Vec<ColorPiece>,
+}
+
+impl EventPieces {
+    fn iter(&self) -> impl Iterator<Item = &ColorPiece> {
+        self.shadow
+            .iter()
+            .chain(self.outline.iter())
+            .chain(self.fill.iter())
+    }
+
+    fn bounds(&self) -> Option<(i32, i32, i32, i32)> {
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+
+        for piece in self.iter() {
+            if piece.mask.is_empty() {
+                continue;
+            }
+            min_x = min_x.min(piece.mask.left);
+            min_y = min_y.min(piece.mask.top);
+            max_x = max_x.max(piece.mask.left + piece.mask.width as i32);
+            max_y = max_y.max(piece.mask.top + piece.mask.height as i32);
+        }
+
+        (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+    }
+
+    fn blit_rgba(&self, min_x: i32, min_y: i32, width: usize, height: usize) -> Vec<u8> {
+        let mut rgba = vec![0u8; width * height * 4];
+        for piece in self.iter() {
+            blit_piece(&mut rgba, min_x, min_y, width, height, piece);
+        }
+        rgba
+    }
+}
+
 fn build_event_pieces(
     ev: &LaidOutEvent<'_>,
     scales: RenderScales,
@@ -4671,7 +4574,7 @@ fn build_event_pieces(
     scratch: &mut Scratch,
     glyph_cache: &mut GlyphMaskCache,
     blur_scratch: &mut BlurScratch,
-) -> (Vec<ColorPiece>, Vec<ColorPiece>, Vec<ColorPiece>) {
+) -> EventPieces {
     let h_align = (ev.alignment - 1) % 3;
     let (org_x, org_y) = match ev.event.origin {
         Some((ox, oy)) => (ox * scales.scale_x, oy * scales.scale_y),
@@ -5254,13 +5157,7 @@ fn build_event_pieces(
         if want_shadow {
             let shad_src = match &outline_blurred {
                 Some(om) if !om.is_empty() => union_masks(&fill_blurred, om),
-                _ => AlphaMask {
-                    left: fill_blurred.left,
-                    top: fill_blurred.top,
-                    width: fill_blurred.width,
-                    height: fill_blurred.height,
-                    data: fill_blurred.data.clone(),
-                },
+                _ => fill_blurred.clone(),
             };
             if !shad_src.is_empty() {
                 shadow_pieces.push(ColorPiece {
@@ -5305,7 +5202,11 @@ fn build_event_pieces(
         }
     }
 
-    (shadow_pieces, outline_pieces, fill_pieces)
+    EventPieces {
+        shadow: shadow_pieces,
+        outline: outline_pieces,
+        fill: fill_pieces,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5318,8 +5219,8 @@ fn rasterize_event_clamped(
     scratch: &mut Scratch,
     glyph_cache: &mut GlyphMaskCache,
     blur_scratch: &mut BlurScratch,
-) -> Result<Option<EncodeRegion>, EncodeError> {
-    let (shadow_pieces, outline_pieces, fill_pieces) = build_event_pieces(
+) -> Option<EncodeRegion> {
+    let pieces = build_event_pieces(
         ev,
         scales,
         resolver,
@@ -5328,48 +5229,22 @@ fn rasterize_event_clamped(
         glyph_cache,
         blur_scratch,
     );
-
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
-
-    for piece in shadow_pieces
-        .iter()
-        .chain(outline_pieces.iter())
-        .chain(fill_pieces.iter())
-    {
-        if piece.mask.is_empty() {
-            continue;
-        }
-        min_x = min_x.min(piece.mask.left);
-        min_y = min_y.min(piece.mask.top);
-        max_x = max_x.max(piece.mask.left + piece.mask.width as i32);
-        max_y = max_y.max(piece.mask.top + piece.mask.height as i32);
-    }
+    let (raw_min_x, raw_min_y, raw_max_x, raw_max_y) = pieces.bounds()?;
 
     let sw = scales.screen_w as i32;
     let sh = scales.screen_h as i32;
-    min_x = min_x.clamp(0, sw);
-    min_y = min_y.clamp(0, sh);
-    max_x = max_x.clamp(0, sw);
-    max_y = max_y.clamp(0, sh);
+    let min_x = raw_min_x.clamp(0, sw);
+    let min_y = raw_min_y.clamp(0, sh);
+    let max_x = raw_max_x.clamp(0, sw);
+    let max_y = raw_max_y.clamp(0, sh);
 
     if min_x >= max_x || min_y >= max_y {
-        return Ok(None);
+        return None;
     }
 
     let cw = (max_x - min_x) as usize;
     let ch = (max_y - min_y) as usize;
-    let mut rgba = vec![0u8; cw * ch * 4];
-
-    for piece in shadow_pieces
-        .iter()
-        .chain(outline_pieces.iter())
-        .chain(fill_pieces.iter())
-    {
-        blit_piece(&mut rgba, min_x, min_y, cw, ch, piece);
-    }
+    let mut rgba = pieces.blit_rgba(min_x, min_y, cw, ch);
 
     if ev.fade_alpha < 0.999 {
         for px in rgba.chunks_exact_mut(4) {
@@ -5388,29 +5263,7 @@ fn rasterize_event_clamped(
     }
 
     let region = EncodeRegion::from_rgba(min_x as u16, min_y as u16, cw as u16, ch as u16, rgba);
-    Ok(region.trim_transparent())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rasterize_event(
-    ev: &LaidOutEvent<'_>,
-    scales: RenderScales,
-    resolver: &mut FontResolver<'_>,
-    scale_ctx: &mut ScaleContext,
-    scratch: &mut Scratch,
-    glyph_cache: &mut GlyphMaskCache,
-    blur_scratch: &mut BlurScratch,
-) -> Result<Option<EncodeRegion>, EncodeError> {
-    rasterize_event_clamped(
-        ev,
-        scales,
-        false,
-        resolver,
-        scale_ctx,
-        scratch,
-        glyph_cache,
-        blur_scratch,
-    )
+    region.trim_transparent()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5424,7 +5277,7 @@ fn rasterize_event_unclamped(
     glyph_cache: &mut GlyphMaskCache,
     blur_scratch: &mut BlurScratch,
 ) -> UnclampedRasterResult {
-    let (shadow_pieces, outline_pieces, fill_pieces) = build_event_pieces(
+    let pieces = build_event_pieces(
         ev,
         scales,
         resolver,
@@ -5433,29 +5286,9 @@ fn rasterize_event_unclamped(
         glyph_cache,
         blur_scratch,
     );
-
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
-
-    for piece in shadow_pieces
-        .iter()
-        .chain(outline_pieces.iter())
-        .chain(fill_pieces.iter())
-    {
-        if piece.mask.is_empty() {
-            continue;
-        }
-        min_x = min_x.min(piece.mask.left);
-        min_y = min_y.min(piece.mask.top);
-        max_x = max_x.max(piece.mask.left + piece.mask.width as i32);
-        max_y = max_y.max(piece.mask.top + piece.mask.height as i32);
-    }
-
-    if min_x >= max_x || min_y >= max_y {
+    let Some((min_x, min_y, max_x, max_y)) = pieces.bounds() else {
         return UnclampedRasterResult::Empty;
-    }
+    };
 
     let cw = (max_x - min_x) as usize;
     let ch = (max_y - min_y) as usize;
@@ -5463,15 +5296,7 @@ fn rasterize_event_unclamped(
         return UnclampedRasterResult::TooLarge;
     }
 
-    let mut rgba = vec![0u8; cw * ch * 4];
-    for piece in shadow_pieces
-        .iter()
-        .chain(outline_pieces.iter())
-        .chain(fill_pieces.iter())
-    {
-        blit_piece(&mut rgba, min_x, min_y, cw, ch, piece);
-    }
-
+    let rgba = pieces.blit_rgba(min_x, min_y, cw, ch);
     match trim_rgba_signed(min_x, min_y, cw, ch, rgba) {
         Some(bmp) => UnclampedRasterResult::Bitmap(bmp),
         None => UnclampedRasterResult::Empty,
@@ -5480,22 +5305,10 @@ fn rasterize_event_unclamped(
 
 fn union_masks(a: &AlphaMask, b: &AlphaMask) -> AlphaMask {
     if a.is_empty() {
-        return AlphaMask {
-            left: b.left,
-            top: b.top,
-            width: b.width,
-            height: b.height,
-            data: b.data.clone(),
-        };
+        return b.clone();
     }
     if b.is_empty() {
-        return AlphaMask {
-            left: a.left,
-            top: a.top,
-            width: a.width,
-            height: a.height,
-            data: a.data.clone(),
-        };
+        return a.clone();
     }
     let left = a.left.min(b.left);
     let top = a.top.min(b.top);
@@ -5871,68 +5684,19 @@ fn eval_event_rect_clip_at(
             }
         }
         for tr in &span.transforms {
-            let t1 = tr.t1_ms.map(|v| v as f32).unwrap_or(0.0);
-            let t2 = tr.t2_ms.map(|v| v as f32).unwrap_or(dur_ms);
-            let k = if rel_ms <= t1 {
-                0.0
-            } else if rel_ms >= t2 || t2 <= t1 {
-                1.0
-            } else {
-                let u = ((rel_ms - t1) / (t2 - t1)).clamp(0.0, 1.0);
-                if tr.accel > 0.0 && (tr.accel - 1.0).abs() > 1e-6 {
-                    u.powf(tr.accel)
-                } else {
-                    u
-                }
-            };
+            let k = eval_transform_progress(tr, rel_ms, dur_ms);
             if k <= 0.0 {
                 continue;
             }
             for op in &tr.ops {
                 if let OverrideOp::Clip(target_clip) = op {
-                    if k >= 1.0 {
-                        effective_clip = Some(target_clip.clone());
-                    } else if let ClipSpec {
-                        inverse: tgt_inv,
-                        shape:
-                            ClipShape::Rect {
-                                x1: bx1,
-                                y1: by1,
-                                x2: bx2,
-                                y2: by2,
-                            },
-                    } = target_clip
-                    {
-                        let start_rect = match effective_clip.as_ref() {
-                            Some(ClipSpec {
-                                inverse: cur_inv,
-                                shape:
-                                    ClipShape::Rect {
-                                        x1: ax1,
-                                        y1: ay1,
-                                        x2: ax2,
-                                        y2: ay2,
-                                    },
-                            }) if cur_inv == tgt_inv => Some((*ax1, *ay1, *ax2, *ay2)),
-                            None => Some((0.0, 0.0, scales.play_res_x, scales.play_res_y)),
-                            _ => None,
-                        };
-                        if let Some((ax1, ay1, ax2, ay2)) = start_rect {
-                            effective_clip = Some(ClipSpec {
-                                inverse: *tgt_inv,
-                                shape: ClipShape::Rect {
-                                    x1: lerp(ax1, *bx1, k),
-                                    y1: lerp(ay1, *by1, k),
-                                    x2: lerp(ax2, *bx2, k),
-                                    y2: lerp(ay2, *by2, k),
-                                },
-                            });
-                        } else if k >= 0.5 {
-                            effective_clip = Some(target_clip.clone());
-                        }
-                    } else if k >= 0.5 {
-                        effective_clip = Some(target_clip.clone());
-                    }
+                    apply_interpolated_clip(
+                        &mut effective_clip,
+                        target_clip,
+                        k,
+                        scales.play_res_x,
+                        scales.play_res_y,
+                    );
                 }
             }
         }
@@ -6328,7 +6092,7 @@ fn render_frame_cached(
                                 scratch,
                                 glyph_cache,
                                 blur_scratch,
-                            )?;
+                            );
                             cache.region_bases.insert(
                                 item.idx,
                                 CachedRegionBase {
@@ -6377,15 +6141,16 @@ fn render_frame_cached(
                             resolver,
                         )? {
                             let cbox = lo.collision_box();
-                            let region = rasterize_event(
+                            let region = rasterize_event_clamped(
                                 &lo,
                                 scales,
+                                false,
                                 resolver,
                                 scale_ctx,
                                 scratch,
                                 glyph_cache,
                                 blur_scratch,
-                            )?;
+                            );
                             cache.segment_statics.insert(
                                 item.idx,
                                 CachedSegmentStatic {
@@ -6480,7 +6245,7 @@ fn render_frame_cached(
                             scratch,
                             glyph_cache,
                             blur_scratch,
-                        )?;
+                        );
                         cache.region_bases.insert(
                             item.idx,
                             CachedRegionBase {
@@ -6642,15 +6407,16 @@ fn render_frame_cached(
                         false,
                         resolver,
                     )? {
-                        if let Some(reg) = rasterize_event(
+                        if let Some(reg) = rasterize_event_clamped(
                             &lo,
                             scales,
+                            false,
                             resolver,
                             scale_ctx,
                             scratch,
                             glyph_cache,
                             blur_scratch,
-                        )? {
+                        ) {
                             regions.push(reg);
                         }
                     }
@@ -6688,15 +6454,16 @@ fn render_frame_cached(
                             lo.block_y += dy;
                             lo.anchor_y += dy;
                         }
-                        let region = rasterize_event(
+                        let region = rasterize_event_clamped(
                             &lo,
                             scales,
+                            false,
                             resolver,
                             scale_ctx,
                             scratch,
                             glyph_cache,
                             blur_scratch,
-                        )?;
+                        );
                         cache.segment_statics.insert(
                             item.idx,
                             CachedSegmentStatic {
@@ -6747,15 +6514,16 @@ fn render_frame_cached(
                         lo.block_y += dy;
                         lo.anchor_y += dy;
                     }
-                    if let Some(reg) = rasterize_event(
+                    if let Some(reg) = rasterize_event_clamped(
                         &lo,
                         scales,
+                        false,
                         resolver,
                         scale_ctx,
                         scratch,
                         glyph_cache,
                         blur_scratch,
-                    )? {
+                    ) {
                         regions.push(reg);
                     }
                 }
@@ -6819,15 +6587,16 @@ fn render_frame_with_active(
 
     let mut regions = Vec::with_capacity(laid_out.len());
     for lo in &laid_out {
-        if let Some(region) = rasterize_event(
+        if let Some(region) = rasterize_event_clamped(
             lo,
             scales,
+            false,
             resolver,
             scale_ctx,
             scratch,
             glyph_cache,
             blur_scratch,
-        )? {
+        ) {
             regions.push(region);
         }
     }
@@ -6875,13 +6644,7 @@ mod tests {
     }
 
     fn count_opaque_pixels(region: &EncodeRegion) -> usize {
-        match &region.pixels {
-            PixelBuffer::Rgba(buf) => buf.chunks_exact(4).filter(|p| p[3] > 0).count(),
-            PixelBuffer::Indexed { indices, palette } => indices
-                .iter()
-                .filter(|&&i| palette.get(i as usize).is_some_and(|c| c[3] > 0))
-                .count(),
-        }
+        count_color_pixels(region, |p| p[3] > 0)
     }
 
     fn mean_alpha(region: &EncodeRegion) -> f32 {
@@ -6957,6 +6720,25 @@ mod tests {
         ]
     }
 
+    fn make_ass_doc(
+        play_res_x: f32,
+        play_res_y: f32,
+        styles: Vec<TextStyle>,
+        events: Vec<TimedTextEvent>,
+    ) -> ParsedTextDocument {
+        ParsedTextDocument {
+            format: TextFormat::Ass,
+            script_info: ScriptInfo {
+                play_res_x: Some(play_res_x),
+                play_res_y: Some(play_res_y),
+                ..Default::default()
+            },
+            styles,
+            events,
+            embedded_fonts: Vec::new(),
+        }
+    }
+
     #[test]
     fn error_when_zero_fonts_for_text_but_drawings_succeed() {
         let mut engine = TextSubtitleEngine::new();
@@ -6981,17 +6763,12 @@ mod tests {
         style.outline_y = 0.0;
         style.shadow_x = 0.0;
         style.shadow_y = 0.0;
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![make_drawing_event(0, 1000, square_commands(80.0))],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(
+            640.0,
+            360.0,
+            vec![style],
+            vec![make_drawing_event(0, 1000, square_commands(80.0))],
+        );
 
         let cues = engine.render_document(&doc, &opts).unwrap();
         assert_eq!(cues.len(), 1);
@@ -7035,17 +6812,7 @@ mod tests {
             OverrideOp::RotateX(35.0),
         ];
 
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(640.0, 360.0, vec![style], vec![ev]);
 
         let regions = engine.render_event_at_time(&doc, 500, &opts).unwrap();
         assert_eq!(regions.len(), 1);
@@ -7081,17 +6848,7 @@ mod tests {
             },
         });
 
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style.clone()],
-            events: vec![ev_rect_clip],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(640.0, 360.0, vec![style.clone()], vec![ev_rect_clip]);
         let regs = engine.render_event_at_time(&doc, 100, &opts).unwrap();
         assert_eq!(regs.len(), 1);
         assert!(
@@ -7114,17 +6871,7 @@ mod tests {
                 ],
             },
         });
-        let doc2 = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev_vec_iclip],
-            embedded_fonts: Vec::new(),
-        };
+        let doc2 = make_ass_doc(640.0, 360.0, vec![style], vec![ev_vec_iclip]);
         let regs2 = engine.render_event_at_time(&doc2, 100, &opts).unwrap();
         assert_eq!(regs2.len(), 1);
         let filled = count_opaque_pixels(&regs2[0]);
@@ -7148,17 +6895,7 @@ mod tests {
             fade_in_ms: 300,
             fade_out_ms: 300,
         });
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(640.0, 360.0, vec![style], vec![ev]);
 
         let opts_opt = TextRenderOptions {
             screen_width: 640,
@@ -7226,17 +6963,7 @@ mod tests {
             ops: vec![OverrideOp::PrimaryColor([0, 0, 255])],
         });
 
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(640.0, 360.0, vec![style], vec![ev]);
         let opts = TextRenderOptions {
             screen_width: 640,
             screen_height: 360,
@@ -7292,17 +7019,7 @@ mod tests {
             start_offset_ms: 500,
             duration_ms: 500,
         });
-        let doc_k = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style.clone()],
-            events: vec![ev_k],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_k = make_ass_doc(640.0, 360.0, vec![style.clone()], vec![ev_k]);
         let opts = TextRenderOptions {
             screen_width: 640,
             screen_height: 360,
@@ -7326,17 +7043,7 @@ mod tests {
             start_offset_ms: 0,
             duration_ms: 1000,
         });
-        let doc_kf = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev_kf],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_kf = make_ass_doc(640.0, 360.0, vec![style], vec![ev_kf]);
         let r_mid = &engine.render_event_at_time(&doc_kf, 500, &opts).unwrap()[0];
         let yellow_px = count_color_pixels(r_mid, |p| {
             p[3] > 200 && p[0] > 200 && p[1] > 200 && p[2] < 50
@@ -7491,17 +7198,12 @@ mod tests {
             forced: false,
             vtt_box: None,
         };
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![TextStyle::default()],
-            events: vec![styled_ev.clone()],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(
+            640.0,
+            360.0,
+            vec![TextStyle::default()],
+            vec![styled_ev.clone()],
+        );
         let sr = &engine.render_event_at_time(&doc, 200, &opts).unwrap()[0];
         assert!(count_color_pixels(sr, |p| p[3] > 100 && p[0] > 180 && p[1] > 180) > 100);
         assert!(count_color_pixels(sr, |p| p[3] > 80 && p[0] > 150 && p[1] < 80) > 50);
@@ -7590,17 +7292,7 @@ mod tests {
         style.shadow_y = 0.0;
 
         let ev = make_drawing_event(0, 1000, square_commands(60.0));
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(640.0, 360.0, vec![style], vec![ev]);
         let opts = TextRenderOptions {
             screen_width: 640,
             screen_height: 360,
@@ -7644,17 +7336,12 @@ mod tests {
             st.outline_color = AssColor::rgba(0, 0, 200, 255);
             st.back_color = AssColor::rgba(0, 120, 200, 200);
             st.primary_color = AssColor::WHITE;
-            let doc = ParsedTextDocument {
-                format: TextFormat::Ass,
-                script_info: ScriptInfo {
-                    play_res_x: Some(640.0),
-                    play_res_y: Some(360.0),
-                    ..Default::default()
-                },
-                styles: vec![st],
-                events: vec![make_drawing_event(0, 1000, square_commands(40.0))],
-                embedded_fonts: Vec::new(),
-            };
+            let doc = make_ass_doc(
+                640.0,
+                360.0,
+                vec![st],
+                vec![make_drawing_event(0, 1000, square_commands(40.0))],
+            );
             let r = &engine.render_event_at_time(&doc, 100, &opts).unwrap()[0];
             assert!(
                 r.width >= 58 && r.height >= 58,
@@ -7676,17 +7363,7 @@ mod tests {
             start_offset_ms: 500,
             duration_ms: 500,
         });
-        let doc_ko = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![ko_st],
-            events: vec![ev_ko],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_ko = make_ass_doc(640.0, 360.0, vec![ko_st], vec![ev_ko]);
         let cues_ko = engine.render_document(&doc_ko, &opts).unwrap();
         assert_eq!(cues_ko.len(), 2);
         assert_eq!(
@@ -7717,17 +7394,7 @@ mod tests {
             t3: 600,
             t4: 1000,
         });
-        let doc_fade = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![f_st],
-            events: vec![ev_fade],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_fade = make_ass_doc(640.0, 360.0, vec![f_st], vec![ev_fade]);
         assert!(
             engine
                 .render_event_at_time(&doc_fade, 0, &opts)
@@ -7761,17 +7428,7 @@ mod tests {
             left_to_right: false,
             fadeaway_width: 20.0,
         };
-        let doc_b = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![st.clone()],
-            events: vec![ev_banner],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_b = make_ass_doc(640.0, 360.0, vec![st.clone()], vec![ev_banner]);
         let b1 = &engine.render_event_at_time(&doc_b, 400, &opts).unwrap()[0];
         let b2 = &engine.render_event_at_time(&doc_b, 1200, &opts).unwrap()[0];
         assert!(
@@ -7789,17 +7446,7 @@ mod tests {
             delay: 5.0,
             fadeaway_height: 0.0,
         };
-        let doc_s = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![st.clone()],
-            events: vec![ev_scroll],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_s = make_ass_doc(640.0, 360.0, vec![st.clone()], vec![ev_scroll]);
         let s1 = &engine.render_event_at_time(&doc_s, 300, &opts).unwrap()[0];
         let s2 = &engine.render_event_at_time(&doc_s, 800, &opts).unwrap()[0];
         assert!(
@@ -7853,17 +7500,7 @@ mod tests {
         let mut ev_bot = make_drawing_event(0, 1000, square_commands(30.0));
         ev_bot.layer = 1;
         ev_bot.spans[0].overrides = vec![OverrideOp::PrimaryColor([255, 0, 0])];
-        let doc_layers = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![st],
-            events: vec![ev_top, ev_bot],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_layers = make_ass_doc(640.0, 360.0, vec![st], vec![ev_top, ev_bot]);
         let layer_regs = engine
             .render_event_at_time(&doc_layers, 100, &opts)
             .unwrap();
@@ -7957,17 +7594,7 @@ mod tests {
                 },
             })],
         });
-        let doc_aclip = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![st_no_bord],
-            events: vec![ev_aclip],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_aclip = make_ass_doc(640.0, 360.0, vec![st_no_bord], vec![ev_aclip]);
         let opts_640 = TextRenderOptions {
             screen_width: 640,
             screen_height: 360,
@@ -8089,17 +7716,7 @@ mod tests {
             fade_in_ms: 500,
             fade_out_ms: 500,
         });
-        let doc_fad = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style.clone()],
-            events: vec![ev_fad],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_fad = make_ass_doc(640.0, 360.0, vec![style.clone()], vec![ev_fad]);
         let cues_fad = assert_document_matches_point_in_time(&mut engine, &doc_fad, &opts, 0);
         assert_eq!(cues_fad.len(), 25, "expected 12 + 1 plateau + 12 = 25 cues");
 
@@ -8108,17 +7725,7 @@ mod tests {
             fade_in_ms: 500,
             fade_out_ms: 500,
         });
-        let doc_clamped = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style.clone()],
-            events: vec![ev_clamped],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_clamped = make_ass_doc(640.0, 360.0, vec![style.clone()], vec![ev_clamped]);
         let cues_clamped =
             assert_document_matches_point_in_time(&mut engine, &doc_clamped, &opts, 0);
         assert!(cues_clamped.len() >= 10);
@@ -8133,17 +7740,7 @@ mod tests {
             t3: 3500,
             t4: 4000,
         });
-        let doc_complex = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev_complex],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_complex = make_ass_doc(640.0, 360.0, vec![style], vec![ev_complex]);
         let cues_complex =
             assert_document_matches_point_in_time(&mut engine, &doc_complex, &opts, 0);
         assert_eq!(cues_complex.len(), 25);
@@ -8179,17 +7776,7 @@ mod tests {
         });
         ev_move.spans[0].overrides = vec![OverrideOp::Blur(2.0), OverrideOp::RotateZ(25.0)];
         assert_eq!(classify_event(&ev_move), EventAnimKind::PureMove);
-        let doc_move = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style.clone()],
-            events: vec![ev_move],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_move = make_ass_doc(640.0, 360.0, vec![style.clone()], vec![ev_move]);
         let cues_move = assert_document_matches_point_in_time(&mut engine, &doc_move, &opts, 1);
         assert!(cues_move.iter().any(|c| c.regions[0].x == 0));
         assert!(
@@ -8211,17 +7798,7 @@ mod tests {
         });
         ev_org_move.spans[0].overrides = vec![OverrideOp::RotateZ(20.0)];
         assert_eq!(classify_event(&ev_org_move), EventAnimKind::Dynamic);
-        let doc_org = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style.clone()],
-            events: vec![ev_org_move],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_org = make_ass_doc(640.0, 360.0, vec![style.clone()], vec![ev_org_move]);
         assert_document_matches_point_in_time(&mut engine, &doc_org, &opts, 0);
 
         let mut ev_banner = make_drawing_event(0, 1500, square_commands(60.0));
@@ -8243,26 +7820,13 @@ mod tests {
         };
         assert_eq!(classify_event(&ev_scroll), EventAnimKind::PureMove);
 
-        let doc_eff = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev_banner, ev_scroll],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_eff = make_ass_doc(640.0, 360.0, vec![style], vec![ev_banner, ev_scroll]);
         assert_document_matches_point_in_time(&mut engine, &doc_eff, &opts, 0);
     }
 
     #[test]
     fn anim_cache_exact_parity_t_rect_clip_iclip_and_multi_cue_overlap() {
         let mut engine = TextSubtitleEngine::new();
-        if let Some(ttf) = find_system_ttf() {
-            engine.add_font_data(ttf);
-        }
         let mut style = TextStyle::default();
         style.outline_x = 2.0;
         style.outline_y = 2.0;
@@ -8330,17 +7894,7 @@ mod tests {
         });
         assert_eq!(classify_event(&ev_iclip), EventAnimKind::PureRectClip);
 
-        let doc_clips = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style.clone()],
-            events: vec![ev_clip, ev_iclip],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_clips = make_ass_doc(640.0, 360.0, vec![style.clone()], vec![ev_clip, ev_iclip]);
         let cues_clips = assert_document_matches_point_in_time(&mut engine, &doc_clips, &opts, 0);
         assert_eq!(cues_clips.len(), 13);
 
@@ -8391,17 +7945,12 @@ mod tests {
             duration_ms: 1000,
         });
 
-        let doc_multi = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![style],
-            events: vec![ev_top, ev_bot_fad, ev_bot_collide, ev_mov, ev_kf],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_multi = make_ass_doc(
+            640.0,
+            360.0,
+            vec![style],
+            vec![ev_top, ev_bot_fad, ev_bot_collide, ev_mov, ev_kf],
+        );
         assert_document_matches_point_in_time(&mut engine, &doc_multi, &opts, 0);
     }
 
@@ -8643,9 +8192,11 @@ mod tests {
             return;
         };
         let mut engine = TextSubtitleEngine::new();
-        engine.add_font_data(ttf);
+        engine.add_font_data(ttf.clone());
         if let Some(alt) = find_arabic_or_hebrew_ttf() {
-            engine.add_font_data(alt);
+            if alt != ttf {
+                engine.add_font_data(alt);
+            }
         }
         let fallbacks = vec!["Arial".to_string()];
         let mut resolver = engine.font_store.make_resolver(&[], &fallbacks);
@@ -8655,15 +8206,61 @@ mod tests {
             resolver.resolve_primary("  nonexistentfontfamilyxyz ", 400, false, &fallbacks);
         assert!(first.is_some());
         assert_eq!(first, second);
-        assert!(resolver.primary_cache.len() == 1);
+        assert_eq!(resolver.primary_cache.len(), 1);
 
         let pref = first.unwrap();
         let a1 = resolver.resolve_for_char('A', pref, 400, false, &fallbacks);
+        assert_eq!(a1, pref);
+        assert_eq!(
+            resolver
+                .char_fallback_cache
+                .get(&('A', 400, false, pref.key)),
+            Some(&pref)
+        );
         let a2 = resolver.resolve_for_char('A', pref, 400, false, &fallbacks);
-        assert_eq!(a1, a2);
+        assert_eq!(a2, pref);
+
         let miss1 = resolver.resolve_for_char('\u{1F9E9}', pref, 400, false, &fallbacks);
+        assert_eq!(miss1, pref);
+        assert_eq!(
+            resolver
+                .char_fallback_cache
+                .get(&('\u{1F9E9}', 400, false, pref.key)),
+            Some(&pref)
+        );
         let miss2 = resolver.resolve_for_char('\u{1F9E9}', pref, 400, false, &fallbacks);
-        assert_eq!(miss1, miss2);
+        assert_eq!(miss2, pref);
+
+        let dummy_pref = MatchedFace {
+            key: FontKey::Engine(FontId::dummy()),
+            faux_bold: false,
+            faux_italic: false,
+        };
+        let fallback_a = resolver.resolve_for_char('A', dummy_pref, 400, false, &fallbacks);
+        assert_ne!(fallback_a.key, dummy_pref.key);
+        assert!(resolver.face_has_char(fallback_a.key, 'A'));
+        assert_eq!(
+            resolver
+                .char_fallback_cache
+                .get(&('A', 400, false, dummy_pref.key)),
+            Some(&fallback_a)
+        );
+
+        for ch in ['\u{05D0}', '\u{05E9}', '\u{0645}', '\u{0639}'] {
+            if !resolver.face_has_char(pref.key, ch) {
+                let resolved = resolver.resolve_for_char(ch, pref, 400, false, &fallbacks);
+                assert_eq!(
+                    resolver
+                        .char_fallback_cache
+                        .get(&(ch, 400, false, pref.key)),
+                    Some(&resolved)
+                );
+                if resolved.key != pref.key {
+                    assert!(resolver.face_has_char(resolved.key, ch));
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
@@ -8706,17 +8303,7 @@ mod tests {
             duration_ms: 500,
         });
 
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![st],
-            events: vec![e1, e_zero, e3, e2, e4],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(640.0, 360.0, vec![st], vec![e1, e_zero, e3, e2, e4]);
 
         let cues = engine.render_document(&doc, &opts).unwrap();
         assert!(!cues.is_empty());
@@ -8813,17 +8400,12 @@ mod tests {
             DrawingCommand::LineTo(70.0, 70.0),
             DrawingCommand::LineTo(70.0, 30.0),
         ];
-        let doc_hole = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![st.clone()],
-            events: vec![make_drawing_event(0, 1000, hole_cmds)],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_hole = make_ass_doc(
+            640.0,
+            360.0,
+            vec![st.clone()],
+            vec![make_drawing_event(0, 1000, hole_cmds)],
+        );
         let r_hole = &engine.render_event_at_time(&doc_hole, 100, &opts).unwrap()[0];
         let PixelBuffer::Rgba(buf) = &r_hole.pixels else {
             panic!("expected RGBA");
@@ -8865,17 +8447,7 @@ mod tests {
                 forced: false,
                 vtt_box: None,
             };
-            let doc_rot = ParsedTextDocument {
-                format: TextFormat::Ass,
-                script_info: ScriptInfo {
-                    play_res_x: Some(640.0),
-                    play_res_y: Some(360.0),
-                    ..Default::default()
-                },
-                styles: vec![st.clone()],
-                events: vec![ev_rot.clone()],
-                embedded_fonts: Vec::new(),
-            };
+            let doc_rot = make_ass_doc(640.0, 360.0, vec![st.clone()], vec![ev_rot.clone()]);
             let r_rot = &engine.render_event_at_time(&doc_rot, 100, &opts).unwrap()[0];
             assert!(
                 r_rot.width > 120 && r_rot.height > 60,
@@ -8886,17 +8458,7 @@ mod tests {
             assert!(count_opaque_pixels(r_rot) > 1500);
 
             ev_rot.spans[0].overrides = vec![OverrideOp::Border(3.0)];
-            let doc_flat = ParsedTextDocument {
-                format: TextFormat::Ass,
-                script_info: ScriptInfo {
-                    play_res_x: Some(640.0),
-                    play_res_y: Some(360.0),
-                    ..Default::default()
-                },
-                styles: vec![st],
-                events: vec![ev_rot],
-                embedded_fonts: Vec::new(),
-            };
+            let doc_flat = make_ass_doc(640.0, 360.0, vec![st], vec![ev_rot]);
             let r_flat = &engine.render_event_at_time(&doc_flat, 100, &opts).unwrap()[0];
             assert!(
                 r_rot.height > r_flat.height + 20,
@@ -9023,17 +8585,7 @@ mod tests {
             forced: false,
             vtt_box: None,
         };
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(800.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![st.clone()],
-            events: vec![ev],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(800.0, 360.0, vec![st.clone()], vec![ev]);
 
         let regs = engine.render_event_at_time(&doc, 100, &opts).unwrap();
         assert_eq!(regs.len(), 1);
@@ -9048,24 +8600,65 @@ mod tests {
             max_alpha <= 132,
             "overlapping semi-transparent glyphs/borders must never double-darken (max_alpha={max_alpha})"
         );
+        assert_eq!(
+            count_color_pixels(r, |p| p[3] > 20 && p[0] < 40 && p[1] < 40 && p[2] < 40),
+            0,
+            "base style has no shadow"
+        );
+        let soft_alpha_base = count_color_pixels(r, |p| p[3] > 5 && p[3] < 80);
 
-        let mut ev2 = doc.events[0].clone();
-        ev2.spans[0].overrides = vec![
+        let mut ev2_no_deco = doc.events[0].clone();
+        ev2_no_deco.spans[0].overrides = vec![
             OverrideOp::Spacing(-6.0),
             OverrideOp::Border(6.0),
             OverrideOp::Shadow(3.0),
             OverrideOp::Blur(1.5),
             OverrideOp::BlurEdges(2),
-            OverrideOp::Underline(true),
-            OverrideOp::StrikeOut(true),
         ];
-        let doc2 = ParsedTextDocument {
-            events: vec![ev2],
-            ..doc
-        };
+        let mut ev2 = ev2_no_deco.clone();
+        ev2.spans[0]
+            .overrides
+            .extend([OverrideOp::Underline(true), OverrideOp::StrikeOut(true)]);
+        let doc2_no_deco = make_ass_doc(800.0, 360.0, vec![st.clone()], vec![ev2_no_deco]);
+        let doc2 = make_ass_doc(800.0, 360.0, vec![st], vec![ev2]);
+        let regs2_no_deco = engine
+            .render_event_at_time(&doc2_no_deco, 100, &opts)
+            .unwrap();
         let regs2 = engine.render_event_at_time(&doc2, 100, &opts).unwrap();
+        assert_eq!(regs2_no_deco.len(), 1);
         assert_eq!(regs2.len(), 1);
-        assert!(count_opaque_pixels(&regs2[0]) > 1500);
+        let r2_no_deco = &regs2_no_deco[0];
+        let r2 = &regs2[0];
+        let PixelBuffer::Rgba(buf2) = &r2.pixels else {
+            panic!("expected RGBA");
+        };
+
+        assert!(
+            r2.width > r.width,
+            "widened spacing (-6 vs -8) + shadow + blur should widen bbox ({} vs {})",
+            r2.width,
+            r.width
+        );
+        assert!(
+            count_color_pixels(r2, |p| p[3] > 20 && p[0] < 40 && p[1] < 40 && p[2] < 40) > 50,
+            "Shadow(3.0) override must render dark shadow pixels"
+        );
+        assert!(
+            count_color_pixels(r2, |p| p[3] > 5 && p[3] < 80) > soft_alpha_base + 500,
+            "Blur(1.5) + BlurEdges(2) must increase soft-alpha fringe pixels"
+        );
+        let red_no_deco =
+            count_color_pixels(r2_no_deco, |p| p[3] >= 40 && p[0] > p[1] && p[0] > 60);
+        let red_with_deco = count_color_pixels(r2, |p| p[3] >= 40 && p[0] > p[1] && p[0] > 60);
+        assert!(
+            red_with_deco > red_no_deco + 100,
+            "Underline + StrikeOut must add primary-fill pixels ({red_with_deco} vs {red_no_deco})"
+        );
+        let max_alpha2 = buf2.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+        assert!(
+            max_alpha2 <= 200,
+            "semi-transparent fill+outline over shadow must stay <= ~192 alpha (max_alpha={max_alpha2})"
+        );
     }
 
     #[test]
@@ -9127,15 +8720,11 @@ mod tests {
             fade_out_ms: 250,
         });
 
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(640.0),
-                play_res_y: Some(360.0),
-                ..Default::default()
-            },
-            styles: vec![st],
-            events: vec![
+        let doc = make_ass_doc(
+            640.0,
+            360.0,
+            vec![st],
+            vec![
                 fad_only,
                 same_start_hi,
                 reversed_dur,
@@ -9144,8 +8733,7 @@ mod tests {
                 anim,
                 same_start_lo_second,
             ],
-            embedded_fonts: Vec::new(),
-        };
+        );
 
         let opts = TextRenderOptions {
             screen_width: 640,
@@ -9328,17 +8916,7 @@ mod tests {
             t1: None,
             t2: None,
         });
-        let doc = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(160.0),
-                play_res_y: Some(90.0),
-                ..Default::default()
-            },
-            styles: vec![TextStyle::default()],
-            events: vec![ev],
-            embedded_fonts: Vec::new(),
-        };
+        let doc = make_ass_doc(160.0, 90.0, vec![TextStyle::default()], vec![ev]);
 
         for bad_fps in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let opts = TextRenderOptions {
@@ -9472,17 +9050,12 @@ mod tests {
             },
             draw_span,
         ];
-        let doc_to_box = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(320.0),
-                play_res_y: Some(180.0),
-                ..Default::default()
-            },
-            styles: vec![outline_style.clone(), box_style.clone()],
-            events: vec![to_box],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_to_box = make_ass_doc(
+            320.0,
+            180.0,
+            vec![outline_style.clone(), box_style.clone()],
+            vec![to_box],
+        );
         let r_box = &engine
             .render_event_at_time(&doc_to_box, 100, &opts)
             .unwrap()[0];
@@ -9507,17 +9080,12 @@ mod tests {
             },
             draw_span2,
         ];
-        let doc_to_outline = ParsedTextDocument {
-            format: TextFormat::Ass,
-            script_info: ScriptInfo {
-                play_res_x: Some(320.0),
-                play_res_y: Some(180.0),
-                ..Default::default()
-            },
-            styles: vec![outline_style, box_style],
-            events: vec![to_outline],
-            embedded_fonts: Vec::new(),
-        };
+        let doc_to_outline = make_ass_doc(
+            320.0,
+            180.0,
+            vec![outline_style, box_style],
+            vec![to_outline],
+        );
         let r_outline = &engine
             .render_event_at_time(&doc_to_outline, 100, &opts)
             .unwrap()[0];

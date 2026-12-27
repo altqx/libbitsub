@@ -94,6 +94,14 @@ function isTransientSparseRangeIssue(issue: string | null): boolean {
   return issue === 'RANGE_MISSING' || issue === 'RANGE_TRUNCATED'
 }
 
+function assertNonEmptyIdxTimestamps(timestamps: Float64Array, idxContent: string): void {
+  if (timestamps.length === 0 && idxContent.trim().length > 0) {
+    throw createSubtitleDiagnosticError('BAD_IDX', 'IDX metadata did not yield any subtitle timestamps.', {
+      format: 'vobsub'
+    })
+  }
+}
+
 function resolveCueMetadataArgs(optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null): {
   includeBounds: boolean
   hasExplicitFrame: boolean
@@ -153,15 +161,12 @@ class ParserFrameCache {
     const frame = this.frames.get(index) ?? null
     const issue = this.issues.get(index) ?? null
     this.frames.touch(index)
-    this.issues.delete(index)
-    this.issues.set(index, issue)
     return { hit: true, frame: frame ?? undefined, issue }
   }
 
   set(index: number, frame: SubtitleData | undefined, issue: string | null): void {
     if (this.frames.has(index)) {
       this.frames.delete(index)
-      this.issues.delete(index)
     }
     this.frames.set(index, frame ?? null)
     this.issues.set(index, issue)
@@ -198,50 +203,12 @@ class ParserFrameCache {
   }
 }
 
-interface WasmPgsParserWithFeed extends WasmPgsParser {
-  getTimestampsFrom(start: number): Float64Array
-  reset(): void
-  feed(data: Uint8Array): number
-  finishFeed(): number
-  readonly pendingLen: number
-}
-
-interface WasmDvbParserWithFeed extends WasmDvbParser {
-  reset(): void
-  feed(data: Uint8Array): number
-  finishFeed(): number
-  readonly pendingLen: number
-  getEndTimestamps(): Float64Array
-  getTimestampsFrom(start: number): Float64Array
-  getEndTimestampsFrom(start: number): Float64Array
-  getCueCompositionCount(index: number): number
-  getCuePageState(index: number): number
-}
-
-interface WasmVobSubParserWithMks extends WasmVobSubParser {
-  loadFromMks(data: Uint8Array): void
-  loadFromIdx(idxContent: string): void
-  attachSubData(data: Uint8Array): void
-  readonly hasSubData: boolean
-  getCueFilePositions(): Float64Array
-  setSubTotalSize(totalBytes: number): void
-  readonly subTotalSize: number
-  addSubRange(startOffset: number, data: Uint8Array): void
-  hasSubRangeForCue(index: number): boolean
-  readonly sparseBytesLoaded: number
-}
-
-interface WasmSubtitleRendererWithMks extends WasmSubtitleRenderer {
-  loadVobSubMks(data: Uint8Array): void
-  loadDvb(data: Uint8Array): number
-}
-
 /**
  * Low-level PGS subtitle parser using WASM.
  * Use this for programmatic access to PGS data without video integration.
  */
 export class PgsParser {
-  private parser: WasmPgsParserWithFeed | null = null
+  private parser: WasmPgsParser | null = null
   private timestamps: Float64Array = new Float64Array(0)
   private frameCache = new ParserFrameCache()
   private cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
@@ -252,7 +219,7 @@ export class PgsParser {
 
   constructor(options: SubtitleDiagnosticsOptions = {}) {
     const wasm = getWasm()
-    this.parser = new wasm.PgsParser() as WasmPgsParserWithFeed
+    this.parser = new wasm.PgsParser()
     this.debug = Boolean(options.debug)
     this.onWarning = options.onWarning
   }
@@ -373,9 +340,6 @@ export class PgsParser {
     return this.parser.getCueEndTime(index)
   }
 
-  /**
-   * Render subtitle at the given index.
-   */
   renderAtIndex(index: number): SubtitleData | undefined {
     if (!this.parser) return undefined
 
@@ -408,7 +372,6 @@ export class PgsParser {
     return this.readWasmLastRenderIssue()
   }
 
-  /** Get parser-level metadata. */
   getMetadata(): SubtitleParserMetadata {
     return {
       format: 'pgs',
@@ -418,7 +381,6 @@ export class PgsParser {
     }
   }
 
-  /** Get cue metadata for the given index. */
   getCueMetadata(
     index: number,
     optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null
@@ -491,8 +453,7 @@ export class PgsParser {
   private convertFrame(frame: SubtitleFrame): SubtitleData {
     try {
       const compositionData: SubtitleCompositionData[] = []
-      const count =
-        typeof frame.getCompositionCount === 'function' ? frame.getCompositionCount() : frame.compositionCount
+      const count = frame.getCompositionCount()
 
       for (let i = 0; i < count; i++) {
         const width = frame.getCompositionWidth(i)
@@ -536,17 +497,11 @@ export class PgsParser {
     }
   }
 
-  /**
-   * Clear internal caches.
-   */
   clearCache(): void {
     this.parser?.clearCache()
     this.invalidateCaches()
   }
 
-  /**
-   * Dispose of resources.
-   */
   dispose(): void {
     this.parser?.free()
     this.parser = null
@@ -568,7 +523,7 @@ export class PgsParser {
  * Use this for programmatic access to DVB data without video integration.
  */
 export class DvbParser {
-  private parser: WasmDvbParserWithFeed | null = null
+  private parser: WasmDvbParser | null = null
   private timestamps: Float64Array = new Float64Array(0)
   private endTimestamps: Float64Array = new Float64Array(0)
   private frameCache = new ParserFrameCache()
@@ -580,7 +535,7 @@ export class DvbParser {
 
   constructor(options: SubtitleDiagnosticsOptions = {}) {
     const wasm = getWasm()
-    this.parser = new wasm.DvbParser() as WasmDvbParserWithFeed
+    this.parser = new wasm.DvbParser()
     this.debug = Boolean(options.debug)
     this.onWarning = options.onWarning
   }
@@ -800,8 +755,7 @@ export class DvbParser {
   private convertFrame(frame: SubtitleFrame): SubtitleData {
     try {
       const compositionData: SubtitleCompositionData[] = []
-      const count =
-        typeof frame.getCompositionCount === 'function' ? frame.getCompositionCount() : frame.compositionCount
+      const count = frame.getCompositionCount()
 
       for (let i = 0; i < count; i++) {
         const width = frame.getCompositionWidth(i)
@@ -872,7 +826,7 @@ export class DvbParser {
  * Use this for programmatic access to VobSub data without video integration.
  */
 export class VobSubParserLowLevel {
-  private parser: WasmVobSubParserWithMks | null = null
+  private parser: WasmVobSubParser | null = null
   private timestamps: Float64Array = new Float64Array(0)
   private frameCache = new ParserFrameCache()
   private cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
@@ -883,7 +837,7 @@ export class VobSubParserLowLevel {
 
   constructor(options: SubtitleDiagnosticsOptions = {}) {
     const wasm = getWasm()
-    this.parser = new wasm.VobSubParser() as WasmVobSubParserWithMks
+    this.parser = new wasm.VobSubParser()
     this.debug = Boolean(options.debug)
     this.onWarning = options.onWarning
   }
@@ -900,38 +854,24 @@ export class VobSubParserLowLevel {
     return issue ? issue : null
   }
 
-  loadFromData(idxContent: string, subData: Uint8Array): void {
+  private loadIdxWith(idxContent: string, load: (parser: WasmVobSubParser) => void): void {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
-      this.parser.loadFromData(idxContent, subData)
+      load(this.parser)
       this.timestamps = this.parser.getTimestamps()
       this.invalidateCaches()
-
-      if (this.timestamps.length === 0 && idxContent.trim().length > 0) {
-        throw createSubtitleDiagnosticError('BAD_IDX', 'IDX metadata did not yield any subtitle timestamps.', {
-          format: 'vobsub'
-        })
-      }
+      assertNonEmptyIdxTimestamps(this.timestamps, idxContent)
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'vobsub', fallbackCode: 'BAD_IDX' })
     }
   }
 
-  loadFromIdx(idxContent: string): void {
-    try {
-      if (!this.parser) throw new Error('Parser not initialized')
-      this.parser.loadFromIdx(idxContent)
-      this.timestamps = this.parser.getTimestamps()
-      this.invalidateCaches()
+  loadFromData(idxContent: string, subData: Uint8Array): void {
+    this.loadIdxWith(idxContent, (parser) => parser.loadFromData(idxContent, subData))
+  }
 
-      if (this.timestamps.length === 0 && idxContent.trim().length > 0) {
-        throw createSubtitleDiagnosticError('BAD_IDX', 'IDX metadata did not yield any subtitle timestamps.', {
-          format: 'vobsub'
-        })
-      }
-    } catch (error) {
-      throw normalizeSubtitleError(error, { format: 'vobsub', fallbackCode: 'BAD_IDX' })
-    }
+  loadFromIdx(idxContent: string): void {
+    this.loadIdxWith(idxContent, (parser) => parser.loadFromIdx(idxContent))
   }
 
   attachSubData(subData: Uint8Array): void {
@@ -982,9 +922,6 @@ export class VobSubParserLowLevel {
     return this.parser?.sparseBytesLoaded ?? 0
   }
 
-  /**
-   * Load VobSub from SUB file only.
-   */
   loadFromSubOnly(subData: Uint8Array): void {
     try {
       if (!this.parser) throw new Error('Parser not initialized')
@@ -1055,9 +992,6 @@ export class VobSubParserLowLevel {
     return this.parser.getCueEndTime(index)
   }
 
-  /**
-   * Render subtitle at the given index.
-   */
   renderAtIndex(index: number): SubtitleData | undefined {
     if (!this.parser) return undefined
 
@@ -1092,7 +1026,6 @@ export class VobSubParserLowLevel {
     return this.readWasmLastRenderIssue()
   }
 
-  /** Get parser-level metadata. */
   getMetadata(): SubtitleParserMetadata {
     return {
       format: 'vobsub',
@@ -1105,7 +1038,6 @@ export class VobSubParserLowLevel {
     }
   }
 
-  /** Get cue metadata for the given index. */
   getCueMetadata(
     index: number,
     optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null
@@ -1234,17 +1166,11 @@ export class VobSubParserLowLevel {
     }
   }
 
-  /**
-   * Clear internal caches.
-   */
   clearCache(): void {
     this.parser?.clearCache()
     this.invalidateCaches()
   }
 
-  /**
-   * Enable or disable debanding filter.
-   */
   setDebandEnabled(enabled: boolean): void {
     this.parser?.setDebandEnabled(enabled)
     this.invalidateCaches()
@@ -1266,16 +1192,10 @@ export class VobSubParserLowLevel {
     this.invalidateCaches()
   }
 
-  /**
-   * Check if debanding is enabled.
-   */
   get debandEnabled(): boolean {
     return this.parser?.debandEnabled ?? true
   }
 
-  /**
-   * Dispose of resources.
-   */
   dispose(): void {
     this.parser?.free()
     this.parser = null
@@ -1296,7 +1216,7 @@ export class VobSubParserLowLevel {
  * Unified subtitle parser that handles PGS, VobSub, and DVB formats.
  */
 export class UnifiedSubtitleParser {
-  private renderer: WasmSubtitleRendererWithMks | null = null
+  private renderer: WasmSubtitleRenderer | null = null
   private timestamps: Float64Array = new Float64Array(0)
   private frameCache = new ParserFrameCache()
   private cueMetadataCache = new Map<number, SubtitleCueMetadata | null>()
@@ -1307,7 +1227,7 @@ export class UnifiedSubtitleParser {
 
   constructor(options: SubtitleDiagnosticsOptions = {}) {
     const wasm = getWasm()
-    this.renderer = new wasm.SubtitleRenderer() as WasmSubtitleRendererWithMks
+    this.renderer = new wasm.SubtitleRenderer()
     this.debug = Boolean(options.debug)
     this.onWarning = options.onWarning
   }
@@ -1324,9 +1244,6 @@ export class UnifiedSubtitleParser {
     return issue ? issue : null
   }
 
-  /**
-   * Load PGS subtitle data.
-   */
   loadPgs(data: Uint8Array): number {
     try {
       if (!this.renderer) throw new Error('Renderer not initialized')
@@ -1354,29 +1271,18 @@ export class UnifiedSubtitleParser {
     }
   }
 
-  /**
-   * Load VobSub from IDX and SUB data.
-   */
   loadVobSub(idxContent: string, subData: Uint8Array): void {
     try {
       if (!this.renderer) throw new Error('Renderer not initialized')
       this.renderer.loadVobSub(idxContent, subData)
       this.timestamps = this.renderer.getTimestamps()
       this.invalidateCaches()
-
-      if (this.timestamps.length === 0 && idxContent.trim().length > 0) {
-        throw createSubtitleDiagnosticError('BAD_IDX', 'IDX metadata did not yield any subtitle timestamps.', {
-          format: 'vobsub'
-        })
-      }
+      assertNonEmptyIdxTimestamps(this.timestamps, idxContent)
     } catch (error) {
       throw normalizeSubtitleError(error, { format: 'vobsub', fallbackCode: 'BAD_IDX' })
     }
   }
 
-  /**
-   * Load VobSub from SUB file only.
-   */
   loadVobSubOnly(subData: Uint8Array): void {
     try {
       if (!this.renderer) throw new Error('Renderer not initialized')
@@ -1410,26 +1316,19 @@ export class UnifiedSubtitleParser {
       throw createSubtitleDiagnosticError('UNSUPPORTED_FORMAT', 'Unable to detect subtitle format.')
     }
 
-    if (format === 'pgs') {
+    if (format === 'pgs' || format === 'dvb') {
       const data = source.data ?? source.subData
       if (!data) {
-        throw createSubtitleDiagnosticError('MISSING_INPUT', 'No binary subtitle data provided for PGS.', {
-          format: 'pgs'
-        })
+        throw createSubtitleDiagnosticError(
+          'MISSING_INPUT',
+          `No binary subtitle data provided for ${format.toUpperCase()}.`,
+          { format }
+        )
       }
-      this.loadPgs(data instanceof Uint8Array ? data : new Uint8Array(data))
-      return 'pgs'
-    }
-
-    if (format === 'dvb') {
-      const data = source.data ?? source.subData
-      if (!data) {
-        throw createSubtitleDiagnosticError('MISSING_INPUT', 'No binary subtitle data provided for DVB.', {
-          format: 'dvb'
-        })
-      }
-      this.loadDvb(data instanceof Uint8Array ? data : new Uint8Array(data))
-      return 'dvb'
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
+      if (format === 'pgs') this.loadPgs(bytes)
+      else this.loadDvb(bytes)
+      return format
     }
 
     const subBinary = source.subData ?? source.data
@@ -1452,9 +1351,6 @@ export class UnifiedSubtitleParser {
     return 'vobsub'
   }
 
-  /**
-   * Get the current subtitle format.
-   */
   get format(): SubtitleFormatName | null {
     const fmt = this.renderer?.format
     if (fmt === 0) return 'pgs'
@@ -1512,9 +1408,6 @@ export class UnifiedSubtitleParser {
     return this.renderer.getCueEndTime(index)
   }
 
-  /**
-   * Render subtitle at the given index.
-   */
   renderAtIndex(index: number): SubtitleData | undefined {
     if (!this.renderer) return undefined
 
@@ -1550,7 +1443,6 @@ export class UnifiedSubtitleParser {
     return this.readWasmLastRenderIssue()
   }
 
-  /** Get parser-level metadata. */
   getMetadata(): SubtitleParserMetadata | null {
     if (!this.renderer || !this.format) return null
 
@@ -1565,7 +1457,6 @@ export class UnifiedSubtitleParser {
     }
   }
 
-  /** Get cue metadata for the given index. */
   getCueMetadata(
     index: number,
     optionsOrFrame?: SubtitleCueMetadataOptions | SubtitleData | null
@@ -1589,9 +1480,7 @@ export class UnifiedSubtitleParser {
       ? frame.compositionData.length
       : includeBounds
         ? 0
-        : typeof this.renderer.getCueCompositionCount === 'function'
-          ? this.renderer.getCueCompositionCount(index)
-          : 0
+        : this.renderer.getCueCompositionCount(index)
 
     const cueMetadata: SubtitleCueMetadata = {
       index,
@@ -1689,17 +1578,11 @@ export class UnifiedSubtitleParser {
     }
   }
 
-  /**
-   * Clear internal caches.
-   */
   clearCache(): void {
     this.renderer?.clearCache()
     this.invalidateCaches()
   }
 
-  /**
-   * Dispose of resources.
-   */
   dispose(): void {
     this.renderer?.dispose()
     this.renderer?.free()

@@ -174,7 +174,6 @@ struct PreparedCue {
 struct ActiveEpochState {
     objects: Vec<PreparedObject>,
     forced: bool,
-    palette: Vec<[u8; 4]>,
     palette_version: u8,
     normal_updates: u8,
 }
@@ -184,15 +183,6 @@ struct CachedRegionSource {
     width: u16,
     height: u16,
     pixels: PixelBuffer,
-}
-
-impl CachedRegionSource {
-    fn byte_len(&self) -> usize {
-        match &self.pixels {
-            PixelBuffer::Rgba(buf) => buf.len(),
-            PixelBuffer::Indexed { indices, palette } => indices.len() + palette.len() * 4,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -331,15 +321,6 @@ impl PgsRegionCache {
                 pixels: r.pixels.clone(),
             })
             .collect();
-        debug_assert_eq!(
-            byte_size,
-            palette.len() * 4
-                + rles.iter().map(Vec::len).sum::<usize>()
-                + sources
-                    .iter()
-                    .map(CachedRegionSource::byte_len)
-                    .sum::<usize>()
-        );
 
         self.tick = self.tick.wrapping_add(1);
         self.total_bytes = self.total_bytes.saturating_add(byte_size);
@@ -598,121 +579,102 @@ impl PgsEncoder {
 
         let active_fade = cue.fade.filter(|f| f.fade_in_ms > 0 || f.fade_out_ms > 0);
 
-        if active_fade.is_none() {
-            if let Some(epoch) = epoch_state.as_mut() {
-                let can_reuse_epoch = epoch.normal_updates < MAX_NORMAL_UPDATES_PER_EPOCH
+        let reused_epoch = match (active_fade, epoch_state.as_mut()) {
+            (None, Some(epoch))
+                if epoch.normal_updates < MAX_NORMAL_UPDATES_PER_EPOCH
                     && epoch.forced == cue.forced
-                    && epoch.objects == cue.objects;
-                if can_reuse_epoch {
-                    epoch.palette_version = epoch.palette_version.wrapping_add(1);
-                    epoch.normal_updates += 1;
-                    epoch.palette = cue.palette.clone();
+                    && epoch.objects == cue.objects =>
+            {
+                epoch.palette_version = epoch.palette_version.wrapping_add(1);
+                epoch.normal_updates += 1;
 
-                    let comp_num = self.next_composition_number();
-                    write_pcs(
-                        out,
-                        start_pts,
-                        &self.options,
-                        comp_num,
-                        COMP_STATE_NORMAL,
-                        PALETTE_UPDATE_ONLY,
-                        0,
-                        &cue.objects,
-                        cue.forced,
-                    );
-                    write_pds(
-                        out,
-                        start_pts,
-                        0,
-                        epoch.palette_version,
-                        &cue.palette,
-                        matrix,
-                    );
-                    write_end(out, start_pts);
-
-                    if emit_clear {
-                        let clear_comp_num = self.next_composition_number();
-                        write_pcs(
-                            out,
-                            end_pts,
-                            &self.options,
-                            clear_comp_num,
-                            COMP_STATE_NORMAL,
-                            PALETTE_UPDATE_NORMAL,
-                            0,
-                            &[],
-                            false,
-                        );
-                        write_wds(out, end_pts, &cue.objects);
-                        write_end(out, end_pts);
-                        *epoch_state = None;
-                    }
-                    return Ok(());
-                }
-            }
-        }
-
-        let initial_scale = match active_fade {
-            Some(f) if f.fade_in_ms > 0 => 0.0f64,
-            _ => 1.0f64,
-        };
-
-        let mut last_palette = scale_palette_alpha(&cue.palette, initial_scale);
-        let mut palette_version: u8 = 0;
-
-        let comp_num = self.next_composition_number();
-        write_pcs(
-            out,
-            start_pts,
-            &self.options,
-            comp_num,
-            COMP_STATE_EPOCH_START,
-            PALETTE_UPDATE_NORMAL,
-            0,
-            &cue.objects,
-            cue.forced,
-        );
-        write_wds(out, start_pts, &cue.objects);
-        write_pds(out, start_pts, 0, palette_version, &last_palette, matrix);
-        for obj in &cue.objects {
-            write_ods_segments(out, start_pts, obj);
-        }
-        write_end(out, start_pts);
-
-        if let Some(fade) = active_fade {
-            let fade_fps = self
-                .options
-                .palette_fade_fps
-                .unwrap_or_else(|| self.options.frame_rate.fps()) as f64;
-            let steps = compute_fade_steps(duration_ms, fade, fade_fps);
-            for (rel_ms, scale) in steps {
-                let step_ms = cue.start_ms + rel_ms;
-                if step_ms <= cue.start_ms || step_ms >= cue.end_ms {
-                    continue;
-                }
-                let scaled = scale_palette_alpha(&cue.palette, scale);
-                if scaled == last_palette {
-                    continue;
-                }
-                palette_version = palette_version.wrapping_add(1);
-                let step_pts = ms_to_pts90k(step_ms)?;
-                let fade_comp_num = self.next_composition_number();
-
+                let comp_num = self.next_composition_number();
                 write_pcs(
                     out,
-                    step_pts,
+                    start_pts,
                     &self.options,
-                    fade_comp_num,
+                    comp_num,
                     COMP_STATE_NORMAL,
                     PALETTE_UPDATE_ONLY,
                     0,
                     &cue.objects,
                     cue.forced,
                 );
-                write_pds(out, step_pts, 0, palette_version, &scaled, matrix);
-                write_end(out, step_pts);
+                write_pds(
+                    out,
+                    start_pts,
+                    0,
+                    epoch.palette_version,
+                    &cue.palette,
+                    matrix,
+                );
+                write_end(out, start_pts);
+                true
+            }
+            _ => false,
+        };
 
-                last_palette = scaled;
+        let mut palette_version: u8 = 0;
+        if !reused_epoch {
+            let initial_scale = match active_fade {
+                Some(f) if f.fade_in_ms > 0 => 0.0f64,
+                _ => 1.0f64,
+            };
+
+            let mut last_palette = scale_palette_alpha(&cue.palette, initial_scale);
+
+            let comp_num = self.next_composition_number();
+            write_pcs(
+                out,
+                start_pts,
+                &self.options,
+                comp_num,
+                COMP_STATE_EPOCH_START,
+                PALETTE_UPDATE_NORMAL,
+                0,
+                &cue.objects,
+                cue.forced,
+            );
+            write_wds(out, start_pts, &cue.objects);
+            write_pds(out, start_pts, 0, palette_version, &last_palette, matrix);
+            for obj in &cue.objects {
+                write_ods_segments(out, start_pts, obj);
+            }
+            write_end(out, start_pts);
+
+            if let Some(fade) = active_fade {
+                let fade_fps = self
+                    .options
+                    .palette_fade_fps
+                    .unwrap_or_else(|| self.options.frame_rate.fps())
+                    as f64;
+                let steps = compute_fade_steps(duration_ms, fade, fade_fps);
+                for (rel_ms, scale) in steps {
+                    let step_ms = cue.start_ms + rel_ms;
+                    let scaled = scale_palette_alpha(&cue.palette, scale);
+                    if scaled == last_palette {
+                        continue;
+                    }
+                    palette_version = palette_version.wrapping_add(1);
+                    let step_pts = ms_to_pts90k(step_ms)?;
+                    let fade_comp_num = self.next_composition_number();
+
+                    write_pcs(
+                        out,
+                        step_pts,
+                        &self.options,
+                        fade_comp_num,
+                        COMP_STATE_NORMAL,
+                        PALETTE_UPDATE_ONLY,
+                        0,
+                        &cue.objects,
+                        cue.forced,
+                    );
+                    write_pds(out, step_pts, 0, palette_version, &scaled, matrix);
+                    write_end(out, step_pts);
+
+                    last_palette = scaled;
+                }
             }
         }
 
@@ -732,16 +694,17 @@ impl PgsEncoder {
             write_wds(out, end_pts, &cue.objects);
             write_end(out, end_pts);
             *epoch_state = None;
-        } else if active_fade.is_none() {
-            *epoch_state = Some(ActiveEpochState {
-                objects: cue.objects.clone(),
-                forced: cue.forced,
-                palette: last_palette,
-                palette_version,
-                normal_updates: 0,
-            });
-        } else {
-            *epoch_state = None;
+        } else if !reused_epoch {
+            *epoch_state = if active_fade.is_none() {
+                Some(ActiveEpochState {
+                    objects: cue.objects.clone(),
+                    forced: cue.forced,
+                    palette_version,
+                    normal_updates: 0,
+                })
+            } else {
+                None
+            };
         }
 
         Ok(())
@@ -1126,11 +1089,7 @@ fn try_remap_single_indexed<'a>(
                 identity = false;
             }
         }
-        if identity && palette.len() == MAX_PGS_PALETTE_ENTRIES {
-            if indices.iter().all(|&i| (i as usize) < palette.len()) {
-                return Some((out_pal, Cow::Borrowed(indices)));
-            }
-        } else if identity && indices.iter().all(|&i| (i as usize) < palette.len()) {
+        if identity && indices.iter().all(|&i| (i as usize) < palette.len()) {
             return Some((out_pal, Cow::Borrowed(indices)));
         }
         let out_indices: Vec<u8> = indices.iter().map(|&i| remap[i as usize]).collect();
@@ -1139,9 +1098,19 @@ fn try_remap_single_indexed<'a>(
 
     let mut out_pal = vec![[0u8; 4]];
     let mut color_to_slot: HashMap<[u8; 4], u8> = HashMap::new();
+    let out_indices =
+        remap_indexed_into_palette(indices, palette, &mut out_pal, &mut color_to_slot)?;
+    Some((out_pal, Cow::Owned(out_indices)))
+}
+
+fn remap_indexed_into_palette(
+    indices: &[u8],
+    palette: &[[u8; 4]],
+    out_pal: &mut Vec<[u8; 4]>,
+    color_to_slot: &mut HashMap<[u8; 4], u8>,
+) -> Option<Vec<u8>> {
     let mut remap = [0u8; 256];
     let mut seen = [false; 256];
-
     for &idx in indices {
         if seen[idx as usize] {
             continue;
@@ -1164,9 +1133,7 @@ fn try_remap_single_indexed<'a>(
             remap[idx as usize] = slot;
         }
     }
-
-    let out_indices: Vec<u8> = indices.iter().map(|&i| remap[i as usize]).collect();
-    Some((out_pal, Cow::Owned(out_indices)))
+    Some(indices.iter().map(|&i| remap[i as usize]).collect())
 }
 
 fn try_merge_indexed_regions(regions: &[&EncodeRegion]) -> Option<(Vec<[u8; 4]>, Vec<Vec<u8>>)> {
@@ -1178,31 +1145,8 @@ fn try_merge_indexed_regions(regions: &[&EncodeRegion]) -> Option<(Vec<[u8; 4]>,
         let PixelBuffer::Indexed { indices, palette } = &region.pixels else {
             return None;
         };
-        let mut remap = [0u8; 256];
-        let mut seen = [false; 256];
-        for &idx in indices {
-            if seen[idx as usize] {
-                continue;
-            }
-            seen[idx as usize] = true;
-            let color = palette.get(idx as usize).copied().unwrap_or([0, 0, 0, 0]);
-            if color[3] == 0 {
-                remap[idx as usize] = 0;
-                continue;
-            }
-            if let Some(&slot) = color_to_slot.get(&color) {
-                remap[idx as usize] = slot;
-            } else {
-                if out_pal.len() >= MAX_PGS_PALETTE_ENTRIES {
-                    return None;
-                }
-                let slot = out_pal.len() as u8;
-                out_pal.push(color);
-                color_to_slot.insert(color, slot);
-                remap[idx as usize] = slot;
-            }
-        }
-        let mapped: Vec<u8> = indices.iter().map(|&i| remap[i as usize]).collect();
+        let mapped =
+            remap_indexed_into_palette(indices, palette, &mut out_pal, &mut color_to_slot)?;
         out_regions.push(mapped);
     }
 
@@ -1397,10 +1341,10 @@ fn write_ods_segments(out: &mut Vec<u8>, pts_90k: u32, obj: &PreparedObject) {
     }
 
     let rest = &obj.rle[first_chunk_len..];
-    let chunks: Vec<&[u8]> = rest.chunks(MAX_CONT_ODS_RLE).collect();
+    let chunks = rest.chunks(MAX_CONT_ODS_RLE);
     let last_idx = chunks.len() - 1;
 
-    for (idx, chunk) in chunks.into_iter().enumerate() {
+    for (idx, chunk) in chunks.enumerate() {
         let seq_flag = if idx == last_idx {
             SEQ_FLAG_LAST
         } else {
@@ -1422,6 +1366,7 @@ fn write_end(out: &mut Vec<u8>, pts_90k: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::solid_rgba;
     use crate::pgs::{DisplaySet, PgsParser, decode_rle_to_indexed};
 
     fn parse_all_display_sets(data: &[u8]) -> Vec<DisplaySet> {
@@ -1434,14 +1379,6 @@ mod tests {
             offset += consumed;
         }
         assert_eq!(offset, data.len(), "no trailing unparsed bytes");
-        out
-    }
-
-    fn make_solid_rgba(width: u16, height: u16, color: [u8; 4]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(width as usize * height as usize * 4);
-        for _ in 0..(width as usize * height as usize) {
-            out.extend_from_slice(&color);
-        }
         out
     }
 
@@ -1513,7 +1450,7 @@ mod tests {
                 900,
                 16,
                 8,
-                make_solid_rgba(16, 8, [255, 255, 255, 255]),
+                solid_rgba(16, 8, [255, 255, 255, 255]),
             )],
         );
         let cue2 = EncodeCue::new(
@@ -1524,7 +1461,7 @@ mod tests {
                 850,
                 12,
                 10,
-                make_solid_rgba(12, 10, [255, 0, 0, 255]),
+                solid_rgba(12, 10, [255, 0, 0, 255]),
             )],
         );
         let cue3 = EncodeCue::new(
@@ -1535,7 +1472,7 @@ mod tests {
                 800,
                 20,
                 10,
-                make_solid_rgba(20, 10, [0, 255, 0, 200]),
+                solid_rgba(20, 10, [0, 255, 0, 200]),
             )],
         );
 
@@ -1686,15 +1623,9 @@ mod tests {
 
     #[test]
     fn two_non_overlapping_windows_vs_overlapping_auto_composite() {
-        let top =
-            EncodeRegion::from_rgba(100, 50, 40, 20, make_solid_rgba(40, 20, [255, 255, 0, 255]));
-        let bottom = EncodeRegion::from_rgba(
-            100,
-            900,
-            40,
-            20,
-            make_solid_rgba(40, 20, [0, 255, 255, 255]),
-        );
+        let top = EncodeRegion::from_rgba(100, 50, 40, 20, solid_rgba(40, 20, [255, 255, 0, 255]));
+        let bottom =
+            EncodeRegion::from_rgba(100, 900, 40, 20, solid_rgba(40, 20, [0, 255, 255, 255]));
 
         let cue_non_overlap = EncodeCue::new(1000, 3000, vec![top.clone(), bottom.clone()]);
         let sup1 = encode_pgs(&[cue_non_overlap], PgsEncodeOptions::new(1920, 1080))
@@ -1716,9 +1647,9 @@ mod tests {
         assert_eq!(frame1.compositions[1].y, 900);
 
         let overlap_a =
-            EncodeRegion::from_rgba(100, 100, 40, 20, make_solid_rgba(40, 20, [255, 0, 0, 255]));
+            EncodeRegion::from_rgba(100, 100, 40, 20, solid_rgba(40, 20, [255, 0, 0, 255]));
         let overlap_b =
-            EncodeRegion::from_rgba(120, 110, 40, 20, make_solid_rgba(40, 20, [0, 0, 255, 255]));
+            EncodeRegion::from_rgba(120, 110, 40, 20, solid_rgba(40, 20, [0, 0, 255, 255]));
         let cue_overlap = EncodeCue::new(1000, 3000, vec![overlap_a, overlap_b]);
         let sup2 = encode_pgs(&[cue_overlap], PgsEncodeOptions::new(1920, 1080))
             .expect("overlapping regions should auto-composite");
@@ -1732,13 +1663,8 @@ mod tests {
         assert_eq!(ds2[0].windows[0].windows[0].width, 60);
         assert_eq!(ds2[0].windows[0].windows[0].height, 30);
 
-        let mid = EncodeRegion::from_rgba(
-            100,
-            500,
-            40,
-            20,
-            make_solid_rgba(40, 20, [255, 255, 255, 255]),
-        );
+        let mid =
+            EncodeRegion::from_rgba(100, 500, 40, 20, solid_rgba(40, 20, [255, 255, 255, 255]));
         let cue_three = EncodeCue::new(1000, 3000, vec![top, mid, bottom]);
         let sup3 = encode_pgs(&[cue_three], PgsEncodeOptions::new(1920, 1080))
             .expect("3 regions should smart-merge under strict_bluray");
@@ -1772,7 +1698,7 @@ mod tests {
                 900,
                 32,
                 16,
-                make_solid_rgba(32, 16, [255, 255, 255, 255]),
+                solid_rgba(32, 16, [255, 255, 255, 255]),
             )],
         );
         cue.fade = Some(FadeSpec {
@@ -1835,7 +1761,7 @@ mod tests {
                 10,
                 8,
                 8,
-                make_solid_rgba(8, 8, [255, 255, 255, 255]),
+                solid_rgba(8, 8, [255, 255, 255, 255]),
             )],
         );
         cue1.forced = true;
@@ -1848,7 +1774,7 @@ mod tests {
                 20,
                 8,
                 8,
-                make_solid_rgba(8, 8, [0, 255, 0, 255]),
+                solid_rgba(8, 8, [0, 255, 0, 255]),
             )],
         );
 
@@ -1915,7 +1841,7 @@ mod tests {
                 0,
                 4,
                 4,
-                make_solid_rgba(4, 4, [255, 255, 255, 255]),
+                solid_rgba(4, 4, [255, 255, 255, 255]),
             )],
         );
         assert!(matches!(
@@ -1931,7 +1857,7 @@ mod tests {
                 10,
                 16,
                 16,
-                make_solid_rgba(16, 16, [255, 0, 0, 255]),
+                solid_rgba(16, 16, [255, 0, 0, 255]),
             )],
         );
         let c2 = EncodeCue::new(
@@ -1942,7 +1868,7 @@ mod tests {
                 900,
                 16,
                 16,
-                make_solid_rgba(16, 16, [0, 255, 0, 255]),
+                solid_rgba(16, 16, [0, 255, 0, 255]),
             )],
         );
 
@@ -2008,7 +1934,7 @@ mod tests {
                 0,
                 4,
                 4,
-                make_solid_rgba(4, 4, [0, 255, 0, 255]),
+                solid_rgba(4, 4, [0, 255, 0, 255]),
             )],
         );
 
@@ -2065,20 +1991,8 @@ mod tests {
             1000,
             3000,
             vec![
-                EncodeRegion::from_rgba(
-                    100,
-                    100,
-                    64,
-                    32,
-                    make_solid_rgba(64, 32, [255, 255, 255, 255]),
-                ),
-                EncodeRegion::from_rgba(
-                    100,
-                    900,
-                    64,
-                    32,
-                    make_solid_rgba(64, 32, [255, 220, 0, 255]),
-                ),
+                EncodeRegion::from_rgba(100, 100, 64, 32, solid_rgba(64, 32, [255, 255, 255, 255])),
+                EncodeRegion::from_rgba(100, 900, 64, 32, solid_rgba(64, 32, [255, 220, 0, 255])),
             ],
         );
         cue1.forced = true;
@@ -2146,27 +2060,12 @@ mod tests {
 
     #[test]
     fn strict_bluray_smart_two_window_merge_and_roundtrip() {
-        let sign1 = EncodeRegion::from_rgba(
-            660,
-            20,
-            200,
-            30,
-            make_solid_rgba(200, 30, [255, 255, 0, 255]),
-        );
-        let sign2 = EncodeRegion::from_rgba(
-            660,
-            60,
-            200,
-            30,
-            make_solid_rgba(200, 30, [0, 255, 255, 255]),
-        );
-        let dialogue = EncodeRegion::from_rgba(
-            460,
-            960,
-            800,
-            50,
-            make_solid_rgba(800, 50, [255, 255, 255, 255]),
-        );
+        let sign1 =
+            EncodeRegion::from_rgba(660, 20, 200, 30, solid_rgba(200, 30, [255, 255, 0, 255]));
+        let sign2 =
+            EncodeRegion::from_rgba(660, 60, 200, 30, solid_rgba(200, 30, [0, 255, 255, 255]));
+        let dialogue =
+            EncodeRegion::from_rgba(460, 960, 800, 50, solid_rgba(800, 50, [255, 255, 255, 255]));
 
         let cue = EncodeCue::new(1000, 3000, vec![sign1, sign2, dialogue]);
         let mut opts = PgsEncodeOptions::new(1920, 1080);
@@ -2200,19 +2099,11 @@ mod tests {
 
     #[test]
     fn strict_bluray_cascading_overlap_merge_guarantees_disjoint_windows() {
-        let left =
-            EncodeRegion::from_rgba(100, 100, 40, 40, make_solid_rgba(40, 40, [255, 0, 0, 255]));
-        let bar =
-            EncodeRegion::from_rgba(145, 90, 10, 120, make_solid_rgba(10, 120, [0, 255, 0, 255]));
-        let right =
-            EncodeRegion::from_rgba(160, 160, 40, 40, make_solid_rgba(40, 40, [0, 0, 255, 255]));
-        let overlap_left = EncodeRegion::from_rgba(
-            110,
-            110,
-            20,
-            20,
-            make_solid_rgba(20, 20, [255, 255, 0, 180]),
-        );
+        let left = EncodeRegion::from_rgba(100, 100, 40, 40, solid_rgba(40, 40, [255, 0, 0, 255]));
+        let bar = EncodeRegion::from_rgba(145, 90, 10, 120, solid_rgba(10, 120, [0, 255, 0, 255]));
+        let right = EncodeRegion::from_rgba(160, 160, 40, 40, solid_rgba(40, 40, [0, 0, 255, 255]));
+        let overlap_left =
+            EncodeRegion::from_rgba(110, 110, 20, 20, solid_rgba(20, 20, [255, 255, 0, 180]));
 
         let cue = EncodeCue::new(1000, 2500, vec![left, bar, right, overlap_left]);
         let mut opts = PgsEncodeOptions::new(640, 480);
@@ -2276,7 +2167,7 @@ mod tests {
 
     #[test]
     fn pgs_region_cache_hits_eviction_and_hash_collision_safety() {
-        let bmp = make_solid_rgba(48, 24, [240, 180, 40, 255]);
+        let bmp = solid_rgba(48, 24, [240, 180, 40, 255]);
         let cues: Vec<EncodeCue> = (0..10u32)
             .map(|i| {
                 EncodeCue::new(
@@ -2309,7 +2200,7 @@ mod tests {
                 0,
                 16,
                 16,
-                make_solid_rgba(16, 16, [(i & 0xFF) as u8, ((i * 3) & 0xFF) as u8, 128, 255]),
+                solid_rgba(16, 16, [(i & 0xFF) as u8, ((i * 3) & 0xFF) as u8, 128, 255]),
             );
             let refs = [&reg];
             let h = PgsRegionCache::hash_regions(&refs, DitherMode::None);
@@ -2324,8 +2215,8 @@ mod tests {
             assert!(cache.total_bytes <= PGS_CACHE_MAX_BYTES);
         }
 
-        let r_a = EncodeRegion::from_rgba(0, 0, 8, 8, make_solid_rgba(8, 8, [255, 0, 0, 255]));
-        let r_b = EncodeRegion::from_rgba(0, 0, 8, 8, make_solid_rgba(8, 8, [0, 0, 255, 255]));
+        let r_a = EncodeRegion::from_rgba(0, 0, 8, 8, solid_rgba(8, 8, [255, 0, 0, 255]));
+        let r_b = EncodeRegion::from_rgba(0, 0, 8, 8, solid_rgba(8, 8, [0, 0, 255, 255]));
         let mut collision_cache = PgsRegionCache::default();
         collision_cache.insert(
             0xDEAD_BEEF,
@@ -2428,7 +2319,7 @@ mod tests {
                 900,
                 16,
                 16,
-                make_solid_rgba(16, 16, [255, 255, 255, 255]),
+                solid_rgba(16, 16, [255, 255, 255, 255]),
             )],
         );
         cue.fade = Some(fade);

@@ -1,37 +1,19 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { initWasm } from './wasm'
 import { PgsParser, DvbParser, VobSubParserLowLevel, UnifiedSubtitleParser } from './parsers'
-import type { WorkerRequest } from './types'
+import { createMockVideo, installRendererDomHarness } from './test-harness'
+import type { WorkerRendererState, WorkerRequest } from './types'
 
 type RendererModule = typeof import('./renderers')
 type WorkerModule = typeof import('./worker')
 
-const GLOBAL_KEYS = [
-  'Worker',
-  'window',
-  'document',
-  'ResizeObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'ImageData'
-] as const
-
-let originalGlobals: Array<readonly [(typeof GLOBAL_KEYS)[number], PropertyDescriptor | undefined]> | undefined
+let restoreDom: (() => void) | undefined
 
 const CUE_COUNT = 60
 const STARTS = Float64Array.from({ length: CUE_COUNT }, (_, i) => i * 1000)
 
 let renderers: RendererModule
 let workerModule: WorkerModule | undefined
-
-const context2d = {
-  clearRect() {},
-  save() {},
-  restore() {},
-  putImageData() {},
-  drawImage() {},
-  globalAlpha: 1
-}
 
 class CoalescingFakeWorker {
   static requests: Array<WorkerRequest & { _id: number }> = []
@@ -109,90 +91,42 @@ class CoalescingFakeWorker {
 
   terminate(): void {}
 
-  static releaseOne(): void {
-    const fn = CoalescingFakeWorker.held.shift()
-    fn?.()
-  }
-
   static releaseAll(): void {
     for (const fn of CoalescingFakeWorker.held.splice(0)) fn()
   }
 }
 
-interface TestVideo extends HTMLVideoElement {
-  fire(type: string): void
+interface PgsRendererInternals {
+  initPromise: Promise<void>
+  subContent: ArrayBuffer | undefined
+  state: WorkerRendererState
+  setOffscreenFrameMetadata(
+    index: number,
+    meta: { width: number; height: number; bounds: null; compositionCount: number }
+  ): void
+  offscreenFrameMetadata: Map<number, unknown>
+  recordRenderPerformance(renderTime: number, capturedAt: number, countAsDropped?: boolean): void
+  perfStats: {
+    fpsTimestamps: number[]
+    fpsHead: number
+  }
 }
 
-function createVideo(): TestVideo {
-  const parent = {
-    style: {} as CSSStyleDeclaration,
-    appendChild(canvas: { parentElement: unknown; parentNode: unknown }) {
-      canvas.parentElement = parent
-      canvas.parentNode = parent
-    },
-    removeChild(canvas: { parentElement: unknown; parentNode: unknown }) {
-      canvas.parentElement = null
-      canvas.parentNode = null
-    }
-  }
-  const listeners = new Map<string, Set<() => void>>()
-  return {
-    currentTime: 0,
-    paused: true,
-    ended: false,
-    videoWidth: 1920,
-    videoHeight: 1080,
-    parentElement: parent,
-    addEventListener(type: string, listener: () => void) {
-      if (!listeners.has(type)) listeners.set(type, new Set())
-      listeners.get(type)!.add(listener)
-    },
-    removeEventListener(type: string, listener: () => void) {
-      listeners.get(type)?.delete(listener)
-    },
-    getBoundingClientRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
-    fire(type: string) {
-      for (const listener of listeners.get(type) ?? []) listener()
-    }
-  } as unknown as TestVideo
-}
+const rendererInternals = (renderer: InstanceType<RendererModule['PgsRenderer']>): PgsRendererInternals =>
+  renderer as unknown as PgsRendererInternals
+
+const createVideo = () => createMockVideo()
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
 
 beforeAll(async () => {
-  originalGlobals = GLOBAL_KEYS.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
   await initWasm()
-  Object.assign(globalThis, {
-    Worker: CoalescingFakeWorker,
-    window: {
-      devicePixelRatio: 1,
-      getComputedStyle: () => ({ position: 'static' })
-    },
-    document: {
-      createElement: () => ({
-        width: 1920,
-        height: 1080,
-        style: {},
-        parentElement: null,
-        parentNode: null,
-        getContext: (kind: string) => (kind === '2d' ? context2d : null),
-        transferControlToOffscreen: () => ({})
-      })
-    },
-    ResizeObserver: class {
-      observe() {}
-      disconnect() {}
-    },
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame: () => {},
-    ImageData: class {
-      constructor(
-        public data: Uint8ClampedArray,
-        public width: number,
-        public height: number
-      ) {}
-    }
-  })
+  restoreDom = installRendererDomHarness({
+    worker: CoalescingFakeWorker,
+    canvasWidth: 1920,
+    canvasHeight: 1080,
+    transferControlToOffscreen: true
+  }).restore
 
   workerModule = await import('./worker')
   workerModule.resetWorkerForTests()
@@ -201,21 +135,15 @@ beforeAll(async () => {
 
 afterAll(() => {
   workerModule?.resetWorkerForTests()
-  if (!originalGlobals) return
-  for (const [key, descriptor] of originalGlobals) {
-    if (descriptor) {
-      Object.defineProperty(globalThis, key, descriptor)
-    } else {
-      Reflect.deleteProperty(globalThis, key)
-    }
-  }
+  restoreDom?.()
 })
 
 describe('WASM handle .free() cleanup and parser metadata bounds', () => {
   test('calls .free() on WASM frame and unified result handles (including mock-safe fallback)', () => {
     let pgsFrameFreed = 0
     const pgsParser = new PgsParser()
-    ;(pgsParser as any).convertFrame({
+    const pgsInternal = pgsParser as unknown as { convertFrame(frame: object): unknown }
+    pgsInternal.convertFrame({
       width: 10,
       height: 10,
       getCompositionCount: () => 2,
@@ -231,7 +159,7 @@ describe('WASM handle .free() cleanup and parser metadata bounds', () => {
     expect(pgsFrameFreed).toBe(1)
 
     expect(() =>
-      (pgsParser as any).convertFrame({
+      pgsInternal.convertFrame({
         width: 10,
         height: 10,
         getCompositionCount: () => 1,
@@ -246,7 +174,7 @@ describe('WASM handle .free() cleanup and parser metadata bounds', () => {
 
     let dvbFrameFreed = 0
     const dvbParser = new DvbParser()
-    ;(dvbParser as any).convertFrame({
+    ;(dvbParser as unknown as { convertFrame(frame: object): unknown }).convertFrame({
       width: 10,
       height: 10,
       getCompositionCount: () => 1,
@@ -264,7 +192,7 @@ describe('WASM handle .free() cleanup and parser metadata bounds', () => {
 
     let vobFrameFreed = 0
     const vobParser = new VobSubParserLowLevel()
-    ;(vobParser as any).convertFrame({
+    ;(vobParser as unknown as { convertFrame(frame: object): unknown }).convertFrame({
       screenWidth: 720,
       screenHeight: 480,
       width: 1,
@@ -281,7 +209,7 @@ describe('WASM handle .free() cleanup and parser metadata bounds', () => {
 
     let unifiedResultFreed = 0
     const unified = new UnifiedSubtitleParser()
-    ;(unified as any).convertResult({
+    ;(unified as unknown as { convertResult(result: object): unknown }).convertResult({
       screenWidth: 1920,
       screenHeight: 1080,
       compositionCount: 1,
@@ -300,9 +228,23 @@ describe('WASM handle .free() cleanup and parser metadata bounds', () => {
 
   test('caps parser cueMetadataCache at 256 entries and avoids double-decode when renderedFrame is passed', () => {
     const parser = new PgsParser()
+    const parserInternal = parser as unknown as {
+      parser: {
+        count: number
+        screenWidth: number
+        screenHeight: number
+        getCueStartTime(i: number): number
+        getCueEndTime(i: number): number
+        getCueCompositionCount(): number
+        getCuePaletteId(): number
+        getCueCompositionState(): number
+        free(): void
+      }
+      cueMetadataCache: Map<number, unknown>
+    }
     let renderCalls = 0
     const origRender = parser.renderAtIndex.bind(parser)
-    ;(parser as any).parser = {
+    parserInternal.parser = {
       count: 400,
       screenWidth: 1920,
       screenHeight: 1080,
@@ -329,7 +271,7 @@ describe('WASM handle .free() cleanup and parser metadata bounds', () => {
       expect(meta?.index).toBe(i)
     }
     expect(renderCalls).toBe(0)
-    expect((parser as any).cueMetadataCache.size).toBe(256)
+    expect(parserInternal.cueMetadataCache.size).toBe(256)
     parser.dispose()
   })
 })
@@ -347,10 +289,11 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
       backend: 'canvas2d',
       offscreenRender: false
     })
-    await (renderer as any).initPromise
+    const internals = rendererInternals(renderer)
+    await internals.initPromise
     await settle()
 
-    expect((renderer as any).subContent).toBeUndefined()
+    expect(internals.subContent).toBeUndefined()
 
     CoalescingFakeWorker.requests = []
     CoalescingFakeWorker.holdRenders = true
@@ -369,8 +312,8 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
 
     const postedAfterRelease = CoalescingFakeWorker.requests.filter((r) => r.type === 'renderPgsAtIndex')
     expect(postedAfterRelease.map((r) => r.index)).toEqual([1, 25])
-    expect((renderer as any).state.frameCache.has(1)).toBe(false)
-    expect((renderer as any).state.frameCache.has(25)).toBe(true)
+    expect(internals.state.frameCache.has(1)).toBe(false)
+    expect(internals.state.frameCache.has(25)).toBe(true)
     expect(renderer.getCurrentCueMetadata()?.index).toBe(25)
 
     renderer.dispose()
@@ -388,7 +331,8 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
       backend: 'worker-offscreen',
       offscreenRender: true
     })
-    await (renderer as any).initPromise
+    const internals = rendererInternals(renderer)
+    await internals.initPromise
     await settle()
 
     CoalescingFakeWorker.requests = []
@@ -410,14 +354,14 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
     expect(postedAfterRelease.map((r) => r.index)).toEqual([1, 20])
 
     for (let i = 0; i < 400; i++) {
-      ;(renderer as any).setOffscreenFrameMetadata(i, {
+      internals.setOffscreenFrameMetadata(i, {
         width: 1920,
         height: 1080,
         bounds: null,
         compositionCount: 1
       })
     }
-    expect((renderer as any).offscreenFrameMetadata.size).toBe(256)
+    expect(internals.offscreenFrameMetadata.size).toBe(256)
 
     renderer.dispose()
   })
@@ -434,7 +378,7 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
       backend: 'canvas2d',
       offscreenRender: false
     })
-    await (renderer as any).initPromise
+    await rendererInternals(renderer).initPromise
     await settle()
 
     for (const idx of [5, 6, 7]) {
@@ -471,26 +415,38 @@ describe('Worker seek coalescing, LRU cache retention, prefetch order, and bound
 
   test('computes accurate stats with O(1) ring buffer and head-index FPS window', async () => {
     const video = createVideo()
+    video.currentTime = -1
     const renderer = new renderers.PgsRenderer({
       video,
       subContent: new ArrayBuffer(16),
       backend: 'canvas2d',
       offscreenRender: false
     })
-    await (renderer as any).initPromise
+    const internals = rendererInternals(renderer)
+    await internals.initPromise
 
-    const r = renderer as any
     const baseNow = performance.now()
-    for (let i = 1; i <= 100; i++) {
-      r.recordRenderPerformance(i, baseNow, false)
+    for (let i = 1; i <= 10; i++) {
+      internals.recordRenderPerformance(i, baseNow - 2500, false)
     }
+    for (let i = 11; i <= 70; i++) {
+      internals.recordRenderPerformance(i, baseNow - 1200, false)
+    }
+    expect(internals.perfStats.fpsHead).toBe(10)
+    expect(internals.perfStats.fpsTimestamps.length).toBe(70)
+
+    for (let i = 71; i <= 100; i++) {
+      internals.recordRenderPerformance(i, baseNow, false)
+    }
+    expect(internals.perfStats.fpsHead).toBe(0)
+    expect(internals.perfStats.fpsTimestamps.length).toBe(30)
 
     const stats = renderer.getStats()
     expect(stats.minRenderTime).toBe(41)
     expect(stats.maxRenderTime).toBe(100)
     expect(stats.avgRenderTime).toBe(70.5)
     expect(stats.lastRenderTime).toBe(100)
-    expect(stats.renderFps).toBeGreaterThanOrEqual(100)
+    expect(stats.renderFps).toBe(30)
 
     renderer.dispose()
   })
